@@ -1,0 +1,32 @@
+From 4c0d8b72e85f25297e82401bdb6aa3da767e0dbf Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:04:27 +0700
+Subject: [PATCH 103/146] muse_glimmer hip: keep long-prompt tail rows within
+ tap_window in Taps.features
+
+---
+ zig/src/families/muse_glimmer/hip/draft.zig | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index 576fad89e6..f5c0347449 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -141,7 +141,7 @@ pub const Taps = struct {
+     pub fn features(t: *const Taps, slot: usize, layers: []const u32, start: u64, count: u32, written: usize) !lanes.backend.Features {
+         if (!std.mem.eql(u32, layers, t.spec.layers[0..t.spec.n])) return error.TapsMismatch;
+         const end = start + count;
+-        if (count == 0 or end > written or start + t.spec.rows < written) return error.RowsNotHeld;
++        if (count == 0 or end > written or @max(start, end -| serve.draft_config.tap_window) + t.spec.rows < written) return error.RowsNotHeld;
+         return .{
+             .buffer = t.rings[slot].base(),
+             .offset = start,
+@@ -223,6 +223,8 @@ test "muse_glimmer hip draft: a ring holds the drafter's window and a chunk; fea
+     try std.testing.expectError(error.TapsMismatch, t.features(0, &.{1}, 0, 4, 10));
+     try std.testing.expectError(error.RowsNotHeld, t.features(0, &.{ 1, 13 }, 8, 4, 10));
+     try std.testing.expectError(error.RowsNotHeld, t.features(0, &.{ 1, 13 }, 0, 4, 4000));
++    const long = try t.features(0, &.{ 1, 13 }, 0, 4000, 4000);
++    try std.testing.expectEqual(@as(u32, 4000), long.rows);
+     const f = try t.features(0, &.{ 1, 13 }, 6, 4, 10);
+     try std.testing.expectEqual(@as(u64, 6), f.offset);
+     try std.testing.expectEqual(@as(u32, 2 * 6656 * 2), f.row_bytes);

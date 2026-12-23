@@ -1,0 +1,594 @@
+From 4641deb0a31d4351c4cf001911bcf8b49132e095 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:19:01 +0700
+Subject: [PATCH 102/146] muse_glimmer hip: run the sublayer tail inside the o
+ and down projections
+
+tf_mg_nv4_tail_r16/r32 are the NVFP4 W4A16 WMMA projection with
+tf_mg_post_add_rms run by the last workgroups once every tile is stored:
+each workgroup takes a ticket, the last min(rows, grid) wait for the rest
+(the 52-workgroup grid is resident), then run the held-row tail on their
+rows; the last one resets the ticket. nvfp4_wmma.hpp gains a Tail hook
+(Nv4NoTail by default, served entries unchanged). Decode and verify rows
+(at most 32) use it on gfx12; prompt chunks keep the two launches.
+
+The contract checks both projections at 1 to 32 rows byte for byte against
+tf_nv4 then tf_mg_post_add_rms, and the ticket back at zero after each
+launch; a wrong-eps control goes red at gate 3. Records cover the RDNA
+images (trap stubs off gfx12) and gfx942.
+---
+ zig/hip_gfx942_records_host.zig               |   4 +-
+ zig/kernels/hip/muse_glimmer/text.hip         |  56 ++++++
+ zig/kernels/hip/quant/nvfp4_wmma.hpp          |  16 +-
+ zig/src/core/contract/hip_gfx942_records.zig  |   6 +-
+ .../contract/hip_records_muse_glimmer.zig     |  12 ++
+ zig/src/families/muse_glimmer/hip/engine.zig  |  23 ++-
+ zig/src/families/muse_glimmer/hip/ops.zig     |  20 ++
+ zig/tests/hip/contract_muse_glimmer.zig       |  18 +-
+ zig/tests/hip/contract_muse_glimmer_tail.zig  | 188 ++++++++++++++++++
+ 9 files changed, 332 insertions(+), 11 deletions(-)
+ create mode 100644 zig/tests/hip/contract_muse_glimmer_tail.zig
+
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index 17538cc55e..8b37101242 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 521), records.records.len);
++    try t.expectEqual(@as(usize, 523), records.records.len);
+     try t.expectEqual(@as(usize, 899), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+@@ -13,7 +13,7 @@ test "gfx942 resources: every receiving main launch is measured and supported re
+         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
+         if (cdna.isUnserved(row.symbol)) unavailable += 1;
+     }
+-    try t.expectEqual(@as(usize, 43), unavailable);
++    try t.expectEqual(@as(usize, 45), unavailable);
+     var unmeasured = records.records[0];
+     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
+     unmeasured.launch.symbols = null;
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+index fe4de4c00c..ed393e5016 100644
+--- a/zig/kernels/hip/muse_glimmer/text.hip
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -7,6 +7,8 @@
+ #include <cstdint>
+ 
+ #include "quant/e4m3_decode.hpp"
++#define TF_NV4_NO_ENTRIES
++#include "quant/nvfp4_wmma.hpp"
+ 
+ using B = hip_bfloat16;
+ 
+@@ -135,6 +137,60 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const
+     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
+ }
+ 
++// o or down with tf_mg_post_add_rms inside: after a ticket each, the last min(rows, grid) run the tail once all stored.
++struct TailArgs {  // decode and verify rows only (at most 32): the 128-row tile leaves no LDS for the tail
++    B* h;
++    const float* pw;
++    const float* nw;
++    B* x;
++    unsigned* ticket;  // [2], zero between launches
++    float peps, neps;
++};
++
++struct SandwichTail {
++    static constexpr bool on = true;
++    using Args = TailArgs;
++    __device__ static void run(const tf::rocm::Nv4Wmma& a, const Args& t) {
++        __shared__ float red[kThreads / 32];
++        __shared__ int slot;
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            __threadfence();
++            slot = static_cast<int>(atomicAdd(t.ticket, 1u));
++        }
++        __syncthreads();
++        const int grid = static_cast<int>(gridDim.x), tails = min(a.m, grid);
++        const int mine = slot - (grid - tails);
++        if (mine < 0) return;
++        if (threadIdx.x == 0)  // the grid (at most 64 workgroups) is resident, so the rest arrive
++            while (__hip_atomic_load(t.ticket, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < static_cast<unsigned>(grid))
++                __builtin_amdgcn_s_sleep(1);
++        __syncthreads();
++        __threadfence();
++        const B* o = static_cast<const B*>(a.mem[0].out);
++        for (int r = mine; r < a.m; r += tails)
++            post_add_held<kHidden / kThreads>(o, t.h, t.pw, t.peps, t.nw, t.neps, t.x, static_cast<long long>(r) * kHidden,
++                                              red);
++        __syncthreads();
++        if (threadIdx.x == 0 && atomicAdd(t.ticket + 1, 1u) == static_cast<unsigned>(tails - 1)) {
++            t.ticket[0] = 0;
++            t.ticket[1] = 0;
++        }
++    }
++};
++
++template <int MT>
++__device__ __forceinline__ void project_tail(const tf::rocm::Nv4Wmma& a, const TailArgs& t) {
++    tf::rocm::nv4_wmma_lds<MT, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 2, SandwichTail>(a, t);
++}
++
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r16(tf::rocm::Nv4Wmma a, TailArgs t) {
++    project_tail<1>(a, t);
++}
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r32(tf::rocm::Nv4Wmma a, TailArgs t) {
++    project_tail<2>(a, t);
++}
++
+ // QK norms (q x qk_scale), RoPE where inv is set, the q and k rows out (k_out may be k); grid (rows, 34).
+ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk(const B* q, const B* k, const int* pos,
+                                                                 const float* inv, float qk_scale, float eps,
+diff --git a/zig/kernels/hip/quant/nvfp4_wmma.hpp b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+index 5a716bbff7..c40d9e7f0d 100644
+--- a/zig/kernels/hip/quant/nvfp4_wmma.hpp
++++ b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+@@ -181,8 +181,15 @@ __device__ __forceinline__ void nv4_store(const Nv4Wmma& a, const Nv4Tile& tile,
+ constexpr int kNv4LdsWaves = 8;
+ constexpr int kNv4R16Waves = 4;  // tf_nv4_r16's
+ 
+-template <int MT, int NT, int MS = 1, int W = kNv4LdsWaves, class Step = Nv4Exact, int DEPTH = 2>
+-__device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a) {
++// Work a workgroup runs after its stores (`on`), with all its threads; the served entries have none.
++struct Nv4NoTail {
++    static constexpr bool on = false;
++    struct Args {};
++    __device__ static void run(const Nv4Wmma&, const Args&) {}
++};
++
++template <int MT, int NT, int MS = 1, int W = kNv4LdsWaves, class Step = Nv4Exact, int DEPTH = 2, class Tail = Nv4NoTail>
++__device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a, const typename Tail::Args& ta = {}) {
+ #if TF_DEVICE_WMMA_GFX12
+     constexpr int kUnits = MT * 16 * 32;                 // 16-byte pieces of a block's activations
+     constexpr int kPer = kUnits / (W * 32);   // pieces a thread stages
+@@ -338,6 +345,11 @@ __device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a) {
+         }
+         return;
+     }
++    if constexpr (Tail::on) {
++        if (active) nv4_store<MW, NT>(a, tile, acc, c16, h, mh * MW * 16);
++        Tail::run(a, ta);
++        return;
++    }
+     if (!active) return;
+     nv4_store<MW, NT>(a, tile, acc, c16, h, mh * MW * 16);
+ #else
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index ef33c9e55c..ae825308ca 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -80,9 +80,11 @@ const nv4_rows = [_]Row{
+     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+ };
+ 
+-// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way.
++// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way: qk_kv, the tails' traps.
+ const mg_text_rows = [_]Row{
+     .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
++    affineTrap("tf_mg_nv4_tail_r16", 256),
++    affineTrap("tf_mg_nv4_tail_r32", 256),
+ };
+ 
+ pub fn find(symbol: []const u8) ?*const Row {
+@@ -159,6 +161,8 @@ pub const unserved = [_][]const u8{
+     "tf_mg_kv_write_fp8",
+     nv4_rows[5].symbol,
+     nv4_rows[6].symbol,
++    mg_text_rows[1].symbol,
++    mg_text_rows[2].symbol,
+ };
+ 
+ pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };
+diff --git a/zig/src/core/contract/hip_records_muse_glimmer.zig b/zig/src/core/contract/hip_records_muse_glimmer.zig
+index d8245fb5ec..28f53e71cb 100644
+--- a/zig/src/core/contract/hip_records_muse_glimmer.zig
++++ b/zig/src/core/contract/hip_records_muse_glimmer.zig
+@@ -37,4 +37,16 @@ pub const records = [_]Record{
+         .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+         .{ .vgprs = 20, .sgprs = 32, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+     } },
++    .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r16", .symbol = "tf_mg_nv4_tail_r16", .image = "muse_glimmer", .threads = 256 }, .usage = .{
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 142, .sgprs = 42, .lds = 8240, .private = 0, .bound = 256, .wave = 32 },
++    } },
++    .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r32", .symbol = "tf_mg_nv4_tail_r32", .image = "muse_glimmer", .threads = 256 }, .usage = .{
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 150, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
++    } },
+ };
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index 403d1ff707..fad4fa2c43 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -62,6 +62,8 @@ const Scratch = struct {
+     pos: u64,
+     meta: u64,
+     groups: u64,
++    /// The fused post-add tail's two tickets, zero between launches.
++    ticket: u64,
+ 
+     fn bytes(chunk: usize, window: usize) usize {
+         return plan(chunk, window, null) catch unreachable;
+@@ -100,6 +102,7 @@ const Scratch = struct {
+             Take.f(&at, r * 4),
+             Take.f(&at, r * @sizeOf(attn.RowMeta)),
+             Take.f(&at, round_rows * @sizeOf(attn.Group)),
++            Take.f(&at, 8),
+         };
+         if (out) |s| {
+             const b = s.buffer.base();
+@@ -120,6 +123,7 @@ const Scratch = struct {
+             s.pos = b + offs[14];
+             s.meta = b + offs[15];
+             s.groups = b + offs[16];
++            s.ticket = b + offs[17];
+         }
+         return at;
+     }
+@@ -198,6 +202,7 @@ pub const Engine = struct {
+         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
+         errdefer e.scratch.buffer.free();
+         _ = try Scratch.plan(chunk, o.window, &e.scratch);
++        try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.ticket), 0, 8));
+         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
+         errdefer e.meta.free();
+         const per = kv.Plan.of(o.window, chunk, 1).streamBytes() + o.stream_spare;
+@@ -244,6 +249,18 @@ pub const Engine = struct {
+         try e.pre.gemm(&e.driver, a, e.stream.handle);
+     }
+ 
++    /// o = x . p, then the sublayer tail h += rms(o) * pw, x = rms(h) * nw: one launch for decode and verify rows.
++    fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
++        const d = e.scratch;
++        const cfg = &e.w.config;
++        if (!gemm and rows <= round_rows and e.launcher.nvfp4_wmma.wmma12) {
++            const t: ops.TailArgs = .{ .h = d.h, .pw = pw, .nw = nw, .x = d.x, .ticket = d.ticket, .peps = cfg.post_norm_eps, .neps = cfg.rms_norm_eps };
++            return e.ops.projectTail(e.stream, x, k, rows, p.part(d.o), t);
++        }
++        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, gemm);
++        try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
++    }
++
+     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
+     fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool) !void {
+         // the previous forward's copies read this host buffer: they finish before it is rewritten
+@@ -365,12 +382,10 @@ pub const Engine = struct {
+                 try e.qkKv(li, inv, rows);
+             } else try e.ops.qk(s, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
+             try e.attend(li, segments, rows, prompt);
+-            try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16, prompt);
+-            try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
++            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
+             try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
+-            try e.project(d.act, &.{l.mlp_down.part(d.o)}, c.intermediate, rows, .bf16, prompt);
+             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
+-            try e.ops.postAddRms(s, d.o, d.h, l.post_ffn_norm, cfg.post_norm_eps, next, cfg.rms_norm_eps, d.x, rows, hidden);
++            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
+             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
+         }
+         if (heads == 0) return null;
+diff --git a/zig/src/families/muse_glimmer/hip/ops.zig b/zig/src/families/muse_glimmer/hip/ops.zig
+index b006473abd..ead3e47a60 100644
+--- a/zig/src/families/muse_glimmer/hip/ops.zig
++++ b/zig/src/families/muse_glimmer/hip/ops.zig
+@@ -45,8 +45,14 @@ pub const QkKvArgs = extern struct {
+     pad: c_int = 0,
+ };
+ 
++/// tf_mg_nv4_tail_r*'s second argument (text.hip TailArgs).
++pub const TailArgs = extern struct { h: u64, pw: u64, nw: u64, x: u64, ticket: u64, peps: f32, neps: f32 };
++/// The row width text.hip's tail keeps in registers (kHidden); its grid, 52 workgroups, stays resident.
++pub const tail_width: usize = 6656;
++
+ comptime {
+     std.debug.assert(@sizeOf(QkKvArgs) == 96);
++    std.debug.assert(@sizeOf(TailArgs) == 48);
+ }
+ 
+ pub const Ops = struct {
+@@ -57,6 +63,8 @@ pub const Ops = struct {
+     qk_fn: Function,
+     qk_kv_fn: Function,
+     softcap_fn: Function,
++    /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
++    tail_fns: [2]Function,
+ 
+     pub fn load(r: *hip.Runtime, device: c_int) !Ops {
+         var buf: [64]u8 = undefined;
+@@ -72,6 +80,7 @@ pub const Ops = struct {
+             .qk_fn = try module.function("tf_mg_qk"),
+             .qk_kv_fn = try module.function("tf_mg_qk_kv"),
+             .softcap_fn = try module.function("tf_mg_softcap"),
++            .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
+         };
+     }
+ 
+@@ -118,6 +127,17 @@ pub const Ops = struct {
+         try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
+     }
+ 
++    /// out = x . W^T for `part` (bf16, n = ldo = tail_width), then postAddRms on its rows, in one launch.
++    pub fn projectTail(o: *const Ops, s: Stream, x: u64, k: usize, rows: usize, part: hip.nvfp4_wmma.Part, t: TailArgs) !void {
++        if (rows == 0 or rows > 32 or part.n != tail_width or part.ldo != tail_width or t.ticket % 8 != 0) return error.Invalid;
++        var a = try hip.nvfp4_wmma.args(x, k, rows, k, &.{part}, .bf16);
++        a.m = @intCast(rows);
++        a.tiles = @intCast(part.n / 16);
++        a.mem[0].tiles = a.tiles;
++        const grid: u32 = @intCast((part.n / 16 + 7) / 8);
++        try go(o.tail_fns[if (rows <= 16) 0 else 1], s, .{ .x = grid }, threads, .{ a, t });
++    }
++
+     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {
+         try go(o.softcap_fn, s, .{ .x = try count(n) }, threads, .{ x, @as(i64, @intCast(n)), cap });
+     }
+diff --git a/zig/tests/hip/contract_muse_glimmer.zig b/zig/tests/hip/contract_muse_glimmer.zig
+index dac1778171..49d5135794 100644
+--- a/zig/tests/hip/contract_muse_glimmer.zig
++++ b/zig/tests/hip/contract_muse_glimmer.zig
+@@ -7,6 +7,7 @@ const Ops = @import("muse_glimmer_ops").Ops;
+ const norm = @import("contract_muse_glimmer_norm.zig");
+ const qk = @import("contract_muse_glimmer_qk.zig");
+ const point = @import("contract_muse_glimmer_point.zig");
++const tail = @import("contract_muse_glimmer_tail.zig");
+ 
+ const g = core.contract.gates;
+ 
+@@ -18,8 +19,10 @@ const Set = struct {
+     short: qk.Qk = undefined,
+     short_kv: qk.Qk = undefined,
+     softcap: point.Softcap = undefined,
++    tails: [2]tail.Tail = undefined,
++    tail_ctl: tail.Tail = undefined,
+ 
+-    fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, profile: Profile) void {
++    fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, l: *const hip.Launcher, profile: Profile) void {
+         for (&t.norms, std.enums.values(norm.Which)) |*x, w| x.* = .init(a, r, s, ops, w, profile);
+         for (&t.qks, [_]bool{ true, false }) |*x, rope| x.* = .init(a, r, s, ops, rope, profile);
+         for (&t.qk_kvs, [_]bool{ true, false }) |*x, rope| {
+@@ -32,6 +35,9 @@ const Set = struct {
+         t.short_kv.short = true;
+         t.short_kv.kv = true;
+         t.softcap = .init(a, r, s, ops, profile);
++        for (&t.tails, std.enums.values(tail.Which)) |*x, w| x.* = .init(a, r, s, ops, l, w, profile);
++        t.tail_ctl = .init(a, r, s, ops, l, .o, profile);
++        t.tail_ctl.control = true;
+     }
+ 
+     fn deinit(t: *Set) void {
+@@ -41,6 +47,8 @@ const Set = struct {
+         t.short.deinit();
+         t.short_kv.deinit();
+         t.softcap.deinit();
++        for (&t.tails) |*x| x.deinit();
++        t.tail_ctl.deinit();
+     }
+ 
+     fn list(t: *Set, a: std.mem.Allocator, out: *std.ArrayList(g.Kernel)) !void {
+@@ -48,6 +56,10 @@ const Set = struct {
+         for (&t.qks) |*x| try out.append(a, x.kernel());
+         for (&t.qk_kvs) |*x| try out.append(a, x.kernel());
+         try out.append(a, t.softcap.kernel());
++        if (t.tails[0].l.nvfp4_wmma.wmma12) {
++            for (&t.tails) |*x| try out.append(a, x.kernel());
++            try out.append(a, t.tail_ctl.kernel());
++        } else std.debug.print("N/A  hip Muse Glimmer nv4 tail: not served off gfx12\n", .{});
+         try out.append(a, t.short.kernel());
+         try out.append(a, t.short_kv.kernel());
+     }
+@@ -63,9 +75,11 @@ pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
+     defer s.deinit();
+     var ops = try Ops.load(&r, 0);
+     defer ops.unload();
++    var l = try hip.Launcher.load(&r, .{}, hip.kernels.images);
++    defer l.unload();
+     const set = try a.create(Set);
+     defer a.destroy(set);
+-    set.init(a, &r, s, &ops, profile);
++    set.init(a, &r, s, &ops, &l, profile);
+     defer set.deinit();
+     var kernels: std.ArrayList(g.Kernel) = .empty;
+     defer kernels.deinit(a);
+diff --git a/zig/tests/hip/contract_muse_glimmer_tail.zig b/zig/tests/hip/contract_muse_glimmer_tail.zig
+new file mode 100644
+index 0000000000..a149dc8e1e
+--- /dev/null
++++ b/zig/tests/hip/contract_muse_glimmer_tail.zig
+@@ -0,0 +1,188 @@
++//! tf_mg_nv4_tail_r16/r32 under the gates: bit-equal to tf_nv4 then tf_mg_post_add_rms, the ticket back at zero.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const mg = @import("muse_glimmer_ops");
++const Rig = @import("contract_rig.zig").Rig;
++const Profile = @import("contract_entry.zig").Profile;
++const m = @import("contract_muse_glimmer_ref.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const nw = hip.nvfp4_wmma;
++const quant = core.quant;
++
++/// The two projections the decode round ends a sublayer with: o (32 heads of 128) and down (the FFN width).
++pub const Which = enum { o, down };
++
++fn depth(s: c.Shape) usize {
++    return s.k + s.n / 256 + 16;
++}
++
++fn served(comptime k: usize) [5]c.Shape {
++    return .{
++        .{ .rows = 1, .n = m.hidden, .k = k },
++        .{ .rows = 4, .n = m.hidden, .k = k },
++        .{ .rows = 16, .n = m.hidden, .k = k },
++        .{ .rows = 17, .n = m.hidden, .k = k },
++        .{ .rows = 32, .n = m.hidden, .k = k },
++    };
++}
++
++const o_full = served(m.q_heads * m.head);
++const down_full = served(m.ffn);
++const o_smoke = [_]c.Shape{ o_full[0], o_full[2] };
++const down_smoke = [_]c.Shape{ down_full[0], down_full[2] };
++
++fn spec(which: Which, profile: Profile, control: bool) c.Spec {
++    return .{
++        .name = if (control) "control: tf_mg_nv4_tail with the next norm's eps 1.0" else switch (which) {
++            .o => "hip Muse Glimmer nv4 tail (o projection)",
++            .down => "hip Muse Glimmer nv4 tail (down projection)",
++        },
++        .replaces = "tf_nv4 (bf16 out) then tf_mg_post_add_rms",
++        .nan = .{ .stated = "byte-identical to the two launches it merges, a NaN row beside finite rows" },
++        // Replacement contract: tf_nv4 and the post-add norm carry their own sums gates.
++        .accum = .none,
++        .depth = depth,
++        .out = .bf16,
++        .in_place = true,
++        .served = switch (which) {
++            .o => m.pick(profile, &o_smoke, &o_full),
++            .down => m.pick(profile, &down_smoke, &down_full),
++        },
++    };
++}
++
++pub const Tail = struct {
++    const vt = g.hooks(Tail);
++    rig: Rig,
++    ops: *const mg.Ops,
++    l: *const hip.Launcher,
++    which: Which,
++    profile: Profile,
++    /// The control's fault: the next norm's eps 1.0 where the merged launches use rms_eps.
++    control: bool = false,
++    arena: std.heap.ArenaAllocator,
++    shape: c.Shape = undefined,
++    global: f32 = 1,
++    want: []const u8 = &.{},
++    dev: struct { x: u64 = 0, pack: u64 = 0, h0: u64 = 0, pw: u64 = 0, nw: u64 = 0, ticket: u64 = 0, o: u64 = 0, h: u64 = 0, out: u64 = 0 } = .{},
++
++    pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const mg.Ops, l: *const hip.Launcher, which: Which, profile: Profile) Tail {
++        return .{ .rig = .{ .a = a, .r = r, .s = s }, .ops = ops, .l = l, .which = which, .profile = profile, .arena = .init(a) };
++    }
++
++    pub fn deinit(t: *Tail) void {
++        t.rig.deinit();
++        t.arena.deinit();
++    }
++
++    pub fn kernel(t: *Tail) g.Kernel {
++        return .{ .spec = spec(t.which, t.profile, t.control), .ctx = t, .vt = &vt, .control = if (t.control) .shapes else null };
++    }
++
++    /// o, h and the next sublayer's x, each (rows, hidden).
++    pub fn count(t: *Tail) usize {
++        return 3 * t.shape.rows * t.shape.n;
++    }
++
++    /// x in [-1, 1) (nonfinite: a NaN in row 1), any code and scale, h the residual, norm weights in [0.5, 1.5).
++    pub fn prepare(t: *Tail, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        const s = shape;
++        if (s.rows == 0 or s.rows > 32 or s.n != mg.tail_width or !nw.fits(s.n, s.k) or !t.l.nvfp4_wmma.wmma12) return false;
++        t.rig.reset();
++        _ = t.arena.reset(.retain_capacity);
++        t.shape = s;
++        const a = t.arena.allocator();
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        const x = try a.alloc(u16, s.rows * s.k);
++        m.randomBf16(rng, x, 1);
++        if (fill == .nonfinite and s.rows >= 2) x[s.k + 3] = c.toBf16(std.math.nan(f32));
++        const codes = try a.alloc(u8, s.n * s.k / 2);
++        rng.bytes(codes);
++        const scales = try a.alloc(u8, s.n * (s.k / quant.nvfp4.group));
++        for (scales) |*b| b.* = rng.uintLessThan(u8, 0x7f);
++        t.global = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(s.k))));
++        const h = try a.alloc(u16, s.rows * s.n);
++        m.randomBf16(rng, h, 4);
++        const w = try a.alloc(f32, 2 * s.n);
++        m.randomF32(rng, w, 0.5, 1.5);
++
++        t.dev.x = try t.rig.input(std.mem.sliceAsBytes(x));
++        const dc = try t.rig.input(codes);
++        const ds = try t.rig.input(scales);
++        t.dev.h0 = try t.rig.input(std.mem.sliceAsBytes(h));
++        t.dev.pw = try t.rig.input(std.mem.sliceAsBytes(w[0..s.n]));
++        t.dev.nw = try t.rig.input(std.mem.sliceAsBytes(w[s.n..]));
++        t.dev.pack = try t.rig.scratch(nw.packBytes(s.n, s.k));
++        t.dev.ticket = try t.rig.scratch(8);
++        const len = s.rows * s.n * 2;
++        t.dev.o = try t.rig.output(len);
++        t.dev.h = try t.rig.output(len);
++        t.dev.out = try t.rig.output(len);
++        try t.l.nvfp4_wmma.pack(t.l.r, dc, ds, t.dev.pack, s.n, s.k, t.rig.s.handle);
++        t.want = try t.merged(a);
++        return true;
++    }
++
++    fn part(t: *const Tail, out: u64) nw.Part {
++        return .{ .pack = t.dev.pack, .out = out, .global = t.global, .n = t.shape.n, .ldo = t.shape.n };
++    }
++
++    /// The launches the tail merges on the prepared inputs, into scratch of their own: o, h, then x.
++    fn merged(t: *Tail, a: std.mem.Allocator) ![]const u8 {
++        const s = t.shape;
++        const len = s.rows * s.n * 2;
++        const o = try t.rig.scratch(len);
++        const h = try t.rig.scratch(len);
++        const out = try t.rig.scratch(len);
++        const st = t.rig.s;
++        const hb: hip.DeviceBuffer = .{ .r = t.rig.r, .ptr = @ptrFromInt(h), .len = len };
++        try hb.copyFromAsync(0, t.dev.h0, len, st);
++        try t.l.nvfp4_wmma.go(t.l.r, t.dev.x, s.k, s.rows, s.k, &.{t.part(o)}, .bf16, st.handle);
++        try t.ops.postAddRms(st, o, h, t.dev.pw, m.post_eps, t.dev.nw, m.rms_eps, out, s.rows, s.n);
++        var all: std.ArrayList(u8) = .empty;
++        for ([_]u64{ o, h, out }) |at| try all.appendSlice(a, try t.rig.bytes(at, len));
++        return all.items;
++    }
++
++    pub fn run(t: *Tail) !void {
++        const s = t.shape;
++        const len = s.rows * s.n * 2;
++        const st = t.rig.s;
++        const hb: hip.DeviceBuffer = .{ .r = t.rig.r, .ptr = @ptrFromInt(t.dev.h), .len = len };
++        try hb.copyFromAsync(0, t.dev.h0, len, st);
++        const neps: f32 = if (t.control) 1.0 else m.rms_eps;
++        const ta: mg.TailArgs = .{ .h = t.dev.h, .pw = t.dev.pw, .nw = t.dev.nw, .x = t.dev.out, .ticket = t.dev.ticket, .peps = m.post_eps, .neps = neps };
++        try t.ops.projectTail(st, t.dev.x, s.k, s.rows, t.part(t.dev.o), ta);
++        try st.synchronize();
++    }
++
++    pub fn replaced(t: *Tail) ![]const u8 {
++        return t.want;
++    }
++
++    /// The merged launches' bytes, a NaN row among finite ones at gate 1, and the ticket back at zero.
++    pub fn check(t: *Tail, at: g.Gate) !?[]const u8 {
++        const got = try t.rig.outputBytes();
++        if (!std.mem.eql(u8, got, t.want)) return "the tail's bytes differ from tf_nv4 then tf_mg_post_add_rms";
++        const ticket = try t.rig.bytes(t.dev.ticket, 8);
++        if (!std.mem.allEqual(u8, ticket, 0)) return "the arrival ticket is not back at zero after the launch";
++        if (at != .nonfinite) return null;
++        var nan: usize = 0;
++        for (0..t.count()) |i| {
++            const hi = std.mem.readInt(u16, got[2 * i ..][0..2], .little);
++            if (hi & 0x7f80 == 0x7f80) nan += 1;
++        }
++        if (nan == 0 or nan == t.count()) return "expected a mix of finite and non-finite outputs";
++        return null;
++    }
++
++    /// Unused: gates 1 and 3 compare bytes with the merged launches, and the spec declares no sums of its own.
++    pub fn reference(_: *Tail, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
++};

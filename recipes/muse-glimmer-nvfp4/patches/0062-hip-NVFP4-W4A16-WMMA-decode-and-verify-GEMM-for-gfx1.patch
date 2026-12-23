@@ -1,0 +1,1725 @@
+From aeacf36d57b2f64154e766b2ad3c4d93692d14eb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:10:46 +0700
+Subject: [PATCH 062/146] hip: NVFP4 W4A16 WMMA decode and verify GEMM for
+ gfx12 over load-time records
+
+Codes and E4M3 scales are repacked once at load into 2304-byte fragment
+records (the checkpoint's bytes, reordered) so each wave streams one
+contiguous region. Every row count runs the same per-output WMMA chain
+over all of K, so a row's bits do not depend on m. Up to 16 rows each
+wave reads its own activations; past 16 the workgroup shares them through
+LDS. Epilogues: f32, BF16, and an exact SwiGLU over gate and up.
+---
+ .../receipts/hip-nvfp4-wmma-gfx1201/README.md |  76 +++
+ .../hip-nvfp4-wmma-gfx1201/baseline.txt       |  16 +
+ .../hip-nvfp4-wmma-gfx1201/shapes.txt         |  85 +++
+ .../hip-nvfp4-wmma-gfx1201/verify.txt         |  10 +
+ tools/bench/hip/nvfp4_wmma_bench.hip          | 430 +++++++++++++++
+ tools/bench/hip/nvfp4_wmma_verify.hip         | 290 ++++++++++
+ zig/kernels/hip/quant/nvfp4_wmma.hpp          | 512 ++++++++++++++++++
+ zig/kernels/hip/tiles/dot2_tiles.hip          |   1 +
+ zig/src/hip/launches.zig                      |   4 +
+ zig/src/hip/launches/nvfp4_wmma.zig           | 171 ++++++
+ zig/src/hip/root.zig                          |   1 +
+ 11 files changed, 1596 insertions(+)
+ create mode 100644 docs/receipts/hip-nvfp4-wmma-gfx1201/README.md
+ create mode 100644 docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt
+ create mode 100644 docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt
+ create mode 100644 docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt
+ create mode 100644 tools/bench/hip/nvfp4_wmma_bench.hip
+ create mode 100644 tools/bench/hip/nvfp4_wmma_verify.hip
+ create mode 100644 zig/kernels/hip/quant/nvfp4_wmma.hpp
+ create mode 100644 zig/src/hip/launches/nvfp4_wmma.zig
+
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/README.md b/docs/receipts/hip-nvfp4-wmma-gfx1201/README.md
+new file mode 100644
+index 0000000000..13952a1320
+--- /dev/null
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/README.md
+@@ -0,0 +1,76 @@
++# ModelOpt NVFP4 W4A16 WMMA decode and verify GEMM on gfx1201
++
++Kernel `zig/kernels/hip/quant/nvfp4_wmma.hpp`, launch `zig/src/hip/launches/nvfp4_wmma.zig`.
++Benches `tools/bench/hip/nvfp4_wmma_bench.hip` (per shape) and `tools/bench/hip/nvfp4_wmma_verify.hip` (whole verify, baseline).
++
++## Setup
++
++- One AMD Radeon AI PRO R9700 (gfx1201, 32 GiB, stock 300 W), ROCm 7 hipcc, `-O2 -ffp-contract=off`, wave32.
++- Measured roof: 635 GB/s DRAM (nontemporal 16-byte reads over 12 × 512 MiB), BF16 WMMA 196 TFLOPS.
++- Shapes are Muse-Glimmer-1.5-30B's: hidden 6656, ffn 19968, q|k|v|gate 8704, o 6656 × 4096, vocab 202048.
++- Cold: per shape at least 8 distinct weight copies totalling at least 512 MiB, rotated across back-to-back launches.
++  Whole verify: 52 distinct layers plus lm_head, 14.911 GB of random weights, the model's own byte count.
++- Weight bytes are n × k × 9 / 16 (codes and E4M3 scales); % of roof = those bytes / time / 635 GB/s.
++
++## Whole verify (`verify.txt`)
++
++Four launches a layer (q|k|v|gate BF16, o f32, gate|up with the SwiGLU epilogue, down f32), 52 layers, then lm_head.
++
++| rows | ms | % of 23.48 ms roof |
++|---:|---:|---:|
++| 1 | 25.54 | 91.9 |
++| 2 | 25.75 | 91.2 |
++| 4 | 25.85 | 90.8 |
++| 8 | 26.08 | 90.0 |
++| 16 | 26.59 | 88.3 |
++| 32 | 28.71 | 81.8 |
++| 64 | 40.73 | 57.7 |
++| 128 | 82.82 | 28.4 (BF16 WMMA compute roof 34.6 ms: 42%) |
++
++Rows 1 to 16 stay within 4% of each other, flat on bandwidth. The bend starts past 32 rows. By 64 rows the
++time follows compute: per-wave dequantization plus WMMA, with one wave a 16-column tile (416 tiles for o and down).
++
++## Per shape (`shapes.txt`)
++
++Exactness and invariance are checked on every shape. f64 reference with BF16 dequantization:
++max |error| / (Σ|term| · (k/16 + 32) · 2⁻²⁴ plus the output's rounding) is ≤ 0.006 for f32 out and 0.705 for SwiGLU BF16.
++Invariance: 0 rows differ in bits across m = 1, 2, 4, 8, 16, 32, 64, 128, on both the register path and the LDS path.
++
++| shape | m=1 | m=16 | m=32 | m=64 | m=128 |
++|---|---:|---:|---:|---:|---:|
++| gate\|up + SwiGLU 2×19968×6656 | 93.5% | 90.2% | 89.7% | 58.0% | 23.9% |
++| down 6656×19968 (pairs) | 94.7% | 92.8% | 78.9% | 48.9% | 21.4% |
++| q\|k\|v\|gate 8704×6656 | 86.5% | 84.1% | 71.1% | 45.2% | 20.4% |
++| o 6656×4096 | 74.9% | 70.7% | 67.7% | 44.1% | 20.5% |
++| lm_head 202048×6656 (8 rotating copies) | 82.5% | 74.2% | 73.7% | 55.6% | 24.0% |
++| drafter k\|v 2×1024×6656 | 54.7% | 53.2% | 38.6% | 26.7% | 16.9% |
++
++Read-pattern ceilings from the same buffers: on the 17 MB o, a plain linear read reaches 89% and the record pattern 86%.
++o is limited by launch ramp and drain, not by its loop. lm_head reaches 98% inside the whole verify (1.21 ms), where it
++is one buffer read once. Rotating 8 × 757 MB copies costs it the difference in this table.
++A lone small projection, such as drafter k|v, cannot fill the card. Group it with its q (and gate) in one launch.
++
++## Layout finding
++
++The checkpoint layout (codes (n, k/2), scales (n, k/16)) gives each wave 16 rows × 128-byte visits.
++The read pattern alone, with no math, then reaches 33–60% of roof; 512-byte visits reach 79–87%.
++The load-time records (`pack`, same bytes) stream one contiguous region a wave and reach 86–99%.
++
++## Baseline (`baseline.txt`)
++
++Scalar `tf_nvfp4_col1..4` / `tf_nvfp4_gemm` (native layout, BF16-widened scales), same cold method:
++
++Speedup of the WMMA kernel over the scalar kernel (scalar µs in brackets):
++
++| shape | m=1 | m=4 | m=16 | m=64 |
++|---|---:|---:|---:|---:|
++| q\|k\|v\|gate | 1.6× (97) | 2.4× (146) | 55.8× (3742) | 36.3× (3707) |
++| o | 2.1× (70) | 2.3× (77) | 51.8× (1790) | 36.1× (1775) |
++| gate\|up 39936×6656 | 5.8× (1460) | 6.5× (1617) | 27.5× (7388) | 24.2× (7653) |
++| down | 1.7× (239) | 2.1× (310) | 35.4× (4497) | 23.5× (4678) |
++
++The scalar decode columns reach 34–53% of roof at m=1. Its 64-row tile, used from 16 rows up, reaches 1–3%.
++
++## Not covered here
++
++Attention, norms and the other kernels between projections. The served verify is these 25.5–26.6 ms plus those.
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt b/docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt
+new file mode 100644
+index 0000000000..a38d64df45
+--- /dev/null
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt
+@@ -0,0 +1,16 @@
++  qkvg    m=  1  scalar tf_nvfp4     97.1 us ( 52.8% of 635, BF16-table bytes  58.7%)  wmma    60.3 us ( 85.1%)  x1.6
++  qkvg    m=  4  scalar tf_nvfp4    145.7 us ( 35.2% of 635, BF16-table bytes  39.1%)  wmma    60.7 us ( 84.6%)  x2.4
++  qkvg    m= 16  scalar tf_nvfp4   3741.8 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    67.1 us ( 76.5%)  x55.8
++  qkvg    m= 64  scalar tf_nvfp4   3706.8 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma   102.0 us ( 50.3%)  x36.3
++  o       m=  1  scalar tf_nvfp4     70.4 us ( 34.3% of 635, BF16-table bytes  38.1%)  wmma    32.8 us ( 73.6%)  x2.1
++  o       m=  4  scalar tf_nvfp4     77.3 us ( 31.3% of 635, BF16-table bytes  34.7%)  wmma    33.2 us ( 72.7%)  x2.3
++  o       m= 16  scalar tf_nvfp4   1790.2 us (  1.3% of 635, BF16-table bytes   1.5%)  wmma    34.6 us ( 69.9%)  x51.8
++  o       m= 64  scalar tf_nvfp4   1775.0 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    49.1 us ( 49.2%)  x36.1
++  gateup  m=  1  scalar tf_nvfp4   1460.1 us ( 16.1% of 635, BF16-table bytes  17.9%)  wmma   250.9 us ( 93.8%)  x5.8
++  gateup  m=  4  scalar tf_nvfp4   1616.9 us ( 14.6% of 635, BF16-table bytes  16.2%)  wmma   250.3 us ( 94.1%)  x6.5
++  gateup  m= 16  scalar tf_nvfp4   7387.6 us (  3.2% of 635, BF16-table bytes   3.5%)  wmma   268.3 us ( 87.8%)  x27.5
++  gateup  m= 64  scalar tf_nvfp4   7653.1 us (  3.1% of 635, BF16-table bytes   3.4%)  wmma   315.6 us ( 74.6%)  x24.2
++  down    m=  1  scalar tf_nvfp4    238.5 us ( 49.4% of 635, BF16-table bytes  54.8%)  wmma   143.2 us ( 82.2%)  x1.7
++  down    m=  4  scalar tf_nvfp4    309.9 us ( 38.0% of 635, BF16-table bytes  42.2%)  wmma   145.0 us ( 81.2%)  x2.1
++  down    m= 16  scalar tf_nvfp4   4497.4 us (  2.6% of 635, BF16-table bytes   2.9%)  wmma   127.0 us ( 92.7%)  x35.4
++  down    m= 64  scalar tf_nvfp4   4677.6 us (  2.5% of 635, BF16-table bytes   2.8%)  wmma   198.9 us ( 59.2%)  x23.5
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt b/docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt
+new file mode 100644
+index 0000000000..b82d30fb20
+--- /dev/null
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt
+@@ -0,0 +1,85 @@
++23cce474a1bf3cefb40b5cf4765adac2  nv4bench
++qkvg      N=  8704 K= 6656 mem=1 epi=0 nt=1 waves=4  L=17  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    54.70 us   595.8 GB/s   93.8% of 635
++  pattern V=-1    58.21 us   559.8 GB/s   88.2% of 635
++  pattern V=-2    54.41 us   599.0 GB/s   94.3% of 635
++  M=  1     59.30 us   549.6 GB/s   86.5% of 635
++  M=  2     59.78 us   545.2 GB/s   85.9% of 635
++  M=  4     59.73 us   545.6 GB/s   85.9% of 635
++  M=  8     60.41 us   539.4 GB/s   85.0% of 635
++  M= 16     61.05 us   533.8 GB/s   84.1% of 635
++  M= 32     72.22 us   451.2 GB/s   71.1% of 635
++  M= 64    113.49 us   287.1 GB/s   45.2% of 635
++  M=128    251.66 us   129.5 GB/s   20.4% of 635
++o         N=  6656 K= 4096 mem=1 epi=0 nt=1 waves=4  L=36  exact(f64 bound ratio max)=0.006 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    28.01 us   547.5 GB/s   86.2% of 635
++  pattern V=-1    37.45 us   409.5 GB/s   64.5% of 635
++  pattern V=-2    27.21 us   563.6 GB/s   88.8% of 635
++  M=  1     32.24 us   475.7 GB/s   74.9% of 635
++  M=  2     32.61 us   470.3 GB/s   74.1% of 635
++  M=  4     32.79 us   467.7 GB/s   73.6% of 635
++  M=  8     33.49 us   457.8 GB/s   72.1% of 635
++  M= 16     34.16 us   448.9 GB/s   70.7% of 635
++  M= 32     35.69 us   429.7 GB/s   67.7% of 635
++  M= 64     54.77 us   280.0 GB/s   44.1% of 635
++  M=128    118.09 us   129.9 GB/s   20.5% of 635
++gateup    N= 39936 K= 6656 mem=2 epi=2 nt=2 waves=4  L=8  exact(f64 bound ratio max)=0.705 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0   237.62 us   629.2 GB/s   99.1% of 635
++  pattern V=-1   245.74 us   608.5 GB/s   95.8% of 635
++  pattern V=-2   241.43 us   619.3 GB/s   97.5% of 635
++  M=  1    251.95 us   593.5 GB/s   93.5% of 635
++  M=  2    253.24 us   590.4 GB/s   93.0% of 635
++  M=  4    252.98 us   591.0 GB/s   93.1% of 635
++  M=  8    256.00 us   584.1 GB/s   92.0% of 635
++  M= 16    260.94 us   573.0 GB/s   90.2% of 635
++  M= 32    262.45 us   569.7 GB/s   89.7% of 635
++  M= 64    406.02 us   368.3 GB/s   58.0% of 635
++  M=128    983.28 us   152.1 GB/s   23.9% of 635
++down      N=  6656 K=19968 mem=1 epi=0 nt=1 waves=4  L=8  exact(f64 bound ratio max)=0.002 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0   121.35 us   616.1 GB/s   97.0% of 635
++  pattern V=-1   121.91 us   613.2 GB/s   96.6% of 635
++  pattern V=-2   129.85 us   575.7 GB/s   90.7% of 635
++  M=  1    127.03 us   588.5 GB/s   92.7% of 635
++  M=  2    126.65 us   590.3 GB/s   93.0% of 635
++  M=  4    126.69 us   590.1 GB/s   92.9% of 635
++  M=  8    127.02 us   588.6 GB/s   92.7% of 635
++  M= 16    130.52 us   572.8 GB/s   90.2% of 635
++  M= 32    148.77 us   502.5 GB/s   79.1% of 635
++  M= 64    239.95 us   311.6 GB/s   49.1% of 635
++  M=128    547.93 us   136.4 GB/s   21.5% of 635
++lm_head   N=202048 K= 6656 mem=1 epi=0 nt=1 waves=4  L=8  exact(f64 bound ratio max)=0.004 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0  1414.83 us   534.7 GB/s   84.2% of 635
++  pattern V=-1  1189.26 us   636.1 GB/s  100.2% of 635
++  pattern V=-2  1394.23 us   542.6 GB/s   85.4% of 635
++  M=  1   1443.59 us   524.0 GB/s   82.5% of 635
++  M=  2   1454.75 us   520.0 GB/s   81.9% of 635
++  M=  4   1479.59 us   511.3 GB/s   80.5% of 635
++  M=  8   1551.48 us   487.6 GB/s   76.8% of 635
++  M= 16   1606.03 us   471.0 GB/s   74.2% of 635
++  M= 32   1616.83 us   467.9 GB/s   73.7% of 635
++  M= 64   2141.93 us   353.2 GB/s   55.6% of 635
++  M=128   4958.65 us   152.6 GB/s   24.0% of 635
++dkv       N=  2048 K= 6656 mem=2 epi=0 nt=1 waves=4  L=71  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    33.14 us   231.4 GB/s   36.4% of 635
++  pattern V=-1    28.46 us   269.4 GB/s   42.4% of 635
++  pattern V=-2    15.67 us   489.4 GB/s   77.1% of 635
++  M=  1     22.07 us   347.5 GB/s   54.7% of 635
++  M=  2     22.11 us   346.8 GB/s   54.6% of 635
++  M=  4     22.27 us   344.4 GB/s   54.2% of 635
++  M=  8     22.58 us   339.6 GB/s   53.5% of 635
++  M= 16     22.68 us   338.1 GB/s   53.2% of 635
++  M= 32     31.30 us   244.9 GB/s   38.6% of 635
++  M= 64     45.24 us   169.5 GB/s   26.7% of 635
++  M=128     71.30 us   107.5 GB/s   16.9% of 635
++down      N=  6656 K=19968 mem=1 epi=0 nt=2 waves=4  L=8  exact(f64 bound ratio max)=0.002 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0   121.16 us   617.1 GB/s   97.2% of 635
++  pattern V=-1   121.22 us   616.7 GB/s   97.1% of 635
++  pattern V=-2   129.76 us   576.1 GB/s   90.7% of 635
++  M=  1    124.36 us   601.2 GB/s   94.7% of 635
++  M=  2    124.87 us   598.7 GB/s   94.3% of 635
++  M=  4    125.62 us   595.1 GB/s   93.7% of 635
++  M=  8    126.25 us   592.2 GB/s   93.3% of 635
++  M= 16    126.90 us   589.1 GB/s   92.8% of 635
++  M= 32    149.24 us   500.9 GB/s   78.9% of 635
++  M= 64    240.77 us   310.5 GB/s   48.9% of 635
++  M=128    549.84 us   136.0 GB/s   21.4% of 635
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt b/docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt
+new file mode 100644
+index 0000000000..6702cd8c35
+--- /dev/null
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt
+@@ -0,0 +1,10 @@
++8e37e7729fd239f0b637f64d0601c465  nv4verify
++whole verify: 52 layers x 272.2 MB + lm_head 756.5 MB = 14.911 GB; roof at 635 GB/s 23.48 ms
++  m=  1  verify  25.539 ms ( 91.9% of roof)  52 layers  24.325 ms  lm_head  1.214 ms  one layer (warm-ish)  472.7 us
++  m=  2  verify  25.747 ms ( 91.2% of roof)  52 layers  24.529 ms  lm_head  1.218 ms  one layer (warm-ish)  471.6 us
++  m=  4  verify  25.851 ms ( 90.8% of roof)  52 layers  24.620 ms  lm_head  1.231 ms  one layer (warm-ish)  476.6 us
++  m=  8  verify  26.082 ms ( 90.0% of roof)  52 layers  24.809 ms  lm_head  1.273 ms  one layer (warm-ish)  478.8 us
++  m= 16  verify  26.593 ms ( 88.3% of roof)  52 layers  25.257 ms  lm_head  1.336 ms  one layer (warm-ish)  485.3 us
++  m= 32  verify  28.713 ms ( 81.8% of roof)  52 layers  27.347 ms  lm_head  1.367 ms  one layer (warm-ish)  517.8 us
++  m= 64  verify  40.728 ms ( 57.7% of roof)  52 layers  38.991 ms  lm_head  1.737 ms  one layer (warm-ish)  736.4 us
++  m=128  verify  82.821 ms ( 28.4% of roof)  52 layers  79.213 ms  lm_head  3.609 ms  one layer (warm-ish) 1628.9 us
+diff --git a/tools/bench/hip/nvfp4_wmma_bench.hip b/tools/bench/hip/nvfp4_wmma_bench.hip
+new file mode 100644
+index 0000000000..46bca8b086
+--- /dev/null
++++ b/tools/bench/hip/nvfp4_wmma_bench.hip
+@@ -0,0 +1,430 @@
++// Cold microbench and exactness check for quant/nvfp4_wmma.hpp on one gfx12 card.
++// hipcc -O3 --offload-arch=gfx1201 -I zig/kernels/hip tools/bench/hip/nvfp4_wmma_bench.hip -o nv4bench
++// ./nv4bench [shape ...]: shape = name:N:K[:members[:epi]]; prints us, GB/s of weight bytes, exactness, invariance.
++
++#include <hip/hip_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "quant/nvfp4_tiles.hpp"
++#include "quant/nvfp4_wmma.hpp"
++
++using tf::rocm::Nv4Wmma;
++
++#define CK(x)                                                                         \
++    do {                                                                              \
++        hipError_t e_ = (x);                                                          \
++        if (e_ != hipSuccess) {                                                       \
++            fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_)); \
++            exit(1);                                                                  \
++        }                                                                             \
++    } while (0)
++
++__global__ void __launch_bounds__(256) bench_pack(const uint8_t* c, const uint8_t* s, uint8_t* p, int n, int k) {
++    tf::rocm::nv4_pack(c, s, p, n, k);
++}
++
++template <int MT, int NT, int D>
++__global__ void __launch_bounds__(256) bench_nv4(Nv4Wmma a) {
++    tf::rocm::nv4_wmma_tile<MT, NT, tf::rocm::Nv4Exact, D>(a);
++}
++
++// The kernel's weight reads alone (no dequant, no WMMA): the access pattern's own roof. V = 16-byte loads a lane makes
++// per row visit (native layout); V = 0 reads the same bytes as one contiguous stream a wave (a repacked layout).
++template <int V>
++__global__ void __launch_bounds__(256) bench_pattern(Nv4Wmma a, int tiles) {
++    using namespace tf::rocm;
++    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c16 = lane & 15, h = lane >> 4;
++    const long long krow = a.k / 2, srow = a.k / 16;
++    const int col = blockIdx.x * 16;
++    unsigned acc = 0;
++    if constexpr (V == 0) {
++        const long long bytes = 16 * (krow + srow) / 16;  // u32x4 a tile
++        const long long c0 = 0, c1 = bytes;
++        const nv4_u32x4* p = reinterpret_cast<const nv4_u32x4*>(a.mem[0].pack) + col * (krow + srow) / 16;
++        for (long long i = c0 + lane; i < c1; i += 32 * 4) {
++#pragma unroll
++            for (int u = 0; u < 4; ++u) {
++                if (i + u * 32 < c1) {
++                    nv4_u32x4 v = __builtin_nontemporal_load(p + i + u * 32);
++                    acc ^= v[0] ^ v[1] ^ v[2] ^ v[3];
++                }
++            }
++        }
++    } else {
++        const int span = 32 * V;  // K a lane half covers a visit
++        const int blocks = a.k / (2 * span), b0 = 0, b1 = blocks;
++        const nv4_u32x4* wp = reinterpret_cast<const nv4_u32x4*>(a.mem[0].pack + (col + c16) * krow + h * span / 2);
++        const unsigned char* sp = a.mem[0].pack + (col + c16) * srow + h * span / 16;
++        for (int b = b0; b < b1; ++b) {
++#pragma unroll
++            for (int q = 0; q < V; ++q) {
++                nv4_u32x4 v = __builtin_nontemporal_load(wp + b * V * 2 + q);
++                acc ^= v[0] ^ v[1] ^ v[2] ^ v[3];
++            }
++#pragma unroll
++            for (int q = 0; q < V / 4; ++q) {
++                nv4_u32x2 sv = __builtin_nontemporal_load(reinterpret_cast<const nv4_u32x2*>(sp + b * span / 8) + q);
++                acc ^= sv[0] ^ sv[1];
++            }
++        }
++    }
++    if (acc == 0x12345678u) static_cast<float*>(a.mem[0].out)[0] = 1.f;
++}
++
++// A plain grid-stride read of the same bytes: what one launch of this size can reach at all.
++__global__ void __launch_bounds__(256) bench_linear(const tf::rocm::nv4_u32x4* p, long long n, unsigned* out) {
++    unsigned acc = 0;
++    for (long long i = blockIdx.x * 256ll + threadIdx.x; i < n; i += gridDim.x * 256ll) {
++        tf::rocm::nv4_u32x4 v = __builtin_nontemporal_load(p + i);
++        acc ^= v[0] ^ v[1] ^ v[2] ^ v[3];
++    }
++    if (acc == 0x12345678u) out[0] = acc;
++}
++
++static double e4m3(uint8_t b) {
++    int s = b >> 7, e = (b >> 3) & 15, m = b & 7;
++    double v = e == 0 ? std::ldexp(m / 8.0, -6) : std::ldexp(1 + m / 8.0, e - 7);
++    return s ? -v : v;
++}
++static double e2m1(int c) {
++    static const double l[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
++    return (c & 8) ? -l[c & 7] : l[c & 7];
++}
++static float bf2f(uint16_t b) {
++    uint32_t u = static_cast<uint32_t>(b) << 16;
++    float f;
++    memcpy(&f, &u, 4);
++    return f;
++}
++static uint16_t f2bf(float f) {
++    uint32_t u;
++    memcpy(&u, &f, 4);
++    return static_cast<uint16_t>((u + ((u >> 16) & 1u) + 0x7fffu) >> 16);
++}
++
++struct Shape {
++    std::string name;
++    int n, k, members, epi;
++};
++
++static uint64_t rng = 0x9e3779b97f4a7c15ull;
++static uint32_t rnd() {
++    rng ^= rng << 13;
++    rng ^= rng >> 7;
++    rng ^= rng << 17;
++    return static_cast<uint32_t>(rng >> 16);
++}
++
++static int g_nt_override = 0, g_waves = 4;
++
++template <int MT, int NT, int MS = 1>
++__global__ void __launch_bounds__(256) bench_lds(Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<MT, NT, MS>(a);
++}
++
++static int g_depth = 2, g_lds = 0;
++template <int MT, int NT>
++static void go(const Nv4Wmma& a, int grid, hipStream_t s) {
++    auto f = g_depth == 2 ? bench_nv4<MT, NT, 2> : g_depth == 3 ? bench_nv4<MT, NT, 3> : bench_nv4<MT, NT, 4>;
++    f<<<(grid + g_waves - 1) / g_waves, 32 * g_waves, 0, s>>>(a);
++}
++template <int MT, int NT>
++static void go_lds(const Nv4Wmma& a, int grid, hipStream_t s) {
++    bench_lds<MT, NT><<<(grid + 7) / 8, 256, 0, s>>>(a);
++}
++static void launch(const Nv4Wmma& a, int nt, int grid, hipStream_t s) {
++    const int m = a.m;
++    if (g_lds && m > 32) {
++        // the served policy past 32 rows: one tile a wave, SwiGLU across waves, 128 rows split over two waves
++        Nv4Wmma b = a;
++        const int parts = a.epi == 2 ? 2 : 1;
++        if (a.epi != 2 && nt == 2) {
++            b.tiles = a.tiles * 2;
++            for (int i = 0; i < b.members; ++i) b.mem[i].tiles *= 2;
++        }
++        const int tiles = b.tiles;
++        if (m <= 64) bench_lds<4, 1, 1><<<(tiles + 8 / parts - 1) / (8 / parts), 256, 0, s>>>(b);
++        else bench_lds<8, 1, 2><<<(tiles + 4 / parts - 1) / (4 / parts), 256, 0, s>>>(b);
++        return;
++    }
++    if (g_lds && (m > 16 || g_lds == 2)) {
++        if (nt == 1) {
++            if (m <= 16) go_lds<1, 1>(a, grid, s);
++            else if (m <= 32) go_lds<2, 1>(a, grid, s);
++            else if (m <= 64) go_lds<4, 1>(a, grid, s);
++            else go_lds<8, 1>(a, grid, s);
++        } else {
++            if (m <= 16) go_lds<1, 2>(a, grid, s);
++            else if (m <= 32) go_lds<2, 2>(a, grid, s);
++            else if (m <= 64) go_lds<4, 2>(a, grid, s);
++            else go_lds<8, 2>(a, grid, s);
++        }
++        return;
++    }
++    if (nt == 1) {
++        if (m <= 16) go<1, 1>(a, grid, s);
++        else if (m <= 32) go<2, 1>(a, grid, s);
++        else if (m <= 64) go<4, 1>(a, grid, s);
++        else go<8, 1>(a, grid, s);
++    } else {
++        if (m <= 16) go<1, 2>(a, grid, s);
++        else if (m <= 32) go<2, 2>(a, grid, s);
++        else if (m <= 64) go<4, 2>(a, grid, s);
++        else go<8, 2>(a, grid, s);
++    }
++}
++
++int main(int argc, char** argv) {
++    std::vector<Shape> shapes;
++    const char* defs[] = {"qkvg:8704:6656", "qg:8192:6656:2", "kv:512:6656:2", "o:6656:4096", "gateup:39936:6656:2:2",
++                          "gu_plain:39936:6656:2", "down:6656:19968", "lm_head:202048:6656", "dkv:2048:6656:2"};
++    std::vector<std::string> args;
++    int reps = 20;
++    std::vector<int> ms = {1, 2, 4, 8, 16, 32, 64, 128};
++    bool check = true;
++    for (int i = 1; i < argc; ++i) {
++        std::string s = argv[i];
++        if (s.rfind("--lds=", 0) == 0) g_lds = atoi(s.c_str() + 6);
++        else if (s.rfind("--depth=", 0) == 0) g_depth = atoi(s.c_str() + 8);
++        else if (s.rfind("--waves=", 0) == 0) g_waves = atoi(s.c_str() + 8);
++        else if (s.rfind("--nt=", 0) == 0) g_nt_override = atoi(s.c_str() + 5);
++        else if (s.rfind("--reps=", 0) == 0) reps = atoi(s.c_str() + 7);
++        else if (s == "--nocheck") check = false;
++        else if (s.rfind("--m=", 0) == 0) {
++            ms.clear();
++            for (char* p = argv[i] + 4; *p;) {
++                ms.push_back(strtol(p, &p, 10));
++                if (*p == ',') ++p;
++            }
++        } else args.push_back(s);
++    }
++    if (args.empty())
++        for (auto d : defs) args.push_back(d);
++    for (auto& s : args) {
++        Shape sh{"", 0, 0, 1, 0};
++        char nm[64];
++        int n = 0, k = 0, mem = 1, epi = 0;
++        int got = sscanf(s.c_str(), "%63[^:]:%d:%d:%d:%d", nm, &n, &k, &mem, &epi);
++        if (got < 3) {
++            fprintf(stderr, "bad shape %s\n", s.c_str());
++            return 2;
++        }
++        sh.name = nm;
++        sh.n = n;
++        sh.k = k;
++        sh.members = mem;
++        sh.epi = epi;
++        shapes.push_back(sh);
++    }
++
++    setvbuf(stdout, nullptr, _IOLBF, 0);
++    hipStream_t st;
++    CK(hipStreamCreate(&st));
++    hipEvent_t e0, e1;
++    CK(hipEventCreate(&e0));
++    CK(hipEventCreate(&e1));
++    const int MMAX = 128;
++
++    for (const Shape& sh : shapes) {
++        const int N = sh.n, K = sh.k, mem = sh.members;
++        const int nper = N / mem;  // columns a member
++        const size_t cbytes = static_cast<size_t>(N) * K / 2, sbytes = static_cast<size_t>(N) * K / 16;
++        const size_t wbytes = cbytes + sbytes;
++        const int L = std::max<int>(8, static_cast<int>((512ull << 20) / wbytes + 1));
++        std::vector<uint8_t> hc(cbytes), hs(sbytes);
++        for (auto& b : hc) b = static_cast<uint8_t>(rnd());
++        for (auto& b : hs) {
++            uint32_t r = rnd() % 64;
++            b = r == 0 ? 0 : static_cast<uint8_t>(0x18 + rnd() % 0x30);
++        }
++        std::vector<float> globals(mem);
++        for (int i = 0; i < mem; ++i) globals[i] = 0.0003f * (i + 1);
++        std::vector<uint16_t> hx(static_cast<size_t>(MMAX) * K);
++        for (auto& v : hx) v = f2bf((static_cast<int>(rnd() % 20001) - 10000) / 2500.0f);
++
++        std::vector<uint8_t*> dc(L);
++        uint8_t *tc, *ts;
++        CK(hipMalloc(&tc, cbytes));
++        CK(hipMalloc(&ts, sbytes));
++        CK(hipMemcpy(tc, hc.data(), cbytes, hipMemcpyHostToDevice));
++        CK(hipMemcpy(ts, hs.data(), sbytes, hipMemcpyHostToDevice));
++        const long long pth = static_cast<long long>(N / 16) * (K / 256) * 32;
++        for (int l = 0; l < L; ++l) {
++            CK(hipMalloc(&dc[l], cbytes + sbytes));
++            bench_pack<<<static_cast<unsigned>((pth + 255) / 256), 256, 0, st>>>(tc, ts, dc[l], N, K);
++        }
++        CK(hipStreamSynchronize(st));
++        CK(hipFree(tc));
++        CK(hipFree(ts));
++        void* dx;
++        CK(hipMalloc(&dx, hx.size() * 2));
++        CK(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
++        const int osz = sh.epi == 0 ? 4 : 2;
++        const int ocols = sh.epi == 2 ? nper : N;
++        void* dout;
++        CK(hipMalloc(&dout, static_cast<size_t>(MMAX) * N * 4));
++
++        const int nt = sh.epi == 2 ? 2 : (g_nt_override ? g_nt_override : 1);
++        auto make = [&](int l, int m) {
++            Nv4Wmma a{};
++            a.x = dx;
++            a.ldx = K;
++            a.m = m;
++            a.k = K;
++            a.members = sh.epi == 2 ? 2 : mem;
++            a.epi = sh.epi;
++            int tiles = 0;
++            const int cols_per = sh.epi == 2 ? 16 : 16 * nt;
++            for (int i = 0; i < a.members; ++i) {
++                auto& M = a.mem[i];
++                M.pack = dc[l] + static_cast<size_t>(i) * nper * K / 16 * 9;
++                M.global = globals[i];
++                M.n = nper;
++                M.ldo = ocols;
++                M.out = static_cast<char*>(dout) + static_cast<size_t>(sh.epi == 2 ? 0 : i * nper) * osz;
++                if (sh.epi != 2 || i == 0) tiles += nper / cols_per;
++                M.tiles = tiles;
++            }
++            if (sh.epi == 2) a.mem[1].tiles = tiles;
++            a.tiles = tiles;
++            return std::make_pair(a, tiles);
++        };
++
++        // exactness and row invariance
++        std::vector<std::vector<uint8_t>> outs;
++        double worst = 0;
++        long long bad = 0;
++        if (check) {
++            for (int m : ms) {
++                auto [a, grid] = make(0, m);
++                CK(hipMemsetAsync(dout, 0xff, static_cast<size_t>(MMAX) * N * 4, st));
++                launch(a, nt, grid, st);
++                CK(hipStreamSynchronize(st));
++                std::vector<uint8_t> o(static_cast<size_t>(m) * ocols * osz);
++                CK(hipMemcpy(o.data(), dout, o.size(), hipMemcpyDeviceToHost));
++                outs.push_back(o);
++            }
++            // invariance: row r of every m equals the widest run's row r
++            const auto& wide = outs.back();
++            for (size_t i = 0; i < ms.size(); ++i) {
++                const size_t rb = static_cast<size_t>(ocols) * osz;
++                for (int r = 0; r < ms[i]; ++r) bad += memcmp(outs[i].data() + r * rb, wide.data() + r * rb, rb) != 0;
++            }
++            // f64 reference on sampled columns of the widest run
++            const int mw = ms.back();
++            const int csample = std::min(ocols, 384);
++            for (int ci = 0; ci < csample; ++ci) {
++                const int col = static_cast<int>((static_cast<long long>(ci) * 7919) % ocols);
++                for (int r = 0; r < mw; r += std::max(1, mw / 8)) {
++                    double ref[2], mag[2];
++                    const int parts = sh.epi == 2 ? 2 : 1;
++                    for (int p = 0; p < parts; ++p) {
++                        const int gcol = sh.epi == 2 ? p * nper + col : col;
++                        const int mi = gcol / nper;
++                        double acc = 0, ab = 0;
++                        for (int j = 0; j < K; ++j) {
++                            uint8_t byte = hc[static_cast<size_t>(gcol) * K / 2 + j / 2];
++                            int code = (j & 1) ? byte >> 4 : byte & 15;
++                            double w = e2m1(code) * e4m3(hs[static_cast<size_t>(gcol) * K / 16 + j / 16]);
++                            double t = w * bf2f(hx[static_cast<size_t>(r) * K + j]);
++                            acc += t;
++                            ab += std::fabs(t);
++                        }
++                        ref[p] = acc * globals[mi];
++                        mag[p] = ab * globals[mi];
++                    }
++                    const double u = std::ldexp(1.0, -24);
++                    const double gam = (K / 16.0 + 32) * u;
++                    double got, want, bound;
++                    if (sh.epi == 2) {
++                        uint16_t b;
++                        memcpy(&b, wide.data() + (static_cast<size_t>(r) * ocols + col) * 2, 2);
++                        got = bf2f(b);
++                        double g = ref[0], up = ref[1];
++                        double sg = 1 / (1 + std::exp(-g));
++                        want = g * sg * up;
++                        double dsil = std::fabs(sg * (1 + g * (1 - sg)));
++                        bound = gam * (mag[0] * dsil * std::fabs(up) + mag[1] * std::fabs(g * sg)) + std::fabs(want) * (std::ldexp(1.0, -8) + 1e-6);
++                    } else if (sh.epi == 1) {
++                        uint16_t b;
++                        memcpy(&b, wide.data() + (static_cast<size_t>(r) * ocols + col) * 2, 2);
++                        got = bf2f(b);
++                        want = ref[0];
++                        bound = gam * mag[0] + std::fabs(want) * std::ldexp(1.0, -8);
++                    } else {
++                        float f;
++                        memcpy(&f, wide.data() + (static_cast<size_t>(r) * ocols + col) * 4, 4);
++                        got = f;
++                        want = ref[0];
++                        bound = gam * mag[0] + std::fabs(want) * u;
++                    }
++                    const double ratio = std::fabs(got - want) / std::max(bound, 1e-30);
++                    worst = std::max(worst, std::isfinite(got) ? ratio : 1e30);
++                }
++            }
++        }
++
++        printf("%-9s N=%6d K=%5d mem=%d epi=%d nt=%d waves=%d  L=%d  exact(f64 bound ratio max)=%.3f %s  invariance mismatched rows=%lld %s\n",
++               sh.name.c_str(), N, K, mem, sh.epi, nt, g_waves, L, worst, worst <= 1 ? "PASS" : "FAIL", bad,
++               bad == 0 ? "PASS" : "FAIL");
++        {
++            std::vector<std::pair<Nv4Wmma, int>> as;
++            for (int l = 0; l < L; ++l) as.push_back(make(l, 1));
++            const int pt = N / 16;
++            for (int v : {0, -1, -2}) {
++            std::vector<float> t;
++            for (int rr = 0; rr < 5; ++rr) {
++                CK(hipEventRecord(e0, st));
++                for (int i = 0; i < reps; ++i)
++                    for (int l = 0; l < L; ++l) {
++                        if (v == 4) bench_pattern<4><<<pt, 32, 0, st>>>(as[l].first, pt);
++                        if (v == 8) bench_pattern<8><<<pt, 32, 0, st>>>(as[l].first, pt);
++                        if (v == 16) bench_pattern<16><<<pt, 32, 0, st>>>(as[l].first, pt);
++                        if (v == 0) bench_pattern<0><<<pt, 32, 0, st>>>(as[l].first, pt);
++                        if (v < 0) bench_linear<<<v == -1 ? 1024 : 4096, 256, 0, st>>>(reinterpret_cast<const tf::rocm::nv4_u32x4*>(dc[l]), static_cast<long long>(wbytes / 16), static_cast<unsigned*>(dout));
++                    }
++                CK(hipEventRecord(e1, st));
++                CK(hipEventSynchronize(e1));
++                float ms_;
++                CK(hipEventElapsedTime(&ms_, e0, e1));
++                t.push_back(ms_ * 1000.f / (reps * L));
++            }
++            std::sort(t.begin(), t.end());
++            printf("  pattern V=%2d %8.2f us  %6.1f GB/s  %5.1f%% of 635\n", v, t[2], wbytes / t[2] / 1e3, wbytes / t[2] / 1e3 / 635 * 100);
++            }
++        }
++        for (int m : ms) {
++            std::vector<std::pair<Nv4Wmma, int>> as;
++            for (int l = 0; l < L; ++l) as.push_back(make(l, m));
++            for (int l = 0; l < L; ++l) launch(as[l].first, nt, as[l].second, st);
++            CK(hipStreamSynchronize(st));
++            std::vector<float> t;
++            for (int rr = 0; rr < 5; ++rr) {
++                CK(hipEventRecord(e0, st));
++                for (int i = 0; i < reps; ++i)
++                    for (int l = 0; l < L; ++l) launch(as[l].first, nt, as[l].second, st);
++                CK(hipEventRecord(e1, st));
++                CK(hipEventSynchronize(e1));
++                float ms_;
++                CK(hipEventElapsedTime(&ms_, e0, e1));
++                t.push_back(ms_ * 1000.f / (reps * L));
++            }
++            std::sort(t.begin(), t.end());
++            const double us = t[2];
++            printf("  M=%3d  %8.2f us  %6.1f GB/s  %5.1f%% of 635\n", m, us, wbytes / us / 1e3, wbytes / us / 1e3 / 635 * 100);
++        }
++        for (int l = 0; l < L; ++l) {
++            CK(hipFree(dc[l]));
++        }
++        CK(hipFree(dx));
++        CK(hipFree(dout));
++    }
++    return 0;
++}
+diff --git a/tools/bench/hip/nvfp4_wmma_verify.hip b/tools/bench/hip/nvfp4_wmma_verify.hip
+new file mode 100644
+index 0000000000..0128d202fe
+--- /dev/null
++++ b/tools/bench/hip/nvfp4_wmma_verify.hip
+@@ -0,0 +1,290 @@
++// Whole-verify timing for quant/nvfp4_wmma.hpp (52 distinct layers + lm_head, the real 14.9 GB) and the scalar
++// tf_nvfp4_* baseline per shape, on one gfx12 card.
++// hipcc -O2 -ffp-contract=off --offload-arch=gfx1201 -I zig/kernels/hip <caps -D flags> nvfp4_wmma_verify.hip -o nv4verify
++// ./nv4verify verify [m,...] | ./nv4verify baseline [m,...]
++
++#include <hip/hip_runtime.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <vector>
++
++#include "quant/nvfp4_tiles.hpp"
++#include "quant/nvfp4_wmma.hpp"
++
++using tf::rocm::Nv4Wmma;
++
++#define CK(x)                                                                                    \
++    do {                                                                                         \
++        hipError_t e_ = (x);                                                                     \
++        if (e_ != hipSuccess) {                                                                  \
++            fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, hipGetErrorString(e_));    \
++            exit(1);                                                                             \
++        }                                                                                        \
++    } while (0)
++
++constexpr int H = 6656, F = 19968, QKVG = 8704, Q = 4096, V = 202048, LAYERS = 52;
++
++template <int MT, int MS, int W>
++__global__ void __launch_bounds__(256) v_lds(Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<MT, 1, MS, W>(a);
++}
++static int g_ms64 = 1, g_ms128 = 1, g_w = 8;
++
++struct Part {
++    uint8_t* pack;
++    void* out;
++    float global;
++    int n, ldo;
++};
++
++// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: register path to 16 rows, LDS path past it.
++static void go(const void* x, int m, int k, const Part* parts, int np, int epi, hipStream_t s) {
++    const int width = epi == 0 ? 4 : 2;
++    const int slice = 128;
++    for (int done = 0; done < m; done += slice) {
++        const int rows = std::min(slice, m - done);
++        const bool pair = rows <= 32 && (epi == 2 || k >= 16384);
++        Nv4Wmma a{};
++        a.x = static_cast<const char*>(x) + static_cast<size_t>(done) * k * 2;
++        a.ldx = k;
++        a.m = rows;
++        a.k = k;
++        a.members = np;
++        a.epi = epi;
++        const int cols = pair && epi != 2 ? 32 : 16;
++        int tiles = 0;
++        for (int i = 0; i < np; ++i) {
++            auto& M = a.mem[i];
++            M.pack = parts[i].pack;
++            M.out = static_cast<char*>(parts[i].out) + static_cast<size_t>(done) * parts[i].ldo * width;
++            M.global = parts[i].global;
++            M.n = parts[i].n;
++            M.ldo = parts[i].ldo;
++            if (!(epi == 2 && i == 1)) tiles += parts[i].n / cols;
++            M.tiles = tiles;
++        }
++        a.tiles = tiles;
++        const int which = rows <= 16 ? 0 : rows <= 32 ? 1 : rows <= 64 ? 2 : 3;
++        const int ms = which == 2 ? g_ms64 : which == 3 ? g_ms128 : 1;
++        const int per = which == 0 ? 4 : which == 1 ? 8 : g_w / (ms * (epi == 2 ? 2 : 1));
++        const int grid = (tiles + per - 1) / per;
++        if (which == 0) {
++            if (pair) tf_nv4_r16_pair<<<grid, 128, 0, s>>>(a);
++            else tf_nv4_r16<<<grid, 128, 0, s>>>(a);
++        } else if (which == 1) {
++            if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
++            else tf_nv4_r32<<<grid, 256, 0, s>>>(a);
++        } else if (g_w == 8) {
++            if (which == 2) {
++                if (ms == 1) v_lds<4, 1, 8><<<grid, 256, 0, s>>>(a);
++                else v_lds<4, 2, 8><<<grid, 256, 0, s>>>(a);
++            } else {
++                if (ms == 1) v_lds<8, 1, 8><<<grid, 256, 0, s>>>(a);
++                else v_lds<8, 2, 8><<<grid, 256, 0, s>>>(a);
++            }
++        } else {
++            if (which == 2) {
++                if (ms == 1) v_lds<4, 1, 4><<<grid, 128, 0, s>>>(a);
++                else v_lds<4, 2, 4><<<grid, 128, 0, s>>>(a);
++            } else {
++                if (ms == 1) v_lds<8, 1, 4><<<grid, 128, 0, s>>>(a);
++                else v_lds<8, 2, 4><<<grid, 128, 0, s>>>(a);
++            }
++        }
++    }
++}
++
++// Random bytes: constant fills can read faster than real weights. Scale bytes have their top bits cleared so no NaN.
++__global__ void fill_random(uint32_t* p, size_t words, uint32_t seed) {
++    for (size_t i = blockIdx.x * 256ull + threadIdx.x; i < words; i += gridDim.x * 256ull) {
++        uint32_t x = static_cast<uint32_t>(i) * 2654435761u ^ seed;
++        x ^= x >> 15;
++        x *= 2246822519u;
++        x ^= x >> 13;
++        x *= 3266489917u;
++        x ^= x >> 16;
++        p[i] = x;
++    }
++}
++__global__ void tame_scales(uint8_t* p, size_t records) {
++    for (size_t i = blockIdx.x * 256ull + threadIdx.x; i < records * 256; i += gridDim.x * 256ull) {
++        uint8_t* b = p + (i / 256) * 2304 + 2048 + i % 256;
++        *b = static_cast<uint8_t>(0x20 + (*b & 0x1f));
++    }
++}
++static uint32_t g_seed = 1;
++static uint8_t* make_pack(int n, int k) {
++    uint8_t* p;
++    const size_t bytes = static_cast<size_t>(n) * k / 16 * 9;
++    CK(hipMalloc(&p, bytes));
++    fill_random<<<4096, 256>>>(reinterpret_cast<uint32_t*>(p), bytes / 4, g_seed++ * 0x9e3779b9u);
++    tame_scales<<<4096, 256>>>(p, bytes / 2304);
++    CK(hipDeviceSynchronize());
++    return p;
++}
++
++static float timed(hipStream_t s, int reps, const std::function<void()>& f) {
++    hipEvent_t e0, e1;
++    CK(hipEventCreate(&e0));
++    CK(hipEventCreate(&e1));
++    f();
++    CK(hipStreamSynchronize(s));
++    std::vector<float> t;
++    for (int r = 0; r < reps; ++r) {
++        CK(hipEventRecord(e0, s));
++        f();
++        CK(hipEventRecord(e1, s));
++        CK(hipEventSynchronize(e1));
++        float ms;
++        CK(hipEventElapsedTime(&ms, e0, e1));
++        t.push_back(ms);
++    }
++    std::sort(t.begin(), t.end());
++    return t[t.size() / 2];
++}
++
++static void verify(const std::vector<int>& ms) {
++    hipStream_t s;
++    CK(hipStreamCreate(&s));
++    struct Layer {
++        uint8_t *qkvg, *o, *gate, *up, *down;
++    };
++    std::vector<Layer> L(LAYERS);
++    for (auto& l : L) {
++        l.qkvg = make_pack(QKVG, H);
++        l.o = make_pack(H, Q);
++        l.gate = make_pack(F, H);
++        l.up = make_pack(F, H);
++        l.down = make_pack(H, F);
++    }
++    uint8_t* head = make_pack(V, H);
++    const int MM = 128;
++    void *xh, *xq, *xf, *oq, *oh, *of, *ol;
++    CK(hipMalloc(&xh, MM * H * 2));
++    CK(hipMalloc(&xq, MM * Q * 2));
++    CK(hipMalloc(&xf, MM * F * 2));
++    CK(hipMemset(xh, 0x3c, MM * H * 2));  // activations stay cached; their values do not matter to the timing
++    CK(hipMemset(xq, 0x3c, MM * Q * 2));
++    CK(hipMemset(xf, 0x3c, MM * F * 2));
++    CK(hipMalloc(&oq, MM * QKVG * 2));
++    CK(hipMalloc(&oh, MM * H * 4));
++    CK(hipMalloc(&of, MM * F * 2));
++    CK(hipMalloc(&ol, static_cast<size_t>(MM) * V * 4));
++    const double layer_bytes = (static_cast<double>(QKVG) * H + static_cast<double>(H) * Q + 2.0 * F * H + static_cast<double>(H) * F) * 9 / 16;
++    const double head_bytes = static_cast<double>(V) * H * 9 / 16;
++    const double total = layer_bytes * LAYERS + head_bytes;
++    printf("whole verify: %d layers x %.1f MB + lm_head %.1f MB = %.3f GB; roof at 635 GB/s %.2f ms\n", LAYERS, layer_bytes / 1e6,
++           head_bytes / 1e6, total / 1e9, total / 635e6);
++    for (int m : ms) {
++        auto layer = [&](const Layer& l) {
++            Part pq{l.qkvg, oq, 0.01f, QKVG, QKVG};
++            go(xh, m, H, &pq, 1, 1, s);
++            Part po{l.o, oh, 0.01f, H, H};
++            go(xq, m, Q, &po, 1, 0, s);
++            Part pg[2] = {{l.gate, of, 0.01f, F, F}, {l.up, of, 0.01f, F, F}};
++            go(xh, m, H, pg, 2, 2, s);
++            Part pd{l.down, oh, 0.01f, H, H};
++            go(xf, m, F, &pd, 1, 0, s);
++        };
++        Part ph{head, ol, 0.01f, V, V};
++        const float one = timed(s, 5, [&] { layer(L[0]); });
++        const float all = timed(s, 5, [&] {
++            for (auto& l : L) layer(l);
++            go(xh, m, H, &ph, 1, 0, s);
++        });
++        const float hd = timed(s, 5, [&] { go(xh, m, H, &ph, 1, 0, s); });
++        printf("  m=%3d  verify %7.3f ms (%5.1f%% of roof)  52 layers %7.3f ms  lm_head %6.3f ms  one layer (warm-ish) %6.1f us\n", m, all,
++               total / 635e6 / all * 100, all - hd, hd, one * 1000);
++    }
++}
++
++static void baseline(const std::vector<int>& ms) {
++    hipStream_t s;
++    CK(hipStreamCreate(&s));
++    struct Sh {
++        const char* name;
++        int n, k;
++    } shapes[] = {{"qkvg", QKVG, H}, {"o", H, Q}, {"gateup", 2 * F, H}, {"down", H, F}};
++    for (auto sh : shapes) {
++        const size_t cb = static_cast<size_t>(sh.n) * sh.k / 2, tb = static_cast<size_t>(sh.n) * sh.k / 16 * 2;
++        const int copies = std::max<int>(8, static_cast<int>((512ull << 20) / (cb + tb) + 1));
++        std::vector<uint8_t*> c(copies), t(copies), p(copies);
++        for (int i = 0; i < copies; ++i) {
++            CK(hipMalloc(&c[i], cb));
++            CK(hipMalloc(&t[i], tb));
++            fill_random<<<4096, 256>>>(reinterpret_cast<uint32_t*>(c[i]), cb / 4, g_seed++);
++            CK(hipMemset(t[i], 0x3f, tb));
++            p[i] = make_pack(sh.n, sh.k);
++        }
++        void *x, *out;
++        CK(hipMalloc(&x, 128 * sh.k * 2));
++        CK(hipMemset(x, 0x3c, 128 * sh.k * 2));
++        CK(hipMalloc(&out, static_cast<size_t>(128) * sh.n * 4));
++        const double wb = static_cast<double>(sh.n) * sh.k * 9 / 16;
++        for (int m : ms) {
++            tf::rocm::Nvfp4 a{};
++            a.x = x;
++            a.scale.p = nullptr;
++            a.scale.kind = 1;
++            a.out = static_cast<float*>(out);
++            a.m = m;
++            a.n = sh.n;
++            a.k = sh.k;
++            a.group = 16;
++            a.global = 0.01f;
++            const float ms_old = timed(s, 3, [&] {
++                for (int i = 0; i < copies; ++i) {
++                    a.words = reinterpret_cast<const uint32_t*>(c[i]);
++                    a.scale.p = t[i];
++                    if (m == 1) tf_nvfp4_col1<<<(sh.n + 255) / 256, 256, 0, s>>>(a);
++                    else if (m == 2) tf_nvfp4_col2<<<(sh.n + 255) / 256, 256, 0, s>>>(a);
++                    else if (m == 3) tf_nvfp4_col3<<<(sh.n + 255) / 256, 256, 0, s>>>(a);
++                    else if (m == 4) tf_nvfp4_col4<<<(sh.n + 255) / 256, 256, 0, s>>>(a);
++                    else tf_nvfp4_gemm<<<dim3((sh.n + 63) / 64, (m + 63) / 64), 256, 0, s>>>(a);
++                }
++            }) / copies;
++            const float ms_new = timed(s, 3, [&] {
++                for (int i = 0; i < copies; ++i) {
++                    Part pp{p[i], out, 0.01f, sh.n, sh.n};
++                    go(x, m, sh.k, &pp, 1, 0, s);
++                }
++            }) / copies;
++            printf("  %-7s m=%3d  scalar tf_nvfp4 %8.1f us (%5.1f%% of 635, BF16-table bytes %5.1f%%)  wmma %7.1f us (%5.1f%%)  x%.1f\n", sh.name,
++                   m, ms_old * 1000, wb / (ms_old * 1e-3) / 635e9 * 100, (cb + tb) / (ms_old * 1e-3) / 635e9 * 100, ms_new * 1000,
++                   wb / (ms_new * 1e-3) / 635e9 * 100, ms_old / ms_new);
++        }
++        for (int i = 0; i < copies; ++i) {
++            CK(hipFree(c[i]));
++            CK(hipFree(t[i]));
++            CK(hipFree(p[i]));
++        }
++        CK(hipFree(x));
++        CK(hipFree(out));
++    }
++}
++
++int main(int argc, char** argv) {
++    setvbuf(stdout, nullptr, _IOLBF, 0);
++    if (argc < 2) {
++        fprintf(stderr, "usage: %s verify|baseline [m,...]\n", argv[0]);
++        return 2;
++    }
++    std::vector<int> ms = {1, 2, 4, 8, 16, 32, 64, 128};
++    if (argc > 2) {
++        ms.clear();
++        for (char* p = argv[2]; *p;) {
++            ms.push_back(strtol(p, &p, 10));
++            if (*p == ',') ++p;
++        }
++    }
++    if (argc > 3) g_ms64 = atoi(argv[3]);
++    if (argc > 4) g_ms128 = atoi(argv[4]);
++    if (argc > 5) g_w = atoi(argv[5]);
++    if (!strcmp(argv[1], "verify")) verify(ms);
++    else baseline(ms);
++    return 0;
++}
+diff --git a/zig/kernels/hip/quant/nvfp4_wmma.hpp b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+new file mode 100644
+index 0000000000..c1dc0faf79
+--- /dev/null
++++ b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+@@ -0,0 +1,512 @@
++#pragma once
++
++// ModelOpt NVFP4 W4A16 on gfx12 WMMA over the checkpoint's bytes repacked once at load into fragment records.
++// Each code becomes the exact BF16 of level x group scale in registers, and every row count runs the same WMMA steps,
++// and K order, so a row's bits never depend on how many rows share the launch.
++//
++// Record (tile t of 16 columns, block b of 256 K) at (t * k / 256 + b) * 2304 bytes: four 512-byte code pieces q, lane l
++// holding column 16t + l % 16's codes at K 256b + 128 (l / 16) + 32q .. +32 (16 bytes, checkpoint nibble order), then
++// 256 bytes of E4M3 scales, lane l's 8 for groups 16b + 8 (l / 16) .. +8. A wave reads each record as one stream.
++
++#include <hip/hip_runtime.h>
++
++#include <cstdint>
++
++#include "common/arch.hpp"
++
++namespace tf {
++namespace rocm {
++
++constexpr int kNv4Block = 256;    // K a record covers
++constexpr int kNv4Record = 2304;  // bytes a record: 2048 of codes, 256 of scales
++constexpr int kNv4Members = 4;    // projections one launch may group
++constexpr int kNv4Threads = 128;  // four waves a workgroup, one tile each
++
++// One projection of a grouped launch: its codes, scales, global scale, outputs and their row stride.
++struct Nv4Member {
++    const uint8_t* pack;    // (n / 16, k / 256) records of tf_nv4_pack
++    void* out;              // (m, ldo) f32 or bf16 by epi
++    float global;           // weight_scale_2
++    int n;                  // columns, a multiple of 32
++    int ldo;                // out's row stride in elements
++    int tiles;              // first tile past this member: cumulative 16-column tiles (32 with pairs)
++};
++
++// out = x . W^T for BF16 x (m, k); epi 0 stores f32, 1 BF16, 2 BF16 silu(member 0) * member 1 into member 0's out.
++struct Nv4Wmma {
++    const void* x;  // (m, ldx) bf16
++    int ldx;
++    int m;
++    int k;          // a multiple of kNv4Block
++    int members;
++    int epi;
++    int tiles;      // the launch's tiles: the last member's cumulative count
++    int pad;
++    Nv4Member mem[kNv4Members];
++};
++
++typedef __bf16 nv4_bf16x8 __attribute__((ext_vector_type(8)));
++typedef float nv4_f32x8 __attribute__((ext_vector_type(8)));
++typedef unsigned nv4_u32x4 __attribute__((ext_vector_type(4)));
++typedef unsigned nv4_u32x2 __attribute__((ext_vector_type(2)));
++
++// Member `i`'s field by constant index, so the launch argument never moves to scratch.
++template <class F>
++__device__ __forceinline__ auto nv4_pick(const Nv4Wmma& a, int i, F f) {
++    return i == 0 ? f(a.mem[0]) : i == 1 ? f(a.mem[1]) : i == 2 ? f(a.mem[2]) : f(a.mem[3]);
++}
++
++// A group's eight magnitudes times its scale as BF16, split into low and high byte tables for v_perm lookups.
++struct Nv4Table {
++    unsigned lo_l, lo_h, hi_l, hi_h;
++};
++
++template <int BYTE>
++__device__ __forceinline__ Nv4Table nv4_table(unsigned scale_word) {
++#if TF_DEVICE_WMMA_GFX12
++    const float s = __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(scale_word), BYTE);
++#else
++    const float s = 0.f;
++#endif
++    const unsigned s0 = __float_as_uint(s) >> 16;
++    const unsigned s1 = __float_as_uint(s * 1.5f) >> 16;
++    const unsigned inc = s0 != 0u ? 0x00800080u : 0u;
++    const unsigned p23 = s0 | (s1 << 16);
++    const unsigned p45 = p23 + inc;
++    const unsigned p67 = p45 + inc;
++    const unsigned p01 = (s0 - (inc & 0xffffu)) << 16;
++    Nv4Table t;
++    t.lo_l = __builtin_amdgcn_perm(p23, p01, 0x06040200u);
++    t.hi_l = __builtin_amdgcn_perm(p23, p01, 0x07050301u);
++    t.lo_h = __builtin_amdgcn_perm(p67, p45, 0x06040200u);
++    t.hi_h = __builtin_amdgcn_perm(p67, p45, 0x07050301u);
++    return t;
++}
++
++// Four codes (one a byte, low three bits the magnitude, bit 3 the sign) as two words of BF16 pairs.
++__device__ __forceinline__ void nv4_four(const Nv4Table& t, unsigned s, unsigned& d0, unsigned& d1) {
++    const unsigned i = s & 0x07070707u;
++    const unsigned lo = __builtin_amdgcn_perm(t.lo_h, t.lo_l, i);
++    const unsigned hi = __builtin_amdgcn_perm(t.hi_h, t.hi_l, i) | ((s << 4) & 0x80808080u);
++    d0 = __builtin_amdgcn_perm(hi, lo, 0x05010400u);
++    d1 = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
++}
++
++// Eight codes of one word as the B fragment's eight BF16, in K order.
++__device__ __forceinline__ nv4_bf16x8 nv4_dequant(const Nv4Table& t, unsigned w) {
++    const unsigned e = w & 0x0f0f0f0fu;
++    const unsigned o = (w >> 4) & 0x0f0f0f0fu;
++    unsigned d0, d1, d2, d3;
++    nv4_four(t, __builtin_amdgcn_perm(o, e, 0x05010400u), d0, d1);
++    nv4_four(t, __builtin_amdgcn_perm(o, e, 0x07030602u), d2, d3);
++    return __builtin_bit_cast(nv4_bf16x8, nv4_u32x4{d0, d1, d2, d3});
++}
++
++__device__ __forceinline__ nv4_f32x8 nv4_mma(nv4_bf16x8 a, nv4_bf16x8 b, nv4_f32x8 c) {
++#if TF_DEVICE_WMMA_GFX12
++    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
++#else
++    return c;
++#endif
++}
++
++// The served step: products and sums in fp32 on the WMMA unit. The contract's control swaps in a narrower one.
++struct Nv4Exact {
++    __device__ static nv4_f32x8 mma(nv4_bf16x8 a, nv4_bf16x8 b, nv4_f32x8 c) { return nv4_mma(a, b, c); }
++};
++
++__device__ __forceinline__ unsigned short nv4_bf16_bits(float f) {
++    const unsigned u = __float_as_uint(f);
++    return f != f ? 0x7fc0 : static_cast<unsigned short>((u + ((u >> 16) & 1u) + 0x7fffu) >> 16);
++}
++
++// The tile's columns: member, its first column and its pointers. Pairs (epi 2) take member 1's matching tile too.
++struct Nv4Tile {
++    const uint8_t* rec[2];
++    int col;
++    int mi;
++};
++
++template <int NT>
++__device__ __forceinline__ Nv4Tile nv4_tile(const Nv4Wmma& a, int t) {
++    int mi = 0;
++#pragma unroll
++    for (int i = 0; i < kNv4Members - 1; ++i) mi += (i + 1 < a.members && t >= nv4_pick(a, i, [](const Nv4Member& m) { return m.tiles; })) ? 1 : 0;
++    const int first = mi == 0 ? 0 : nv4_pick(a, mi - 1, [](const Nv4Member& m) { return m.tiles; });
++    Nv4Tile r;
++    r.mi = mi;
++    const int cols_per = a.epi == 2 ? 16 : 16 * NT;
++    r.col = (t - first) * cols_per;
++    const long long tile_bytes = static_cast<long long>(a.k / kNv4Block) * kNv4Record;
++    const uint8_t* p0 = nv4_pick(a, mi, [](const Nv4Member& m) { return m.pack; });
++    r.rec[0] = p0 + (r.col / 16) * tile_bytes;
++    r.rec[1] = a.epi == 2 ? a.mem[1].pack + (r.col / 16) * tile_bytes : r.rec[0] + tile_bytes;
++    return r;
++}
++
++// The epilogue: x global, then f32, BF16, or BF16 silu(gate) * up; D lane l, element i is row 8 (l / 16) + i.
++template <int MT, int NT>
++__device__ __forceinline__ void nv4_store(const Nv4Wmma& a, const Nv4Tile& tile, const nv4_f32x8 (&acc)[NT][MT], int c16, int h, int row0 = 0) {
++    const int mi = tile.mi;
++    const float g0 = nv4_pick(a, mi, [](const Nv4Member& m) { return m.global; });
++    void* out0 = nv4_pick(a, mi, [](const Nv4Member& m) { return m.out; });
++    const int ldo = nv4_pick(a, mi, [](const Nv4Member& m) { return m.ldo; });
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int r = row0 + mt * 16 + h * 8 + i;
++            if (r >= a.m) continue;
++            if (a.epi == 2) {
++                const float gt = acc[0][mt][i] * g0;
++                const float up = acc[NT - 1][mt][i] * a.mem[1].global;
++                const float v = gt / (1.0f + __expf(-gt)) * up;
++                static_cast<unsigned short*>(out0)[static_cast<long long>(r) * ldo + tile.col + c16] = nv4_bf16_bits(v);
++                continue;
++            }
++#pragma unroll
++            for (int nt = 0; nt < NT; ++nt) {
++                const float v = acc[nt][mt][i] * g0;
++                const long long at = static_cast<long long>(r) * ldo + tile.col + nt * 16 + c16;
++                if (a.epi == 1) static_cast<unsigned short*>(out0)[at] = nv4_bf16_bits(v);
++                else static_cast<float*>(out0)[at] = v;
++            }
++        }
++    }
++}
++
++// One wave a tile of NT 16-column pieces and MT 16-row pieces, each output one WMMA chain over all of K in order.
++template <int MT, int NT, class Step = Nv4Exact, int DEPTH = 2>
++__device__ __forceinline__ void nv4_wmma_tile(const Nv4Wmma& a) {
++#if TF_DEVICE_WMMA_GFX12
++    const int lane = threadIdx.x & 31;
++    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
++    const int c16 = lane & 15, h = lane >> 4;
++    const int t = blockIdx.x * (blockDim.x >> 5) + wave;
++    if (t >= a.tiles) return;
++    const Nv4Tile tile = nv4_tile<NT>(a, t);
++    const int b0 = 0, b1 = a.k / kNv4Block;
++    const nv4_u32x4* wp[NT];
++    const nv4_u32x2* sp[NT];
++#pragma unroll
++    for (int nt = 0; nt < NT; ++nt) {
++        wp[nt] = reinterpret_cast<const nv4_u32x4*>(tile.rec[nt]) + lane;
++        sp[nt] = reinterpret_cast<const nv4_u32x2*>(tile.rec[nt] + 2048) + lane;
++    }
++    const __bf16* x = static_cast<const __bf16*>(a.x);
++    const nv4_u32x4* xp[MT];
++    bool live[MT];
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) {
++        const int r = mt * 16 + c16;
++        live[mt] = r < a.m;
++        xp[mt] = reinterpret_cast<const nv4_u32x4*>(x + static_cast<long long>(live[mt] ? r : 0) * a.ldx + h * 128);
++    }
++
++    nv4_f32x8 acc[NT][MT];
++#pragma unroll
++    for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) acc[nt][mt] = nv4_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
++    }
++
++    // Weights run DEPTH blocks ahead; a block's activations load before the next weights so waits never cover them.
++    constexpr bool kWhole = MT <= 2;
++    nv4_u32x4 wn[DEPTH][NT][4];
++    nv4_u32x2 sn[DEPTH][NT];
++    auto fetch = [&](int d, int b) {
++#pragma unroll
++        for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++            for (int q = 0; q < 4; ++q) wn[d][nt][q] = __builtin_nontemporal_load(wp[nt] + b * (kNv4Record / 16) + q * 32);
++            sn[d][nt] = __builtin_nontemporal_load(sp[nt] + b * (kNv4Record / 8));
++        }
++    };
++#pragma unroll
++    for (int d = 0; d < DEPTH; ++d) {
++        if (b0 + d < b1) fetch(d, b0 + d);
++    }
++    for (int b = b0; b < b1; ++b) {
++        nv4_u32x4 xw[kWhole ? MT : 1][kWhole ? 16 : 1];
++        if constexpr (kWhole) {
++#pragma unroll
++            for (int mt = 0; mt < MT; ++mt) {
++#pragma unroll
++                for (int j = 0; j < 16; ++j) xw[mt][j] = live[mt] ? xp[mt][b * 32 + j] : nv4_u32x4{0, 0, 0, 0};
++            }
++        }
++        nv4_u32x4 wc[NT][4];
++        nv4_u32x2 sc[NT];
++#pragma unroll
++        for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++            for (int q = 0; q < 4; ++q) wc[nt][q] = wn[0][nt][q];
++            sc[nt] = sn[0][nt];
++        }
++#pragma unroll
++        for (int d = 0; d + 1 < DEPTH; ++d) {
++#pragma unroll
++            for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++                for (int q = 0; q < 4; ++q) wn[d][nt][q] = wn[d + 1][nt][q];
++                sn[d][nt] = sn[d + 1][nt];
++            }
++        }
++        if (b + DEPTH < b1) fetch(DEPTH - 1, b + DEPTH);
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            nv4_u32x4 xa[MT][4];
++#pragma unroll
++            for (int mt = 0; mt < MT; ++mt) {
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    if constexpr (kWhole) xa[mt][j] = xw[mt][q * 4 + j];
++                    else xa[mt][j] = live[mt] ? xp[mt][b * 32 + q * 4 + j] : nv4_u32x4{0, 0, 0, 0};
++                }
++            }
++#pragma unroll
++            for (int gg = 0; gg < 2; ++gg) {
++                Nv4Table tb[NT];
++#pragma unroll
++                for (int nt = 0; nt < NT; ++nt) {
++                    const unsigned sw = sc[nt][q >> 1];
++                    const int by = (q & 1) * 2 + gg;
++                    tb[nt] = by == 0 ? nv4_table<0>(sw) : by == 1 ? nv4_table<1>(sw) : by == 2 ? nv4_table<2>(sw) : nv4_table<3>(sw);
++                }
++#pragma unroll
++                for (int hs = 0; hs < 2; ++hs) {
++                    const int j = gg * 2 + hs;
++#pragma unroll
++                    for (int nt = 0; nt < NT; ++nt) {
++                        const nv4_bf16x8 bf = nv4_dequant(tb[nt], wc[nt][q][j]);
++#pragma unroll
++                        for (int mt = 0; mt < MT; ++mt) {
++                            acc[nt][mt] = Step::mma(__builtin_bit_cast(nv4_bf16x8, xa[mt][j]), bf, acc[nt][mt]);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    nv4_store<MT, NT>(a, tile, acc, c16, h);
++#else
++    __builtin_trap();
++#endif
++}
++
++// More rows: the workgroup stages each block's activations in LDS once for its kNv4LdsWaves waves, then every wave
++// runs the register path's exact WMMA sequence on its own tile and its MT / MS row pieces. Slot h * 16 + (c16 ^ (4q + j))
++// keeps both the row stores and the fragment reads free of bank conflicts. SwiGLU with NT = 1 puts gate and up tiles on
++// different waves and hands the up sums over in LDS.
++constexpr int kNv4LdsWaves = 8;
++
++template <int MT, int NT, int MS = 1, int W = kNv4LdsWaves, class Step = Nv4Exact, int DEPTH = 2>
++__device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a) {
++#if TF_DEVICE_WMMA_GFX12
++    constexpr int kUnits = MT * 16 * 32;                 // 16-byte pieces of a block's activations
++    constexpr int kPer = kUnits / (W * 32);   // pieces a thread stages
++    constexpr int MW = MT / MS;                          // row pieces a wave
++    __shared__ nv4_u32x4 xs[kUnits];
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
++    const int c16 = lane & 15, h = lane >> 4;
++    const int parts = NT == 1 && a.epi == 2 ? 2 : 1;
++    const int roles = parts * MS, groups = W / roles;
++    const int g = wave / roles, part = wave % roles / MS, mh = wave % MS;
++    const int t = blockIdx.x * groups + g;
++    const bool active = t < a.tiles;
++    Nv4Tile tile = nv4_tile<NT>(a, active ? t : 0);
++    if (parts == 2) {
++        const long long tile_bytes = static_cast<long long>(a.k / kNv4Block) * kNv4Record;
++        tile.rec[0] = (part == 0 ? a.mem[0].pack : a.mem[1].pack) + (active ? t : 0) * tile_bytes;
++    }
++    const int blocks = a.k / kNv4Block;
++    const __bf16* x = static_cast<const __bf16*>(a.x);
++
++    const nv4_u32x4* src[kPer];
++    int dst[kPer];
++    bool live[kPer];
++#pragma unroll
++    for (int i = 0; i < kPer; ++i) {
++        const int u = tid + i * W * 32;
++        const int row = u >> 5, c = u & 31;
++        const int mt = row >> 4, r16 = row & 15, hh = c >> 4, q = (c >> 2) & 3, j = c & 3;
++        live[i] = row < a.m;
++        src[i] = reinterpret_cast<const nv4_u32x4*>(x + static_cast<long long>(live[i] ? row : 0) * a.ldx) + c;
++        dst[i] = ((mt * 4 + q) * 4 + j) * 32 + hh * 16 + (r16 ^ (q * 4 + j));
++    }
++    nv4_u32x4 stage[kPer];
++    auto load_x = [&](int b) {
++#pragma unroll
++        for (int i = 0; i < kPer; ++i) stage[i] = live[i] ? src[i][b * 32] : nv4_u32x4{0, 0, 0, 0};
++    };
++    auto store_x = [&]() {
++#pragma unroll
++        for (int i = 0; i < kPer; ++i) xs[dst[i]] = stage[i];
++    };
++
++    const nv4_u32x4* wp[NT];
++    const nv4_u32x2* sp[NT];
++#pragma unroll
++    for (int nt = 0; nt < NT; ++nt) {
++        wp[nt] = reinterpret_cast<const nv4_u32x4*>(tile.rec[nt]) + lane;
++        sp[nt] = reinterpret_cast<const nv4_u32x2*>(tile.rec[nt] + 2048) + lane;
++    }
++    nv4_f32x8 acc[NT][MW];
++#pragma unroll
++    for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++        for (int mt = 0; mt < MW; ++mt) acc[nt][mt] = nv4_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
++    }
++    nv4_u32x4 wn[DEPTH][NT][4];
++    nv4_u32x2 sn[DEPTH][NT];
++    auto fetch = [&](int d, int b) {
++#pragma unroll
++        for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++            for (int q = 0; q < 4; ++q) wn[d][nt][q] = __builtin_nontemporal_load(wp[nt] + b * (kNv4Record / 16) + q * 32);
++            sn[d][nt] = __builtin_nontemporal_load(sp[nt] + b * (kNv4Record / 8));
++        }
++    };
++
++    load_x(0);
++    store_x();
++    if (active) {
++#pragma unroll
++        for (int d = 0; d < DEPTH; ++d) {
++            if (d < blocks) fetch(d, d);
++        }
++    }
++    __syncthreads();
++    for (int b = 0; b < blocks; ++b) {
++        if (b + 1 < blocks) load_x(b + 1);
++        if (active) {
++            nv4_u32x4 wc[NT][4];
++            nv4_u32x2 sc[NT];
++#pragma unroll
++            for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++                for (int q = 0; q < 4; ++q) wc[nt][q] = wn[0][nt][q];
++                sc[nt] = sn[0][nt];
++            }
++#pragma unroll
++            for (int d = 0; d + 1 < DEPTH; ++d) {
++#pragma unroll
++                for (int nt = 0; nt < NT; ++nt) {
++#pragma unroll
++                    for (int q = 0; q < 4; ++q) wn[d][nt][q] = wn[d + 1][nt][q];
++                    sn[d][nt] = sn[d + 1][nt];
++                }
++            }
++            if (b + DEPTH < blocks) fetch(DEPTH - 1, b + DEPTH);
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++#pragma unroll
++                for (int gg = 0; gg < 2; ++gg) {
++                    Nv4Table tb[NT];
++#pragma unroll
++                    for (int nt = 0; nt < NT; ++nt) {
++                        const unsigned sw = sc[nt][q >> 1];
++                        const int by = (q & 1) * 2 + gg;
++                        tb[nt] = by == 0 ? nv4_table<0>(sw) : by == 1 ? nv4_table<1>(sw) : by == 2 ? nv4_table<2>(sw) : nv4_table<3>(sw);
++                    }
++#pragma unroll
++                    for (int hs = 0; hs < 2; ++hs) {
++                        const int j = gg * 2 + hs;
++                        nv4_bf16x8 bf[NT];
++#pragma unroll
++                        for (int nt = 0; nt < NT; ++nt) bf[nt] = nv4_dequant(tb[nt], wc[nt][q][j]);
++#pragma unroll
++                        for (int mt = 0; mt < MW; ++mt) {
++                            const nv4_u32x4 xa = xs[(((mh * MW + mt) * 4 + q) * 4 + j) * 32 + h * 16 + (c16 ^ (q * 4 + j))];
++#pragma unroll
++                            for (int nt = 0; nt < NT; ++nt) acc[nt][mt] = Step::mma(__builtin_bit_cast(nv4_bf16x8, xa), bf[nt], acc[nt][mt]);
++                        }
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        if (b + 1 < blocks) {
++            store_x();
++            __syncthreads();
++        }
++    }
++    if (parts == 2) {
++        nv4_f32x8* ups = reinterpret_cast<nv4_f32x8*>(xs);
++        if (part == 1) {
++#pragma unroll
++            for (int mt = 0; mt < MW; ++mt) ups[((g * MS + mh) * MW + mt) * 32 + lane] = acc[0][mt];
++        }
++        __syncthreads();
++        if (part == 1 || !active) return;
++        const long long base = static_cast<long long>(t) * 16 + c16;
++        unsigned short* out = static_cast<unsigned short*>(a.mem[0].out);
++#pragma unroll
++        for (int mt = 0; mt < MW; ++mt) {
++            const nv4_f32x8 u = ups[((g * MS + mh) * MW + mt) * 32 + lane];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                const int r = (mh * MW + mt) * 16 + h * 8 + i;
++                if (r >= a.m) continue;
++                const float gt = acc[0][mt][i] * a.mem[0].global;
++                const float up = u[i] * a.mem[1].global;
++                out[static_cast<long long>(r) * a.mem[0].ldo + base] = nv4_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
++            }
++        }
++        return;
++    }
++    if (!active) return;
++    nv4_store<MW, NT>(a, tile, acc, c16, h, mh * MW * 16);
++#else
++    __builtin_trap();
++#endif
++}
++
++// The load-time repack: one thread a (tile, block, lane) moves its 64 code bytes and 8 scale bytes into the record.
++__device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
++    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
++    const int blocks = k / kNv4Block;
++    if (i >= static_cast<long long>(n / 16) * blocks * 32) return;
++    const int lane = static_cast<int>(i & 31);
++    const long long rec = i >> 5;
++    const int b = static_cast<int>(rec % blocks);
++    const long long col = (rec / blocks) * 16 + (lane & 15);
++    const int h = lane >> 4;
++    const nv4_u32x4* src = reinterpret_cast<const nv4_u32x4*>(codes + col * (k / 2) + b * 128 + h * 64);
++    nv4_u32x4* dst = reinterpret_cast<nv4_u32x4*>(pack + rec * kNv4Record) + lane;
++#pragma unroll
++    for (int q = 0; q < 4; ++q) dst[q * 32] = src[q];
++    const nv4_u32x2* ss = reinterpret_cast<const nv4_u32x2*>(scales + col * (k / 16) + b * 16 + h * 8);
++    reinterpret_cast<nv4_u32x2*>(pack + rec * kNv4Record + 2048)[lane] = *ss;
++}
++
++}  // namespace rocm
++}  // namespace tf
++
++// Up to 16 rows each wave reads its own activations; past 16 the workgroup shares them through LDS. Pairs read two
++// 16-column tiles a wave (adjacent tiles, or gate and up for the SwiGLU epilogue).
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4Threads) tf_nv4_r16(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_tile<1, 1>(a);
++}
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4Threads) tf_nv4_r16_pair(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_tile<1, 2>(a);
++}
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<2, 1>(a);
++}
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32_pair(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<2, 2>(a);
++}
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r64(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<4, 1>(a);
++}
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r128(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<8, 1>(a);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
++    tf::rocm::nv4_pack(codes, scales, pack, n, k);
++}
+diff --git a/zig/kernels/hip/tiles/dot2_tiles.hip b/zig/kernels/hip/tiles/dot2_tiles.hip
+index 209b3d212b..7ed4cb9b5b 100644
+--- a/zig/kernels/hip/tiles/dot2_tiles.hip
++++ b/zig/kernels/hip/tiles/dot2_tiles.hip
+@@ -9,6 +9,7 @@
+ #include "quant/dense_tiles.hpp"
+ #include "quant/nvfp4_tiles.hpp"
+ #include "quant/nvfp4_routed.hpp"
++#include "quant/nvfp4_wmma.hpp"
+ #include "quant/fp8_tiles.hpp"  // ModelOpt FP8 and NVFP4 products, each a 64-row tile and a 16-row decode block
+ 
+ namespace tf {
+diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
+index b72828785b..611c0448c0 100644
+--- a/zig/src/hip/launches.zig
++++ b/zig/src/hip/launches.zig
+@@ -11,6 +11,7 @@ const caps = @import("caps.zig");
+ const affine = @import("launches/affine.zig");
+ const tuning = @import("tuning/tuning.zig");
+ const nvfp4 = @import("launches/nvfp4.zig");
++const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
+ const fp8 = @import("launches/fp8.zig");
+ pub const dense = @import("launches/dense.zig");
+ pub const item = @import("launches/matrix_item.zig");
+@@ -123,6 +124,8 @@ pub const Launcher = struct {
+     dense: dense.Kernels,
+     /// ModelOpt NVFP4: one product kernel for a prompt's rows and a round's, weights decoded in flight.
+     nvfp4: nvfp4.Kernels,
++    /// ModelOpt NVFP4 W4A16 decode and verify rows on gfx12 WMMA, over load-time records.
++    nvfp4_wmma: nvfp4_wmma.Kernels,
+     /// ModelOpt FP8: the same product, E4M3 codes decoded in flight and one scale a projection.
+     fp8: fp8.Kernels,
+     /// Flash Next's kernels: its residual streams, n-gram rows, indexer and sparse attention.
+@@ -407,6 +410,7 @@ pub const Launcher = struct {
+         l.dense = try dense.Kernels.load(tiles, chip.act == .bf16, chip.matrix == .wmma12, choices.products.matrix);
+         l.dense.dot2_shapes = tuning.denseDot2Shapes(kernels.arch);
+         l.nvfp4 = try nvfp4.Kernels.load(tiles);
++        l.nvfp4_wmma = try nvfp4_wmma.Kernels.load(tiles, chip.matrix == .wmma12);
+         l.fp8 = try fp8.Kernels.load(tiles);
+         try l.affine.fillByteLut(r, dot2);
+         const fnx_mod = l.mods[@backingInt(kernels.Group.flashnext)];
+diff --git a/zig/src/hip/launches/nvfp4_wmma.zig b/zig/src/hip/launches/nvfp4_wmma.zig
+new file mode 100644
+index 0000000000..81fa516acd
+--- /dev/null
++++ b/zig/src/hip/launches/nvfp4_wmma.zig
+@@ -0,0 +1,171 @@
++//! ModelOpt NVFP4 W4A16 decode and verify rows on gfx12 WMMA over load-time records (quant/nvfp4_wmma.hpp).
++
++const std = @import("std");
++const abi = @import("../abi.zig");
++const runtime = @import("../runtime.zig");
++const hl = @import("../launch.zig");
++const Module = @import("../module.zig").Module;
++const Function = @import("../module.zig").Function;
++const util = @import("util.zig");
++
++const Error = runtime.Error;
++
++/// K a record covers and its bytes: 2048 of codes, 256 of E4M3 scales.
++pub const block: usize = 256;
++pub const record: usize = 2304;
++/// Projections one launch may group.
++pub const most_parts: usize = 4;
++/// Rows one launch serves; `go` runs wider calls in slices of this many.
++pub const most_rows: usize = 128;
++/// From this depth a wave reads two adjacent tiles: measured on gfx1201 for down (k 19968), not for k 6656.
++const pair_k: usize = 16384;
++
++/// What the launch stores: f32, BF16, or BF16 silu(part 0) * part 1 into part 0's out (gate | up, equal shapes).
++pub const Epi = enum(c_int) { f32 = 0, bf16 = 1, swiglu = 2 };
++
++/// quant/nvfp4_wmma.hpp's Nv4Member.
++pub const Member = extern struct { pack: u64, out: u64, global: f32, n: c_int, ldo: c_int, tiles: c_int };
++
++/// quant/nvfp4_wmma.hpp's Nv4Wmma.
++pub const Args = extern struct {
++    x: u64,
++    ldx: c_int,
++    m: c_int,
++    k: c_int,
++    members: c_int,
++    epi: c_int,
++    tiles: c_int,
++    pad: c_int = 0,
++    mem: [most_parts]Member,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Member) == 32);
++    std.debug.assert(@sizeOf(Args) == 168);
++}
++
++/// One projection of a launch: its records, out (m, ldo) in the epi's type, global scale and columns.
++pub const Part = struct { pack: u64, out: u64, global: f32, n: usize, ldo: usize };
++
++/// The records' bytes for an (n, k) projection: n * k * 9 / 16, the checkpoint's own count.
++pub fn packBytes(n: usize, k: usize) usize {
++    return n / 16 * (k / block) * record;
++}
++
++/// Whether (n, k) fits the records: 16-column tiles, 256-deep blocks.
++pub fn fits(n: usize, k: usize) bool {
++    return n > 0 and k > 0 and n % 32 == 0 and k % block == 0 and k <= std.math.maxInt(c_int);
++}
++
++pub const Kernels = struct {
++    /// Up to 16, 32, 64 and 128 rows; pairs (two tiles a wave) up to 16 and 32.
++    rows: [4]Function,
++    pairs: [2]Function,
++    pack_fn: Function,
++    /// Only gfx12 builds carry the WMMA bodies; elsewhere the symbols trap and `go` refuses.
++    wmma12: bool,
++
++    /// `tiles` is dot2_tiles.hip's module.
++    pub fn load(tiles: Module, wmma12: bool) Error!Kernels {
++        return .{
++            .rows = .{ try tiles.function("tf_nv4_r16"), try tiles.function("tf_nv4_r32"), try tiles.function("tf_nv4_r64"), try tiles.function("tf_nv4_r128") },
++            .pairs = .{ try tiles.function("tf_nv4_r16_pair"), try tiles.function("tf_nv4_r32_pair") },
++            .pack_fn = try tiles.function("tf_nv4_pack"),
++            .wmma12 = wmma12,
++        };
++    }
++
++    /// The load-time repack of one projection's checkpoint codes and scales into `dst` (packBytes(n, k) bytes).
++    pub fn pack(k: *const Kernels, r: *const runtime.Runtime, codes: u64, scales: u64, dst: u64, n: usize, kdim: usize, s: abi.Stream) Error!void {
++        if (!fits(n, kdim) or n > std.math.maxInt(c_int)) return error.Invalid;
++        if (codes % 16 != 0 or scales % 8 != 0 or dst % 16 != 0) return error.Invalid;
++        const lanes: u64 = @as(u64, n / 16) * (kdim / block) * 32;
++        var la: hl.Args = .{};
++        try la.add(codes);
++        try la.add(scales);
++        try la.add(dst);
++        try la.add(@as(c_int, @intCast(n)));
++        try la.add(@as(c_int, @intCast(kdim)));
++        try go_(r, k.pack_fn, .{ .x = @intCast((lanes + 255) / 256) }, .{ .x = 256 }, s, &la);
++    }
++
++    /// out = x . W^T * global for every part, x BF16 (m, ldx); a row's bits never depend on m or the grouping.
++    pub fn go(k: *const Kernels, r: *const runtime.Runtime, x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
++        if (!k.wmma12) return error.Invalid;
++        const base = try args(x, ldx, m, kdim, parts, epi);
++        const width: usize = if (epi == .f32) 4 else 2;
++        var done: usize = 0;
++        while (done < m) : (done += most_rows) {
++            const rows = @min(most_rows, m - done);
++            // pairs (gate and up, or adjacent tiles of a deep k) stop at 32 rows; past it gate and up meet in LDS
++            const pair = rows <= 32 and (epi == .swiglu or kdim >= pair_k);
++            var a = retile(base, parts, epi, pair);
++            a.x = x + done * ldx * 2;
++            a.m = @intCast(rows);
++            for (a.mem[0..parts.len], parts) |*mem, p| mem.out = p.out + done * p.ldo * width;
++            const which: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else if (rows <= 64) 2 else 3;
++            const waves: u32 = if (which == 0) 4 else 8;
++            const per: u32 = if (which >= 2 and epi == .swiglu) waves / 2 else waves;
++            var la: hl.Args = .{};
++            try la.add(a);
++            const grid: u32 = (@as(u32, @intCast(a.tiles)) + per - 1) / per;
++            try go_(r, if (pair) k.pairs[which] else k.rows[which], .{ .x = grid }, .{ .x = waves * 32 }, s, &la);
++        }
++    }
++
++    fn go_(r: *const runtime.Runtime, f: Function, grid: hl.Dim3, blk: hl.Dim3, s: abi.Stream, a: *hl.Args) Error!void {
++        if (s == util.counting) return;
++        try hl.launch(f, .{ .grid = grid, .block = blk }, .{ .r = r, .handle = s }, a);
++    }
++};
++
++/// The launch's arguments before tiling, every refusal checked here.
++pub fn args(x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi: Epi) Error!Args {
++    if (m == 0 or parts.len == 0 or parts.len > most_parts or ldx < kdim or x % 16 != 0 or ldx % 8 != 0) return error.Invalid;
++    if (epi == .swiglu and (parts.len != 2 or parts[0].n != parts[1].n)) return error.Invalid;
++    var a: Args = .{ .x = x, .ldx = @intCast(ldx), .m = 0, .k = @intCast(kdim), .members = @intCast(parts.len), .epi = @backingInt(epi), .tiles = 0, .mem = undefined };
++    for (&a.mem) |*mem| mem.* = .{ .pack = 0, .out = 0, .global = 0, .n = 0, .ldo = 0, .tiles = 0 };
++    for (parts, 0..) |p, i| {
++        if (!fits(p.n, kdim) or p.ldo < p.n or p.pack % 16 != 0) return error.Invalid;
++        a.mem[i] = .{ .pack = p.pack, .out = p.out, .global = p.global, .n = @intCast(p.n), .ldo = @intCast(p.ldo), .tiles = 0 };
++    }
++    return a;
++}
++
++/// Each member's cumulative tiles for the chosen width: 16 columns a tile, 32 for adjacent pairs.
++fn retile(a: Args, parts: []const Part, epi: Epi, pair: bool) Args {
++    var b = a;
++    const cols: usize = if (pair and epi != .swiglu) 32 else 16;
++    var total: usize = 0;
++    for (parts, 0..) |p, i| {
++        if (epi == .swiglu and i == 1) {
++            b.mem[i].tiles = @intCast(total);
++            continue;
++        }
++        total += p.n / cols;
++        b.mem[i].tiles = @intCast(total);
++    }
++    b.tiles = @intCast(total);
++    return b;
++}
++
++test "the arguments are quant/nvfp4_wmma.hpp's" {
++    try std.testing.expectEqual(@as(usize, 168), @sizeOf(Args));
++    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Args, "k"));
++    try std.testing.expectEqual(@as(usize, 40), @offsetOf(Args, "mem"));
++}
++
++test "records keep the checkpoint's byte count" {
++    try std.testing.expectEqual(@as(usize, 6656 * 4096 / 2 + 6656 * 4096 / 16), packBytes(6656, 4096));
++    try std.testing.expect(!fits(6656, 4000));
++    try std.testing.expect(!fits(6640, 4096));
++}
++
++test "refusals" {
++    const p: Part = .{ .pack = 0, .out = 0, .global = 1, .n = 256, .ldo = 256 };
++    try std.testing.expectError(error.Invalid, args(0, 6656, 0, 6656, &.{p}, .f32));
++    try std.testing.expectError(error.Invalid, args(0, 6600, 1, 6656, &.{p}, .f32));
++    try std.testing.expectError(error.Invalid, args(0, 6656, 1, 6656, &.{p}, .swiglu));
++    const q: Part = .{ .pack = 0, .out = 0, .global = 1, .n = 512, .ldo = 512 };
++    try std.testing.expectError(error.Invalid, args(0, 6656, 1, 6656, &.{ p, q }, .swiglu));
++}
+diff --git a/zig/src/hip/root.zig b/zig/src/hip/root.zig
+index bcdf2c3038..f8c052d8cd 100644
+--- a/zig/src/hip/root.zig
++++ b/zig/src/hip/root.zig
+@@ -48,6 +48,7 @@ pub const Device = @import("device.zig").Device;
+ pub const Upload = @import("upload.zig").Upload;
+ pub const quant = @import("core").quant;
+ pub const nvfp4 = @import("launches/nvfp4.zig");
++pub const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
+ pub const fp8 = @import("launches/fp8.zig");
+ pub const tfq6 = @import("launches/tfq6.zig");
+ pub const registry = @import("core").registry;

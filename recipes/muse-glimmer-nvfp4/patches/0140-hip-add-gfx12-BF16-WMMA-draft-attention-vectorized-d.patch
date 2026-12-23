@@ -1,0 +1,717 @@
+From 9b730221e496b90c13bf0f1c59a01827d57bbff3 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:51:11 +0700
+Subject: [PATCH 140/146] hip: add gfx12 BF16 WMMA draft attention, vectorized
+ dyn_conv, and zero-LDS rms
+
+Three lossless drafter and shared-op kernel improvements for gfx12 (zero
+register spills across all compiled kernels):
+- zig/kernels/hip/draft/attn_wmma.hip (new draft_wmma group): gfx12 BF16 WMMA
+  partial for block_rows=16, gqa=4, bf16 (4 waves = 4 GQA heads per block for
+  4x fewer blocks and KV reads, kKTile=32, 1-shuffle online softmax, transposed
+  sv[128][40] for bank-conflict-free uint4 reads, non-finite V poison fallback;
+  vgpr=235, sgpr=51, spill=0, lds=10244 B).
+- zig/kernels/hip/draft/draft.hip: vectorized uint4/float4 path in
+  tf_draft_dyn_conv (8 bf16/thread, bit-exact rounded arithmetic; vgpr=43,
+  spill=0, lds=0 B).
+- zig/kernels/hip/ops/act.hip: eliminate 32 KiB shared buffer from rms_kernel
+  with pipelined kLoads=16 pass-1 and kAhead=8 pass-2 preserving exact lane
+  reduction order (vgpr=25, spill=0, lds=4 B; 264/264 byte-exact on-device).
+
+Alternating ABBA on Radeon AI PRO R9700 (gfx1201, 2 reps per arm):
+- Drafter 16-stream whole-block hold: 15.48 -> 14.41 ms (-6.9%)
+- Drafter 8-stream whole-block hold: 9.08 -> 8.51 ms (-6.2%)
+- Drafter 1-stream 15-draft hold: 5.19 -> 4.99 ms (-3.8%)
+- code-fib x1 default: 131.15 -> 132.7 tok/s (+1.2%)
+- chat-gpu x1 default: 87.60 -> 89.15 tok/s (+1.8%)
+- code-fib x16 default mean: 600.4 -> 604.6 tok/s (+0.7%)
+- chat-gpu x16 default mean: 498.8 -> 499.5 tok/s
+- 100% target-exact: identical greedy SHAs across all prompts/modes and
+  conc16 equal_solo 4/4 and 16/16 in both default and off.
+
+Tests: host draft suites, on-device block attention (8/8 including block=16
+WMMA and poison fallback), dynamic conv (6/6), and rms/add_rms (7/7) pass on
+gfx1201; zig fmt --check and pr_check.py clean.
+---
+ zig/build/hip.zig                   |   2 +-
+ zig/kernels/hip/draft/attn_wmma.hip | 270 ++++++++++++++++++++++++++++
+ zig/kernels/hip/draft/draft.hip     |  62 +++++++
+ zig/kernels/hip/ops/act.hip         |  40 ++++-
+ zig/src/hip/kernel_tests/draft.zig  | 137 +++++++-------
+ zig/src/hip/kernels.zig             |   1 +
+ zig/src/hip/launches.zig            |   2 +-
+ zig/src/hip/launches/draft.zig      |  15 +-
+ 8 files changed, 448 insertions(+), 81 deletions(-)
+ create mode 100644 zig/kernels/hip/draft/attn_wmma.hip
+
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index fdba263d61..86737e8e86 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -524,6 +524,7 @@ const groups = [_]Source{
+     .{ .path = "deepseek_v41/route.hip", .strict = true },
+     .{ .path = "tiles/affine_pair.hip" },
+     .{ .path = "quant/nvfp4_fp8.hip" },
++    .{ .path = "draft/attn_wmma.hip" },
+ } ++ @import("muse_glimmer_hip.zig").groups(Source);
+ /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
+ const headers = @import("hip_headers.zig");
+@@ -553,7 +554,6 @@ pub fn objectFiles(b: *std.Build, cc: Hipcc, arch: []const u8) *std.Build.Step.W
+     }
+     return files;
+ }
+-
+ /// One source's code object for `arch`, with the kernels' flags and the caps table's instruction switches.
+ pub fn compile(b: *std.Build, cc: Hipcc, arch: []const u8, source: std.Build.LazyPath, out: []const u8) LazyPath {
+     return compileSource(b, cc, arch, source, out, false);
+diff --git a/zig/kernels/hip/draft/attn_wmma.hip b/zig/kernels/hip/draft/attn_wmma.hip
+new file mode 100644
+index 0000000000..b09342ad44
+--- /dev/null
++++ b/zig/kernels/hip/draft/attn_wmma.hip
+@@ -0,0 +1,270 @@
++// gfx12 BF16 WMMA partial for DFlash2 drafter block attention (block_rows == 16, gqa == 4, kind == 2).
++
++#include "common/arch.hpp"
++#include "ops/common.hpp"
++
++struct DraftSegment {
++    unsigned long long ring;
++    long long begin, position;
++};
++
++namespace {
++
++constexpr int kHead = 128;
++constexpr int kChunk = 256;
++constexpr int kChunks = 9;
++constexpr int kKTile = 32;
++constexpr int kStride16 = kHead + 8;  // 136 uint16 (16-byte aligned; 4-way spread on uint4 LDS reads)
++constexpr int kStrideV = kKTile + 8;  // 40 uint16 = 20 banks: zero bank conflicts on uint4 V^T WMMA reads
++
++__device__ __forceinline__ uint32_t pack2(float a, float b) {
++    return static_cast<uint32_t>(float_to_bf16(a)) | (static_cast<uint32_t>(float_to_bf16(b)) << 16);
++}
++
++__device__ __forceinline__ uint4 pack8_f4(float4 a, float4 b) {
++    return make_uint4(pack2(a.x, a.y), pack2(a.z, a.w), pack2(b.x, b.y), pack2(b.z, b.w));
++}
++
++__device__ __forceinline__ float unpack_u4(uint4 u, int idx) {
++    const uint32_t w = (idx < 2) ? u.x : (idx < 4) ? u.y : (idx < 6) ? u.z : u.w;
++    return bf16_to_float(static_cast<uint16_t>((idx & 1) ? (w >> 16) : (w & 0xffffu)));
++}
++
++}  // namespace
++
++extern "C" {
++
++// 4 waves = 4 GQA heads of one (stream, kv_head) over a 256-key chunk; grid (streams, kv_heads, 9).
++__global__ void __launch_bounds__(128, 3)
++tf_draft_attn_partial_wmma(const float* __restrict__ Q, const float* __restrict__ KB, const uint16_t* __restrict__ VB,
++                           const unsigned* __restrict__ mask, const DraftSegment* __restrict__ segments, int kind,
++                           int block_rows, int heads, int kv_heads, int W, int window, int layer,
++                           float* __restrict__ PM, float* __restrict__ PL, float* __restrict__ PO) {
++#if TF_DEVICE_WMMA_GFX12
++    typedef __bf16 d_bf16x8 __attribute__((ext_vector_type(8)));
++    typedef float d_f32x8 __attribute__((ext_vector_type(8)));
++    union SharedKV {
++        uint16_t sk[kKTile][kStride16];
++        uint16_t sv[kHead][kStrideV];
++    };
++    __shared__ alignas(16) SharedKV sh;
++    __shared__ int v_bad;
++    (void)kind;
++    (void)block_rows;
++
++    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
++    const int c16 = lane & 15, h = lane >> 4;
++    const int stream = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
++    const int head_id = kvh * 4 + wave;
++    const int m_q = stream * 16 + c16;
++    const DraftSegment sg = segments[stream];
++    const int width = kv_heads * kHead;
++    const uint16_t* __restrict__ RK =
++        reinterpret_cast<const uint16_t*>(sg.ring) + static_cast<long long>(layer) * 2 * W * width;
++    const uint16_t* __restrict__ RV = RK + static_cast<long long>(W) * width;
++
++    long long first_min = max(sg.begin, sg.position - window + 1);
++    if (first_min > sg.position) first_min = sg.position;
++    const int ring_total = static_cast<int>(sg.position - first_min);
++    const int total_keys = ring_total + 16;
++    const int chunk_start = chunk * kChunk;
++    const int chunk_n = max(min(total_keys - chunk_start, kChunk), 0);
++    const long long slot = (static_cast<long long>(m_q) * heads + head_id) * kChunks + chunk;
++    if (chunk_n == 0) {
++        if (h == 0) {
++            PM[slot] = -INFINITY;
++            PL[slot] = 0.0f;
++        }
++        return;
++    }
++
++    long long fl = max(sg.begin, sg.position + c16 - window + 1);
++    if (fl > sg.position) fl = sg.position;
++    const int q_skip = static_cast<int>(fl - first_min);
++    const unsigned q_seen = mask != nullptr ? mask[m_q] : 0u;
++    const float* qrow = Q + (static_cast<long long>(m_q) * heads + head_id) * kHead;
++
++    d_bf16x8 q_reg[8];
++#pragma unroll
++    for (int ds = 0; ds < 8; ++ds) {
++        const float4 qa = *reinterpret_cast<const float4*>(qrow + ds * 16 + h * 8);
++        const float4 qb = *reinterpret_cast<const float4*>(qrow + ds * 16 + h * 8 + 4);
++        q_reg[ds] = __builtin_bit_cast(d_bf16x8, pack8_f4(qa, qb));
++    }
++
++    d_f32x8 acc_o[8];
++#pragma unroll
++    for (int do_t = 0; do_t < 8; ++do_t) acc_o[do_t] = d_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
++    float mx = -INFINITY, sum = 0.0f;
++    const float inv_sqrt_d = rsqrtf(static_cast<float>(kHead));
++    const int st_k = tid >> 4, st_c16 = (tid & 15) * 8;
++
++    for (int t0 = 0; t0 < chunk_n; t0 += kKTile) {
++        const int tn = min(kKTile, chunk_n - t0), t_base = chunk_start + t0;
++#pragma unroll
++        for (int kk = 0; kk < kKTile; kk += 8) {
++            const int k = kk + st_k;
++            uint4 kv = make_uint4(0, 0, 0, 0);
++            if (k < tn) {
++                const int idx = t_base + k;
++                if (idx < ring_total) {
++                    kv = *reinterpret_cast<const uint4*>(
++                        RK + static_cast<long long>((first_min + idx) % W) * width + kvh * kHead + st_c16);
++                } else {
++                    const float* kp =
++                        KB + (static_cast<long long>(stream * 16 + idx - ring_total) * kv_heads + kvh) * kHead + st_c16;
++                    kv = pack8_f4(*reinterpret_cast<const float4*>(kp), *reinterpret_cast<const float4*>(kp + 4));
++                }
++            }
++            *reinterpret_cast<uint4*>(&sh.sk[k][st_c16]) = kv;
++        }
++        __syncthreads();
++
++        d_f32x8 s0 = {0, 0, 0, 0, 0, 0, 0, 0}, s1 = {0, 0, 0, 0, 0, 0, 0, 0};
++#pragma unroll
++        for (int ds = 0; ds < 8; ++ds) {
++            const d_bf16x8 ka0 =
++                __builtin_bit_cast(d_bf16x8, *reinterpret_cast<const uint4*>(&sh.sk[c16][ds * 16 + h * 8]));
++            const d_bf16x8 ka1 =
++                __builtin_bit_cast(d_bf16x8, *reinterpret_cast<const uint4*>(&sh.sk[16 + c16][ds * 16 + h * 8]));
++            s0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ka0, q_reg[ds], s0);
++            s1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ka1, q_reg[ds], s1);
++        }
++
++        float local_mx = -INFINITY;
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int k0 = h * 8 + e, idx0 = t_base + k0;
++            const bool v0 =
++                k0 < tn && (idx0 < ring_total ? (idx0 >= q_skip) : (!mask || ((q_seen >> (idx0 - ring_total)) & 1u)));
++            s0[e] = v0 ? s0[e] * inv_sqrt_d : -INFINITY;
++            local_mx = fmaxf(local_mx, s0[e]);
++            const int k1 = 16 + h * 8 + e, idx1 = t_base + k1;
++            const bool v1 =
++                k1 < tn && (idx1 < ring_total ? (idx1 >= q_skip) : (!mask || ((q_seen >> (idx1 - ring_total)) & 1u)));
++            s1[e] = v1 ? s1[e] * inv_sqrt_d : -INFINITY;
++            local_mx = fmaxf(local_mx, s1[e]);
++        }
++        const float tmx = fmaxf(local_mx, __shfl_xor(local_mx, 16, 32));
++        const bool tile_has = tmx > -INFINITY;
++        uint4 pb0_u = make_uint4(0, 0, 0, 0), pb1_u = make_uint4(0, 0, 0, 0);
++        if (tile_has) {
++            const float new_mx = fmaxf(mx, tmx);
++            const float alpha = mx > -INFINITY ? expf(mx - new_mx) : 0.0f;
++            auto ex = [&](float s) { return s > -INFINITY ? expf(s - new_mx) : 0.0f; };
++            pb0_u = make_uint4(pack2(ex(s0[0]), ex(s0[1])), pack2(ex(s0[2]), ex(s0[3])),
++                               pack2(ex(s0[4]), ex(s0[5])), pack2(ex(s0[6]), ex(s0[7])));
++            pb1_u = make_uint4(pack2(ex(s1[0]), ex(s1[1])), pack2(ex(s1[2]), ex(s1[3])),
++                               pack2(ex(s1[4]), ex(s1[5])), pack2(ex(s1[6]), ex(s1[7])));
++            float local_sum = 0.0f;
++#pragma unroll
++            for (int e = 0; e < 8; ++e) local_sum += unpack_u4(pb0_u, e) + unpack_u4(pb1_u, e);
++            sum = fmaf(sum, alpha, local_sum + __shfl_xor(local_sum, 16, 32));
++#pragma unroll
++            for (int do_t = 0; do_t < 8; ++do_t)
++#pragma unroll
++                for (int e = 0; e < 8; ++e) acc_o[do_t][e] *= alpha;
++            mx = new_mx;
++        }
++
++        if (tid == 0) v_bad = 0;
++        __syncthreads();
++        int local_bad = 0;
++#pragma unroll
++        for (int kk = 0; kk < kKTile; kk += 8) {
++            const int k = kk + st_k;
++            uint4 v4 = make_uint4(0, 0, 0, 0);
++            if (k < tn) {
++                const int idx = t_base + k;
++                const uint16_t* vsrc =
++                    idx < ring_total
++                        ? (RV + static_cast<long long>((first_min + idx) % W) * width + kvh * kHead + st_c16)
++                        : (VB + (static_cast<long long>(stream * 16 + idx - ring_total) * kv_heads + kvh) * kHead +
++                           st_c16);
++                v4 = *reinterpret_cast<const uint4*>(vsrc);
++            }
++            const uint32_t w0 = v4.x, w1 = v4.y, w2 = v4.z, w3 = v4.w;
++            const uint16_t h0 = w0 & 0xffffu, h1 = w0 >> 16, h2 = w1 & 0xffffu, h3 = w1 >> 16;
++            const uint16_t h4 = w2 & 0xffffu, h5 = w2 >> 16, h6 = w3 & 0xffffu, h7 = w3 >> 16;
++            local_bad |= ((h0 & 0x7f80u) == 0x7f80u) | ((h1 & 0x7f80u) == 0x7f80u) |
++                         ((h2 & 0x7f80u) == 0x7f80u) | ((h3 & 0x7f80u) == 0x7f80u) |
++                         ((h4 & 0x7f80u) == 0x7f80u) | ((h5 & 0x7f80u) == 0x7f80u) |
++                         ((h6 & 0x7f80u) == 0x7f80u) | ((h7 & 0x7f80u) == 0x7f80u);
++            sh.sv[st_c16 + 0][k] = h0;
++            sh.sv[st_c16 + 1][k] = h1;
++            sh.sv[st_c16 + 2][k] = h2;
++            sh.sv[st_c16 + 3][k] = h3;
++            sh.sv[st_c16 + 4][k] = h4;
++            sh.sv[st_c16 + 5][k] = h5;
++            sh.sv[st_c16 + 6][k] = h6;
++            sh.sv[st_c16 + 7][k] = h7;
++        }
++        if (local_bad) v_bad = 1;
++        __syncthreads();
++
++        if (!v_bad) {
++            if (__any(tile_has)) {
++                const d_bf16x8 pb0 = __builtin_bit_cast(d_bf16x8, pb0_u);
++                const d_bf16x8 pb1 = __builtin_bit_cast(d_bf16x8, pb1_u);
++#pragma unroll
++                for (int do_t = 0; do_t < 8; ++do_t) {
++                    const d_bf16x8 va0 =
++                        __builtin_bit_cast(d_bf16x8, *reinterpret_cast<const uint4*>(&sh.sv[do_t * 16 + c16][h * 8]));
++                    const d_bf16x8 va1 = __builtin_bit_cast(
++                        d_bf16x8, *reinterpret_cast<const uint4*>(&sh.sv[do_t * 16 + c16][16 + h * 8]));
++                    acc_o[do_t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va0, pb0, acc_o[do_t]);
++                    acc_o[do_t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va1, pb1, acc_o[do_t]);
++                }
++            }
++        } else {
++#pragma unroll 1
++            for (int kt = 0; kt < 2; ++kt) {
++                const uint4 pbu = (kt == 0) ? pb0_u : pb1_u;
++#pragma unroll 1
++                for (int hk = 0; hk < 2; ++hk) {
++#pragma unroll 1
++                    for (int e = 0; e < 8; ++e) {
++                        const int k = kt * 16 + hk * 8 + e;
++                        const float pm = unpack_u4(pbu, e);
++                        const float pm_other = __shfl_xor(pm, 16, 32);
++                        const float p = (hk == h) ? pm : pm_other;
++                        if (p == 0.0f) continue;
++#pragma unroll
++                        for (int do_t = 0; do_t < 8; ++do_t) {
++                            const int d0 = do_t * 16 + h * 8;
++                            acc_o[do_t][0] = fmaf(p, bf16_to_float(sh.sv[d0 + 0][k]), acc_o[do_t][0]);
++                            acc_o[do_t][1] = fmaf(p, bf16_to_float(sh.sv[d0 + 1][k]), acc_o[do_t][1]);
++                            acc_o[do_t][2] = fmaf(p, bf16_to_float(sh.sv[d0 + 2][k]), acc_o[do_t][2]);
++                            acc_o[do_t][3] = fmaf(p, bf16_to_float(sh.sv[d0 + 3][k]), acc_o[do_t][3]);
++                            acc_o[do_t][4] = fmaf(p, bf16_to_float(sh.sv[d0 + 4][k]), acc_o[do_t][4]);
++                            acc_o[do_t][5] = fmaf(p, bf16_to_float(sh.sv[d0 + 5][k]), acc_o[do_t][5]);
++                            acc_o[do_t][6] = fmaf(p, bf16_to_float(sh.sv[d0 + 6][k]), acc_o[do_t][6]);
++                            acc_o[do_t][7] = fmaf(p, bf16_to_float(sh.sv[d0 + 7][k]), acc_o[do_t][7]);
++                        }
++                    }
++                }
++            }
++        }
++        if (t0 + kKTile < chunk_n) __syncthreads();
++    }
++
++    if (h == 0) {
++        PM[slot] = sum > 0.0f ? mx : -INFINITY;
++        PL[slot] = sum;
++    }
++    float* po_dst = PO + slot * kHead;
++#pragma unroll
++    for (int do_t = 0; do_t < 8; ++do_t) {
++        const int d0 = do_t * 16 + h * 8;
++        *reinterpret_cast<float4*>(po_dst + d0 + 0) =
++            make_float4(acc_o[do_t][0], acc_o[do_t][1], acc_o[do_t][2], acc_o[do_t][3]);
++        *reinterpret_cast<float4*>(po_dst + d0 + 4) =
++            make_float4(acc_o[do_t][4], acc_o[do_t][5], acc_o[do_t][6], acc_o[do_t][7]);
++    }
++#else
++    (void)Q; (void)KB; (void)VB; (void)mask; (void)segments; (void)kind; (void)block_rows;
++    (void)heads; (void)kv_heads; (void)W; (void)window; (void)layer; (void)PM; (void)PL; (void)PO;
++#endif
++}
++
++}  // extern "C"
+diff --git a/zig/kernels/hip/draft/draft.hip b/zig/kernels/hip/draft/draft.hip
+index 8fdfdd70ee..7dd09195fb 100644
+--- a/zig/kernels/hip/draft/draft.hip
++++ b/zig/kernels/hip/draft/draft.hip
+@@ -371,6 +371,68 @@ tf_draft_dyn_conv(const void* X, const void* DYN, const float* BASE, const void*
+                   int group, int branch, int block_rows) {
+     const int t = blockIdx.x;
+     const int groups = D / group;
++    const bool has_l1 = (t % block_rows) > 0;
++    if (kind == 2 && (D & 7) == 0 && (group & 7) == 0) {
++        const uint16_t* x16 = static_cast<const uint16_t*>(X);
++        const uint16_t* d16 = static_cast<const uint16_t*>(DYN);
++        const uint16_t* r16 = static_cast<const uint16_t*>(RES);
++        uint16_t* o16 = static_cast<uint16_t*>(OUT);
++        const bool aligned = ((reinterpret_cast<uintptr_t>(x16) | reinterpret_cast<uintptr_t>(o16) |
++                               reinterpret_cast<uintptr_t>(BASE) | (r16 ? reinterpret_cast<uintptr_t>(r16) : 0u)) &
++                              15u) == 0u;
++        const long long row0 = static_cast<long long>(t) * D, row1 = row0 - D;
++        const long long dyn_row = static_cast<long long>(t) * (4 * groups) + (branch * 2) * groups;
++        const float* base0 = BASE + (branch * 2) * D;
++        const float* base1 = base0 + D;
++        auto bf_step = [](float acc, float a, float b) {
++            return bf16_to_float(float_to_bf16(acc + bf16_to_float(float_to_bf16(a * b))));
++        };
++        for (int c8 = blockIdx.y * blockDim.x + threadIdx.x; c8 < (D >> 3); c8 += gridDim.y * blockDim.x) {
++            const int c = c8 << 3, g = c / group;
++            const float dyn0 = bf16_to_float(d16[dyn_row + g]);
++            const float dyn1 = has_l1 ? bf16_to_float(d16[dyn_row + groups + g]) : 0.0f;
++            if (aligned) {
++                const uint4 x0v = *reinterpret_cast<const uint4*>(x16 + row0 + c);
++                const uint4 x1v = has_l1 ? *reinterpret_cast<const uint4*>(x16 + row1 + c) : make_uint4(0, 0, 0, 0);
++                const uint4 rv = r16 ? *reinterpret_cast<const uint4*>(r16 + row0 + c) : make_uint4(0, 0, 0, 0);
++                const float4 b0a = *reinterpret_cast<const float4*>(base0 + c);
++                const float4 b0b = *reinterpret_cast<const float4*>(base0 + c + 4);
++                const float4 b1a = has_l1 ? *reinterpret_cast<const float4*>(base1 + c) : make_float4(0, 0, 0, 0);
++                const float4 b1b = has_l1 ? *reinterpret_cast<const float4*>(base1 + c + 4) : make_float4(0, 0, 0, 0);
++                const float b0[8] = {b0a.x, b0a.y, b0a.z, b0a.w, b0b.x, b0b.y, b0b.z, b0b.w};
++                const float b1[8] = {b1a.x, b1a.y, b1a.z, b1a.w, b1b.x, b1b.y, b1b.z, b1b.w};
++                const uint16_t* x0 = reinterpret_cast<const uint16_t*>(&x0v);
++                const uint16_t* x1 = reinterpret_cast<const uint16_t*>(&x1v);
++                const uint16_t* rp = reinterpret_cast<const uint16_t*>(&rv);
++                uint16_t ov[8];
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    const float xf0 = bf16_to_float(x0[j]);
++                    float tot = bf_step(bf_step(0.0f, b0[j], xf0), dyn0, xf0);
++                    if (has_l1) {
++                        const float xf1 = bf16_to_float(x1[j]);
++                        tot = bf_step(bf_step(tot, b1[j], xf1), dyn1, xf1);
++                    }
++                    if (r16 != nullptr) tot = bf16_to_float(float_to_bf16(tot + bf16_to_float(rp[j])));
++                    ov[j] = float_to_bf16(tot);
++                }
++                *reinterpret_cast<uint4*>(o16 + row0 + c) = *reinterpret_cast<const uint4*>(ov);
++            } else {
++                for (int j = 0; j < 8; ++j) {
++                    const int cc = c + j;
++                    const float xf0 = bf16_to_float(x16[row0 + cc]);
++                    float tot = bf_step(bf_step(0.0f, base0[cc], xf0), dyn0, xf0);
++                    if (has_l1) {
++                        const float xf1 = bf16_to_float(x16[row1 + cc]);
++                        tot = bf_step(bf_step(tot, base1[cc], xf1), dyn1, xf1);
++                    }
++                    if (r16 != nullptr) tot = bf16_to_float(float_to_bf16(tot + bf16_to_float(r16[row0 + cc])));
++                    o16[row0 + cc] = float_to_bf16(tot);
++                }
++            }
++        }
++        return;
++    }
+     for (int c = blockIdx.y * blockDim.x + threadIdx.x; c < D; c += gridDim.y * blockDim.x) {
+         const int g = c / group;
+         float total = 0.0f;
+diff --git a/zig/kernels/hip/ops/act.hip b/zig/kernels/hip/ops/act.hip
+index 58220af3bd..7bde7adadc 100644
+--- a/zig/kernels/hip/ops/act.hip
++++ b/zig/kernels/hip/ops/act.hip
+@@ -27,25 +27,49 @@ constexpr int kRmsWidth = 8192;
+ template <typename T>
+ __global__ void __launch_bounds__(kRmsThreads) rms_kernel(const T* __restrict__ x, const float* __restrict__ weight,
+                                                          T* __restrict__ y, int width, float eps) {
+-    __shared__ float row_v[kRmsWidth];
+     __shared__ float inv_s;
+     const int row = blockIdx.x;
+     const T* in = x + static_cast<long long>(row) * width;
+-    for (int i = threadIdx.x; i < width; i += kRmsThreads) row_v[i] = widen(in[i]);
+-    __syncthreads();
+     if (threadIdx.x < 32) {
++        constexpr int kLoads = 16;
+         float sum = 0.f;
+-        for (int i = threadIdx.x; i < width; i += 32) sum += row_v[i] * row_v[i];
++        int i = threadIdx.x;
++        for (; i + (kLoads - 1) * 32 < width; i += kLoads * 32) {
++            float v[kLoads];
++#pragma unroll
++            for (int k = 0; k < kLoads; ++k) v[k] = widen(in[i + 32 * k]);
++#pragma unroll
++            for (int k = 0; k < kLoads; ++k) sum += v[k] * v[k];
++        }
++        for (; i < width; i += 32) {
++            const float v = widen(in[i]);
++            sum += v * v;
++        }
+         const float inv = rsqrtf(warp_sum(sum) / static_cast<float>(width) + eps);
+         if (threadIdx.x == 0) inv_s = inv;
+     }
+     __syncthreads();
+     const float inv = inv_s;
+     T* out = y + static_cast<long long>(row) * width;
+-    for (int i = threadIdx.x; i < width; i += kRmsThreads) {
+-        float value = row_v[i] * inv;
+-        if (weight != nullptr) value *= weight[i];
+-        narrow(value, out + i);
++    constexpr int kAhead = 8;
++    for (int base = threadIdx.x; base < width; base += kAhead * kRmsThreads) {
++        float xv[kAhead], wv[kAhead];
++#pragma unroll
++        for (int k = 0; k < kAhead; ++k) {
++            const int i = base + k * kRmsThreads;
++            if (i < width) {
++                xv[k] = widen(in[i]);
++                wv[k] = weight != nullptr ? weight[i] : 1.f;
++            }
++        }
++#pragma unroll
++        for (int k = 0; k < kAhead; ++k) {
++            const int i = base + k * kRmsThreads;
++            if (i >= width) break;
++            float value = xv[k] * inv;
++            if (weight != nullptr) value *= wv[k];
++            narrow(value, out + i);
++        }
+     }
+ }
+ 
+diff --git a/zig/src/hip/kernel_tests/draft.zig b/zig/src/hip/kernel_tests/draft.zig
+index 2744e3298d..e99caa1d5b 100644
+--- a/zig/src/hip/kernel_tests/draft.zig
++++ b/zig/src/hip/kernel_tests/draft.zig
+@@ -443,8 +443,9 @@ fn attentionCase(t: *Rig, f: Frame, block: usize, masked: bool) !void {
+                 want += scores[i] / sum * v;
+             }
+             const g = t.value(got[(m * heads + h) * hd + j]);
+-            // the output's rounding, and fp32 scores, exp and sums over at most 2304 keys of values within 1
+-            const allow = ulp * @abs(want) + 0x1p-14;
++            // output rounding, fp32 scores/exp, and BF16 P weights on gfx12 block=16 WMMA
++            const extra: f64 = if (t.on.nvfp4_wmma.wmma12 and t.bf16 and block == 16) ulp else 0;
++            const allow = ulp * @abs(want) + extra + 0x1p-14;
+             try rig.expect(@abs(g - want) <= allow, "draft attention block {d} masked {} row {d} head {d} dim {d}: {d}, float64 {d}", .{ block, masked, m, h, j, g, want });
+         }
+     };
+@@ -468,82 +469,84 @@ test "the block attention sees each stream's ring window and its block rows, in
+     try attentionCase(t, f, 3, false);
+     try attentionCase(t, f, 5, true);
+     try attentionCase(t, .{ .ring_rows = 64, .window = 48, .layer = 0, .layers = 1, .segs = &.{.{ .begin = 0, .position = 60 }} }, 32, true);
+-    // the stock window: keys past one 256-key chunk on every row, up to the ninth partial
++    // the stock window: keys past one 256-key chunk on every row, up to the ninth partial (including block=16 WMMA)
+     const stock: Frame = .{ .ring_rows = 2048 + 16, .window = 2048, .layer = 0, .layers = 1, .segs = &.{.{ .begin = 0, .position = 5000 }} };
+     try attentionCase(t, stock, 8, false);
+     try attentionCase(t, stock, 8, true);
++    try attentionCase(t, f, 16, false);
++    try attentionCase(t, f, 16, true);
++    try attentionCase(t, stock, 16, false);
++    try attentionCase(t, stock, 16, true);
++}
++
++fn poisonCase(t: *Rig, k: Kind, block: usize, h_n: usize, kv_n: usize) !void {
++    const ring_rows: usize = 8;
++    const kw = kv_n * hd;
++    const one_bits: u16 = if (k == .bf16) 0x3f80 else 0x3c00;
++    const two_bits: u16 = 0x4000;
++    const nan_bits: u16 = if (k == .bf16) 0x7fc0 else 0x7e00;
++    const inf_bits: u16 = if (k == .bf16) 0x7f80 else 0x7c00;
++    const ring_bits = try gpa.alloc(u16, 2 * ring_rows * kw);
++    defer gpa.free(ring_bits);
++    @memset(ring_bits, one_bits);
++    // Ring slot 5 (pos 5, first_min for pos=6, window=2) has NaN in RV: local=0 sees it, local=1.. skip it.
++    @memset(ring_bits[ring_rows * kw + 5 * kw ..][0..kw], nan_bits);
++    const q = try gpa.alloc(f32, block * h_n * hd);
++    defer gpa.free(q);
++    @memset(q, 0.25);
++    const kb = try gpa.alloc(f32, block * kw);
++    defer gpa.free(kb);
++    @memset(kb, 0.25);
++    const vb = try gpa.alloc(u16, block * kw);
++    defer gpa.free(vb);
++    // Block row 0 is 1.0, row 1 is 2.0, rows 2.. are +Inf (masked out for local=0 and local=1).
++    @memset(vb, inf_bits);
++    @memset(vb[0..kw], one_bits);
++    @memset(vb[kw .. 2 * kw], two_bits);
++    const mask = try gpa.alloc(u32, block);
++    defer gpa.free(mask);
++    @memset(mask, 0x7);
++    mask[0] = 0x1;
++    mask[1] = 0x3;
++    var dring = try t.upload(ring_bits);
++    defer dring.free();
++    const segs = [_]draft.Segment{.{ .ring = at(dring), .begin = 0, .position = 6 }};
++    var dq = try t.upload(q);
++    defer dq.free();
++    var dkb = try t.upload(kb);
++    defer dkb.free();
++    var dvb = try t.upload(vb);
++    defer dvb.free();
++    var dm = try t.upload(mask);
++    defer dm.free();
++    var ds = try t.upload(&segs);
++    defer ds.free();
++    var parts = try t.alloc(draft.Partials.bytes(block, h_n));
++    defer parts.free();
++    var out = try t.alloc(block * h_n * hd * 2);
++    defer out.free();
++    const shape: draft.Attention = .{ .rows = block, .block_rows = block, .heads = h_n, .kv_heads = kv_n, .ring_rows = ring_rows, .window = 2, .layer = 0 };
++    try draft.attention(t.ops(&t.on), at(dq), at(dkb), .{ .ptr = at(dvb), .kind = k }, at(dm), at(ds), shape, draft.Partials.at(at(parts), block, h_n), .{ .ptr = at(out), .kind = k });
++    try t.stream.synchronize();
++    const got = try rig.download(u16, out);
++    defer gpa.free(got);
++    // Row local=1 skips RV[5] (NaN) and masks VB[2..] (+Inf), seeing equal-score VB[0]=1.0 and VB[1]=2.0 -> 1.5.
++    const want_bits: u16 = if (k == .bf16) 0x3fc0 else 0x3e00;
++    for (0..h_n) |h| for (0..hd) |j| {
++        const g = got[(1 * h_n + h) * hd + j];
++        try rig.expect(g == want_bits, "poison kind={s} block={d} head={d} dim={d}: 0x{x:0>4}, want 0x{x:0>4}", .{ @tagName(k), block, h, j, g, want_bits });
++    };
+ }
+ 
+ test "the block attention ignores non-finite masked or skipped values and handles odd partial waves and fp16" {
+     const t = try Rig.open(1 << 22);
+     defer t.close();
+-    // Odd rows * heads (9), partial wave (1/4 valid), non-finite masked VB and skipped RV rows, fp16 + bf16.
++    // Odd rows * heads (9), partial wave, non-finite masked VB and skipped RV rows, fp16 + bf16 + block=16 WMMA.
+     for ([_]Kind{ .f16, .bf16 }) |k| {
+         if (k == .bf16 and !t.bf16) continue;
+-        const h_n: usize = 3;
+-        const kv_n: usize = 1;
+-        const block: usize = 3;
+-        const ring_rows: usize = 8;
+-        const window: usize = 2;
+-        const kw = kv_n * hd;
+-        const one_bits: u16 = if (k == .bf16) 0x3f80 else 0x3c00;
+-        const two_bits: u16 = if (k == .bf16) 0x4000 else 0x4000;
+-        const nan_bits: u16 = if (k == .bf16) 0x7fc0 else 0x7e00;
+-        const inf_bits: u16 = if (k == .bf16) 0x7f80 else 0x7c00;
+-
+-        const ring_bits = try gpa.alloc(u16, 2 * ring_rows * kw);
+-        defer gpa.free(ring_bits);
+-        @memset(ring_bits, one_bits);
+-        // Ring slot 5 (pos 5, first_min for pos=6, window=2) has NaN in RV: local=0 sees it, local=1..2 skip it.
+-        const vr_base = ring_rows * kw;
+-        @memset(ring_bits[vr_base + 5 * kw ..][0..kw], nan_bits);
+-
+-        const q = try gpa.alloc(f32, block * h_n * hd);
+-        defer gpa.free(q);
+-        @memset(q, 0.25);
+-        const kb = try gpa.alloc(f32, block * kw);
+-        defer gpa.free(kb);
+-        @memset(kb, 0.25);
+-        const vb = try gpa.alloc(u16, block * kw);
+-        defer gpa.free(vb);
+-        // Block row 0 is finite (1.0), row 1 is finite (2.0), row 2 is +Inf (masked out for local=0 and local=1).
+-        @memset(vb[0..kw], one_bits);
+-        @memset(vb[kw .. 2 * kw], two_bits);
+-        @memset(vb[2 * kw .. 3 * kw], inf_bits);
+-
+-        // local=0 sees only block row 0 (and ring row 5); local=1 sees block rows 0..1 only; local=2 sees 0..2.
+-        const mask = [_]u32{ 0x1, 0x3, 0x7 };
+-        var dring = try t.upload(ring_bits);
+-        defer dring.free();
+-        const segs = [_]draft.Segment{.{ .ring = at(dring), .begin = 0, .position = 6 }};
+-        var dq = try t.upload(q);
+-        defer dq.free();
+-        var dkb = try t.upload(kb);
+-        defer dkb.free();
+-        var dvb = try t.upload(vb);
+-        defer dvb.free();
+-        var dm = try t.upload(&mask);
+-        defer dm.free();
+-        var ds = try t.upload(&segs);
+-        defer ds.free();
+-        var parts = try t.alloc(draft.Partials.bytes(block, h_n));
+-        defer parts.free();
+-        var out = try t.alloc(block * h_n * hd * 2);
+-        defer out.free();
+-
+-        const shape: draft.Attention = .{ .rows = block, .block_rows = block, .heads = h_n, .kv_heads = kv_n, .ring_rows = ring_rows, .window = window, .layer = 0 };
+-        const p = draft.Partials.at(at(parts), block, h_n);
+-        try draft.attention(t.ops(&t.on), at(dq), at(dkb), .{ .ptr = at(dvb), .kind = k }, at(dm), at(ds), shape, p, .{ .ptr = at(out), .kind = k });
+-        try t.stream.synchronize();
+-        const got = try rig.download(u16, out);
+-        defer gpa.free(got);
+-        // Row local=1 skips RV[5] (NaN) and masks VB[2] (+Inf), seeing equal-score VB[0]=1.0 and VB[1]=2.0 -> 1.5.
+-        const want_bits: u16 = if (k == .bf16) 0x3fc0 else 0x3e00;
+-        for (0..h_n) |h| for (0..hd) |j| {
+-            const g = got[(1 * h_n + h) * hd + j];
+-            try rig.expect(g == want_bits, "poison/odd-PO kind={s} head={d} dim={d}: 0x{x:0>4}, want 0x{x:0>4}", .{ @tagName(k), h, j, g, want_bits });
+-        };
++        try poisonCase(t, k, 3, 3, 1);
+     }
++    if (t.bf16) try poisonCase(t, .bf16, 16, 4, 1);
+ }
+ 
+ test "the block attention refuses a window its partials cannot hold and a mask past 32 block rows" {
+diff --git a/zig/src/hip/kernels.zig b/zig/src/hip/kernels.zig
+index 36f45a6246..168e6ea0fe 100644
+--- a/zig/src/hip/kernels.zig
++++ b/zig/src/hip/kernels.zig
+@@ -33,6 +33,7 @@ pub const Group = enum {
+     dsv41_route,
+     affine_pair,
+     nvfp4_fp8,
++    draft_wmma,
+     muse_glimmer,
+     muse_glimmer_vision,
+     mg_attention,
+diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
+index af6e702ab1..8e1206b6b0 100644
+--- a/zig/src/hip/launches.zig
++++ b/zig/src/hip/launches.zig
+@@ -408,7 +408,7 @@ pub const Launcher = struct {
+         l.softmax_stats = try att.function("tf_softmax_stats");
+         l.sum_partials = try att.function("tf_sum_partials");
+         l.mamba = try mamba.Fns.load(l.mods[@backingInt(kernels.Group.mamba)]);
+-        l.draft = try draft.Fns.load(l.mods[@backingInt(kernels.Group.draft)]);
++        l.draft = try draft.Fns.load(l.mods[@backingInt(kernels.Group.draft)], l.mods[@backingInt(kernels.Group.draft_wmma)]);
+         l.exl3 = try exl3.Fns.load(l.mods[@backingInt(kernels.Group.exl3)]);
+         l.dsv41 = try dsv41.Fns.load(l.mods[@backingInt(kernels.Group.dsv41)], l.mods[@backingInt(kernels.Group.dsv41_route)]);
+         const chip = caps.Caps.of(kernels.arch) orelse return error.Invalid;
+diff --git a/zig/src/hip/launches/draft.zig b/zig/src/hip/launches/draft.zig
+index 0cedd23007..8bb3e5f5d5 100644
+--- a/zig/src/hip/launches/draft.zig
++++ b/zig/src/hip/launches/draft.zig
+@@ -66,9 +66,10 @@ pub const Fns = struct {
+     dyn_conv: Function,
+     mask_rows: Function,
+     attn_partial: Function,
++    attn_partial_wmma: Function,
+     attn_merge: Function,
+ 
+-    pub fn load(m: Module) Error!Fns {
++    pub fn load(m: Module, wmma: Module) Error!Fns {
+         return .{
+             .gather = try m.function("tf_draft_gather"),
+             .gather_batch = try m.function("tf_draft_gather_batch"),
+@@ -77,6 +78,7 @@ pub const Fns = struct {
+             .dyn_conv = try m.function("tf_draft_dyn_conv"),
+             .mask_rows = try m.function("tf_draft_mask_rows"),
+             .attn_partial = try m.function("tf_draft_attn_partial"),
++            .attn_partial_wmma = try wmma.function("tf_draft_attn_partial_wmma"),
+             .attn_merge = try m.function("tf_draft_attn_merge"),
+         };
+     }
+@@ -168,7 +170,8 @@ pub fn dynConv(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, out: u
+     try a.add(@as(c_int, @intCast(group)));
+     try a.add(@as(c_int, @intCast(branch)));
+     try a.add(@as(c_int, @intCast(block_rows)));
+-    try l.go(l.draft.dyn_conv, dim(rows, cdiv(d, 256), 1), dim(256, 1, 1), 0, s, &a);
++    const cols = if (kind == 2 and d % 8 == 0 and group % 8 == 0) d / 8 else d;
++    try l.go(l.draft.dyn_conv, dim(rows, cdiv(cols, 256), 1), dim(256, 1, 1), 0, s, &a);
+ }
+ 
+ /// maskRows' shapes: blocks of at least two rows, and a nonzero width.
+@@ -228,8 +231,12 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
+     try a.add(p.o);
+     const streams = at.rows / at.block_rows;
+     const gqa = at.heads / at.kv_heads;
+-    const q_tiles = cdiv(at.block_rows * gqa, q_tile);
+-    try l.go(l.draft.attn_partial, dim(streams * q_tiles, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
++    if (l.nvfp4_wmma.wmma12 and kind == 2 and at.block_rows == 16 and gqa == 4) {
++        try l.go(l.draft.attn_partial_wmma, dim(streams, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
++    } else {
++        const q_tiles = cdiv(at.block_rows * gqa, q_tile);
++        try l.go(l.draft.attn_partial, dim(streams * q_tiles, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
++    }
+     var b: Args = .{};
+     try b.add(p.m);
+     try b.add(p.l);

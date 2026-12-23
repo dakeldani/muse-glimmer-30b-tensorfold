@@ -1,0 +1,91 @@
+From 4d9683bbf99a83702273ccf7528cbeff07150b29 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:50:34 +0700
+Subject: [PATCH 011/146] qmmf many: constant-index member selection, PDL on
+ muse_glimmer decode linears
+
+The grouped NVFP4 decode kernel indexed its ManyParts descriptor dynamically,
+which copied it to the stack (168 B) and held the grouped launches at about
+212 GB/s against 229-232 GB/s for the same body on one weight. Selecting the
+member with constant indices removes the stack copy; the arithmetic is unchanged.
+
+The grouped kernel now prefetches weights before griddepcontrol.wait like the
+lane kernel, and muse_glimmer launches its decode linears as dependent launches.
+
+GB10 verify 1..16 rows: 71.61..73.51 -> 69.21..70.33 ms, token hashes equal.
+---
+ zig/kernels/cuda/qmmf.cu                      | 26 +++++++++++--------
+ zig/src/cuda/qmmf_many.zig                    |  1 +
+ .../families/muse_glimmer/cuda_q/kernels.zig  |  1 +
+ 3 files changed, 17 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 4bd9f67d24..616bd80703 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -89,26 +89,30 @@ __device__ __forceinline__ void qmmf_many_body(const __nv_bfloat16* x, ManyParts
+     constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
+     constexpr bool F32 = false, FUSE = false;
+     int local_tile = int(blockIdx.x);
+-    const ManyPart* selected = nullptr;
+-    for (int i = 0; i < parts.count && i < 4; ++i) {
+-        if (local_tile < parts.p[i].tiles) { selected = &parts.p[i]; break; }
+-        local_tile -= parts.p[i].tiles;
+-    }
+-    if (selected == nullptr) return;
+-    const unsigned char* w = selected->codes;
+-    const uint8_t* bs = selected->scales;
+-    void* out = selected->out;
++    // constant-index selection keeps the descriptors in parameter space (no stack copy)
++    ManyPart sel;
++    if (local_tile < parts.p[0].tiles || parts.count < 2) sel = parts.p[0];
++    else if ((local_tile -= parts.p[0].tiles) < parts.p[1].tiles || parts.count < 3) sel = parts.p[1];
++    else if ((local_tile -= parts.p[1].tiles) < parts.p[2].tiles || parts.count < 4) sel = parts.p[2];
++    else { local_tile -= parts.p[2].tiles; sel = parts.p[3]; }
++    if (local_tile >= sel.tiles) return;
++    const unsigned char* __restrict__ w = sel.codes;
++    const uint8_t* __restrict__ bs = sel.scales;
++    void* __restrict__ out = sel.out;
+     float* part = nullptr;
+-    const float scale = selected->scale;
+-    const int N = selected->n, npad = selected->npad;
++    const float scale = sel.scale;
++    const int N = sel.n, npad = sel.npad;
+ #define TF_QMMF_GROUPED
++#define TF_QMMF_WFIRST
+ #include "qmmf_body.cuh"
++#undef TF_QMMF_WFIRST
+ #undef TF_QMMF_GROUPED
+ }
+ 
+ #define TF_QMMF_MANY(NAME, BM, CLUSTER) \
+ extern "C" __global__ void __launch_bounds__(128) NAME( \
+         const __nv_bfloat16* x, ManyParts parts, int M, int K, int SK, int ldx, int group) { \
++    qmm_frag::grid_launch(); \
+     qmmf_many_body<BM, CLUSTER>(x, parts, M, K, SK, ldx, group); \
+ }
+ TF_QMMF_MANY(tf_qmmf_many16, 16, false)
+diff --git a/zig/src/cuda/qmmf_many.zig b/zig/src/cuda/qmmf_many.zig
+index 847dc3a07f..31011b846e 100644
+--- a/zig/src/cuda/qmmf_many.zig
++++ b/zig/src/cuda/qmmf_many.zig
+@@ -73,6 +73,7 @@ pub fn matmulMany(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts:
+         .block = .{ .x = 128 },
+         .shared = q.sharedBytes(.fp4, p.bm),
+         .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
++        .pdl = l.pdl,
+     }, s, &args);
+ }
+ 
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 607e6177d0..4808e04cae 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -73,6 +73,7 @@ pub const Kernels = struct {
+         k.merge = try m[3].function("tf_nemo_attn_merge_segs");
+         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
+         k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
++        k.lane.pdl = true;
+         errdefer k.lane.unload();
+         k.prompt16 = try cuda.nvfp4.Prompt.load(d);
+         errdefer k.prompt16.unload();

@@ -1,0 +1,155 @@
+From a7104d956ff2f538af240fb533a8600c2e6ec1ac Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:30:27 +0700
+Subject: [PATCH 092/146] hip_serve draft: whole-block hold costs by stream
+ count; a ModelOpt drafter's BF16 matrices on rocBLAS
+
+Untested on a device: Draft.timeHolds times whole-block holds of 1, 2, 4,
+8 and 16 pooled contexts and reports them as hold_costs, so a full_block
+target prices holding streams as timed (x16 drafted lost to plain without
+them). A ModelOpt drafter's BF16 conv and selector matrices load as the
+bf16 handle, multiplied by the target's rocBLAS, in place of the dot2 tile
+(232 us a call, 11 a hold).
+---
+ zig/src/families/muse_glimmer/hip/native.zig |  1 +
+ zig/src/hip_serve/draft/draft.zig            | 36 +++++++++++++++++++-
+ zig/src/hip_serve/draft/weights.zig          |  7 ++--
+ zig/tests/qwen35/draft_run.zig               |  2 +-
+ 4 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 68b145d487..bb6cd72b13 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -92,6 +92,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+     const d: ?*serve.draft.Draft = if (taps) |t| serve.draft.Draft.init(gpa, io, t.target(), o.drafter.?, @min(e.streams(), serve.draft.max_streams)) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ o.drafter.?, @errorName(err) }) else null;
+     errdefer if (d) |x| x.deinit();
+     if (d) |x| try x.reserve(e.streams());
++    if (d) |x| try x.timeHolds();
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+     own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 46dc89b09a..a2067c6e47 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -107,6 +107,9 @@ pub const Draft = struct {
+     landing: select.Landing = .{},
+     costs: [16]lanes.config.Cost = undefined,
+     n_costs: usize = 0,
++    /// Whole-block hold passes by stream count (timeHolds): how a full_block target's rounds price holding streams.
++    holds: [hold_counts.len]lanes.depth.HoldCost = undefined,
++    n_holds: usize = 0,
+     times: Times = .{},
+     shortlist_on: bool = false,
+     graphs: frame.Graphs = undefined,
+@@ -146,7 +149,7 @@ pub const Draft = struct {
+             .shortlist_on = shortlist.headSlices(t.head) != null and c.topk <= 64,
+             .graphs = frame.Graphs.init(gpa),
+         };
+-        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream));
++        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream), t.blas != null);
+         errdefer d.w.deinit();
+         const drafts = streams * (c.block - 1);
+         d.logits = try gpa.alloc(f32, drafts * c.topk);
+@@ -276,6 +279,33 @@ pub const Draft = struct {
+         d.gpa.destroy(o);
+     }
+ 
++    /// Whole-block holds of 1, 2, 4, 8 and 16 pooled contexts at once (as many as the pool and a frame hold), timed.
++    pub fn timeHolds(d: *Draft) !void {
++        if (!d.t.full_block) return;
++        var items: [hold_counts[hold_counts.len - 1]]dr.Hold = undefined;
++        var contexts: [items.len]*Ctx = undefined;
++        d.n_holds = 0;
++        for (hold_counts) |n| {
++            if (n > d.pool.items.len or n > d.frame_streams) break;
++            for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
++                ctx.* = &o.ctx;
++                o.ctx.clear();
++                try d.absorbRows(&o.ctx, d.blank.base(), 1, 0, 1, null);
++                it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
++            }
++            var quickest = std.math.inf(f64);
++            for (0..4) |_| {
++                const t0 = std.Io.Clock.awake.now(d.io);
++                try d.frames(items[0..n], contexts[0..n]);
++                quickest = @min(quickest, ms(d.io, t0));
++            }
++            for (d.pool.items[0..n]) |o| o.ctx.clear();
++            d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = quickest };
++            d.n_holds += 1;
++            std.log.info("dflash2 hip: whole-block hold of {d} streams {d:.2} ms", .{ n, quickest });
++        }
++    }
++
+     /// `n` contexts ready in the pool, for the streams the server admits.
+     pub fn reserve(d: *Draft, n: usize) !void {
+         try d.pool.ensureTotalCapacity(d.gpa, n);
+@@ -449,6 +479,7 @@ pub const Draft = struct {
+             .window_costs = costs,
+             .lane_costs = costs,
+             .tree_nodes = @intCast(d.tree_nodes),
++            .hold_costs = d.holds[0..d.n_holds],
+         };
+     }
+ 
+@@ -551,6 +582,9 @@ pub fn absorbStart(it: dr.Absorb, row_bytes: usize, dtype: lanes.backend.Feature
+     return it.start;
+ }
+ 
++/// Stream counts timeHolds times a whole-block hold at.
++const hold_counts = [_]usize{ 1, 2, 4, 8, 16 };
++
+ /// The least a draft step costs, so the round loop never takes a draft for free.
+ pub const min_step_ms = 0.01;
+ 
+diff --git a/zig/src/hip_serve/draft/weights.zig b/zig/src/hip_serve/draft/weights.zig
+index 4a1162ba61..bc82780928 100644
+--- a/zig/src/hip_serve/draft/weights.zig
++++ b/zig/src/hip_serve/draft/weights.zig
+@@ -204,6 +204,8 @@ const Loader = struct {
+     ck: *core.Checkpoint,
+     stored: Stored,
+     packer: ?Packer = null,
++    /// BF16 matrices go to rocBLAS (the target's handle) rather than the dot2 dense tile.
++    blas: bool = false,
+ 
+     /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
+     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
+@@ -222,6 +224,7 @@ const Loader = struct {
+         var buf: [96]u8 = undefined;
+         if (!l.ck.has(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}))) {
+             const t = try l.ck.expect(name, .bf16, &.{ n, k });
++            if (l.blas) return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .bf16 = .{ .weight = t } }), false);
+             return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .dense = .{ .weight = t } }), false);
+         }
+         if (l.packer) |p| if (hip.nvfp4_wmma.fits(n, k)) {
+@@ -260,12 +263,12 @@ const Loader = struct {
+ };
+ 
+ /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
+-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer) !Weights {
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer, blas: bool) !Weights {
+     var ck = try Checkpoint.openModel(gpa, io, dir);
+     defer ck.close();
+     var w: Weights = .{ .gpa = gpa };
+     errdefer w.deinit();
+-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer };
++    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer, .blas = blas };
+     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
+     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
+     w.final_norm = try l.vector("norm.weight", &.{s.hidden});
+diff --git a/zig/tests/qwen35/draft_run.zig b/zig/tests/qwen35/draft_run.zig
+index 708b5fce78..561ef6fd10 100644
+--- a/zig/tests/qwen35/draft_run.zig
++++ b/zig/tests/qwen35/draft_run.zig
+@@ -142,7 +142,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
+     try synthetic(g, rnd, 200, 1024);
+     try synthetic(g, rnd, 1280, 5120);
+     const t0 = std.Io.Clock.awake.now(io);
+-    var w = try dw.load(gpa, io, &d, args[0], dw.Shape.of(c), null);
++    var w = try dw.load(gpa, io, &d, args[0], dw.Shape.of(c), null, false);
+     defer w.deinit();
+     const dt = seconds(io, t0);
+     const bytes = w.deviceBytes();

@@ -1,0 +1,96 @@
+From c1caac57246c4fd0f46b792f8522e249cfd75d9a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:33:18 +0700
+Subject: [PATCH 048/146] server: recipient calls named in the template's
+ tool.function form reach the offered function
+
+Muse Glimmer's template shows tool calls as `to=tool.function` with
+`<atem:invoke name="tool.function">`, and the model follows that form for plain
+function tools too: OpenCode's `read` came back as `to=read` or `to=read.read`
+with invoke name "read.read". The parser offered only exact names, so every such
+call stayed in the reply as text, no tool_calls were returned and the agent loop
+stopped at its first step.
+
+A call name that is not offered now resolves to its last dotted segment when that
+function is offered; an exact offered name still wins, and a dotted name with no
+offered function stays as the model wrote it.
+---
+ zig/src/server/recipient_reply.zig      | 11 +++++++--
+ zig/src/server/recipient_reply_test.zig | 31 +++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/server/recipient_reply.zig b/zig/src/server/recipient_reply.zig
+index a91dc0a474..4e37d3c078 100644
+--- a/zig/src/server/recipient_reply.zig
++++ b/zig/src/server/recipient_reply.zig
+@@ -72,6 +72,13 @@ fn offered(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error
+     return null;
+ }
+ 
++/// `name` as offered, else its function after the template's `tool.function` form (`read.read` for `read`).
++fn resolved(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error!?[]const u8 {
++    if (try offered(a, name, tools)) |n| return n;
++    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
++    return offered(a, name[dot + 1 ..], tools);
++}
++
+ /// A call message as the `<tool_call>` markup tool_parse reads, a cut one left open; null: keep the model's text.
+ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []const Value, end: End) Allocator.Error!?[]const u8 {
+     if (tools.len == 0 or end == .stopped) return null; // no tools offered, or a stop string inside the call
+@@ -82,7 +89,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
+     var pos: usize = 0;
+     while (findTag(body, pos, invoke)) |s| {
+         const q = std.mem.indexOfPos(u8, body, s + invoke.len, "\">") orelse break; // its name is still being written
+-        const name = (try offered(a, try unescape(a, body[s + invoke.len .. q]), tools)) orelse return null;
++        const name = (try resolved(a, try unescape(a, body[s + invoke.len .. q]), tools)) orelse return null;
+         const close = std.mem.indexOfPos(u8, body, q, invoke_close);
+         const stop = close orelse body.len;
+         if (out.items.len > 0) try out.append(a, '\n');
+@@ -104,7 +111,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
+         try out.appendSlice(a, "</tool_call>");
+     }
+     if (out.items.len == 0 and cut and findTag(body, 0, block_close) == null) { // cut before its invoke names it
+-        const name = (try offered(a, recipient, tools)) orelse return null;
++        const name = (try resolved(a, recipient, tools)) orelse return null;
+         return try std.fmt.allocPrint(a, "<tool_call>\n<function={s}>\n", .{name});
+     }
+     return if (out.items.len > 0) out.items else null;
+diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
+index bf403eb8a1..d20ae597f8 100644
+--- a/zig/src/server/recipient_reply_test.zig
++++ b/zig/src/server/recipient_reply_test.zig
+@@ -471,3 +471,34 @@ test "recipient replies: usage counts the self messages' tokens as reasoning, sh
+     }
+     try std.testing.expect(self_tokens > 0 and self_tokens < all);
+ }
++
++test "recipient replies: a call named in the template's tool.function form reaches its offered function" {
++    const invoke = "<atem:function_calls>\n<atem:invoke name=\"{s}\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n" ++
++        "<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
++    const cases = [_]struct { header: []const u8, name: []const u8, calls: usize }{
++        .{ .header = "get_weather", .name = "get_weather.get_weather", .calls = 1 },
++        .{ .header = "get_weather.get_weather", .name = "get_weather.get_weather", .calls = 1 },
++        .{ .header = "functions.get_weather", .name = "functions.get_weather", .calls = 1 },
++        .{ .header = "get_weather", .name = "get_weather", .calls = 1 },
++        .{ .header = "weather.lookup", .name = "weather.lookup", .calls = 0 }, // no offered function: the model's text
++    };
++    for (cases) |c| {
++        const call = try std.fmt.allocPrint(std.testing.allocator, invoke, .{c.name});
++        defer std.testing.allocator.free(call);
++        const reply = try std.mem.concat(std.testing.allocator, u8, &.{ " to=self<|message|>Need the forecast.<|eom|><|start|>assistant to=", c.header, "<|message|>", call, "<|eot|>" });
++        defer std.testing.allocator.free(reply);
++        for ([_][]const u8{ "}", ",\"stream\":true}" }) |tail| {
++            for ([_]usize{ 1, 7, 4096 }) |stride| {
++                const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, weather, tail });
++                defer std.testing.allocator.free(body);
++                var s = try send(.{}, reply, stride, body);
++                defer s.deinit();
++                try std.testing.expectEqual(c.calls, s.calls);
++                if (c.calls == 1) {
++                    try std.testing.expectEqualStrings("{\"city\":\"Paris\",\"days\":3}", s.arguments.items);
++                    try std.testing.expect(std.mem.indexOf(u8, s.content.items, "atem") == null);
++                } else try std.testing.expect(std.mem.indexOf(u8, s.content.items, "weather.lookup") != null);
++            }
++        }
++    }
++}

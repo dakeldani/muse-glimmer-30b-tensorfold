@@ -1,0 +1,1527 @@
+From e1a9f923473bd6c5689fb405902ce0733d21c0eb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:45:41 +0700
+Subject: [PATCH 054/146] muse_glimmer: native HIP text family (ModelOpt NVFP4
+ W4A16, ring and global caches)
+
+---
+ zig/build/hip.zig                             |   6 +
+ zig/build/muse_glimmer_hip.zig                |  32 ++
+ zig/kernels/hip/muse_glimmer/text.hip         | 357 +++++++++++++++++
+ zig/src/families/muse_glimmer/hip/engine.zig  | 365 ++++++++++++++++++
+ zig/src/families/muse_glimmer/hip/hip.zig     |  14 +
+ zig/src/families/muse_glimmer/hip/lanes.zig   | 167 ++++++++
+ zig/src/families/muse_glimmer/hip/native.zig  |  92 +++++
+ zig/src/families/muse_glimmer/hip/ops.zig     | 164 ++++++++
+ zig/src/families/muse_glimmer/hip/weights.zig | 147 +++++++
+ zig/src/hip/blas.zig                          |  12 +-
+ zig/src/hip/kernels.zig                       |   1 +
+ zig/src/native/hip.zig                        |   2 +-
+ 12 files changed, 1354 insertions(+), 5 deletions(-)
+ create mode 100644 zig/build/muse_glimmer_hip.zig
+ create mode 100644 zig/kernels/hip/muse_glimmer/text.hip
+ create mode 100644 zig/src/families/muse_glimmer/hip/engine.zig
+ create mode 100644 zig/src/families/muse_glimmer/hip/hip.zig
+ create mode 100644 zig/src/families/muse_glimmer/hip/lanes.zig
+ create mode 100644 zig/src/families/muse_glimmer/hip/native.zig
+ create mode 100644 zig/src/families/muse_glimmer/hip/ops.zig
+ create mode 100644 zig/src/families/muse_glimmer/hip/weights.zig
+
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index 03e3c52b15..d73e812b0b 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -230,6 +230,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+     b.step("test-nemotron-hip-host", "Nemotron HIP prompt adapters and cancelled-prefix snapshots without GPU execution").dependOn(&nemotron_host.step);
+     b.step("test-nemotron-hip-faults-host", "Nemotron HIP adoption rollback without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.nemotron, .filters = &.{"Nemotron HIP page faults:"} })).step);
+     b.step("test-nemotron-hip-resume-host", "Nemotron HIP prompt-cache resumes and the MTP head's shared rows without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.nemotron, .filters = &.{"Nemotron HIP resume:"} })).step);
++    @import("muse_glimmer_hip.zig").host(b, host.muse_glimmer, test_step);
+     const qwen3_host = b.addRunArtifact(b.addTest(.{ .root_module = host.qwen3 }));
+     test_step.dependOn(&qwen3_host.step);
+     b.step("test-qwen3-hip-host", "Qwen3 dense config, checkpoint prefix and lm_head rows on the CPU").dependOn(&qwen3_host.step);
+@@ -359,6 +360,7 @@ pub const Engine = struct {
+     qwen3: *std.Build.Module,
+     parse: *std.Build.Module,
+     lighton: *std.Build.Module,
++    muse_glimmer: *std.Build.Module,
+     native: *std.Build.Module,
+ };
+ const runtimeModule = @import("hip_runtime.zig").module;
+@@ -425,6 +427,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
+     });
+     const ocr_kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("glm_ocr_kernels.zig", "const hip = @import(\"hip\"); pub const arch = hip.kernels.arch; pub const bytes = hip.kernels.images[@intFromEnum(hip.kernels.Group.glm_ocr)];\n"), .imports = &.{.{ .name = "hip", .module = hip }} });
+     const glm_ocr = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm_ocr/hip.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "hip_serve", .module = serve }, .{ .name = "glm_ocr_kernels", .module = ocr_kernels } } });
++    const muse_glimmer = @import("muse_glimmer_hip.zig").module(b, target, optimize, hip, core, lanes, api, serve);
+     const qwen3 = b.createModule(.{
+         .root_source_file = b.path("zig/src/families/qwen3/qwen3.zig"),
+         .target = target,
+@@ -468,6 +471,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
+             .{ .name = "dots_mocr", .module = dots },
+             .{ .name = "nemotron_parse", .module = parse },
+             .{ .name = "lighton_ocr", .module = lighton },
++            .{ .name = "muse_glimmer", .module = muse_glimmer },
+         },
+     });
+     return .{
+@@ -481,6 +485,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
+         .qwen3 = qwen3,
+         .parse = parse,
+         .lighton = lighton,
++        .muse_glimmer = muse_glimmer,
+         .native = native,
+     };
+ }
+@@ -518,6 +523,7 @@ const groups = [_]Source{
+     .{ .path = "inkling2/norms.hip", .strict = true },
+     .{ .path = "deepseek_v41/route.hip", .strict = true },
+     .{ .path = "tiles/affine_pair.hip" },
++    .{ .path = "muse_glimmer/text.hip", .strict = true },
+ };
+ /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
+ const headers = @import("hip_headers.zig");
+diff --git a/zig/build/muse_glimmer_hip.zig b/zig/build/muse_glimmer_hip.zig
+new file mode 100644
+index 0000000000..7b998be471
+--- /dev/null
++++ b/zig/build/muse_glimmer_hip.zig
+@@ -0,0 +1,32 @@
++//! Muse Glimmer 1.5's HIP text family: its module over the HIP engine modules, and its host tests.
++const std = @import("std");
++const Module = std.Build.Module;
++
++/// The family module, its kernels the `muse_glimmer` group of `hip.kernels` and its config shared with CUDA.
++pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, hip: *Module, core: *Module, lanes: *Module, api: *Module, serve: *Module) *Module {
++    const source = "const hip = @import(\"hip\"); pub const arch = hip.kernels.arch; pub const bytes = hip.kernels.images[@intFromEnum(hip.kernels.Group.muse_glimmer)];\n";
++    const kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("muse_glimmer_kernels.zig", source), .imports = &.{.{ .name = "hip", .module = hip }} });
++    const config = b.createModule(.{ .root_source_file = b.path("zig/src/families/muse_glimmer/cuda_q/config.zig"), .target = target, .optimize = optimize });
++    return b.createModule(.{
++        .root_source_file = b.path("zig/src/families/muse_glimmer/hip/hip.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .imports = &.{
++            .{ .name = "hip", .module = hip },
++            .{ .name = "core", .module = core },
++            .{ .name = "lanes", .module = lanes },
++            .{ .name = "engine_api", .module = api },
++            .{ .name = "hip_serve", .module = serve },
++            .{ .name = "muse_glimmer_kernels", .module = kernels },
++            .{ .name = "muse_glimmer_config", .module = config },
++        },
++    });
++}
++
++/// The family's CPU tests (inert kernels) under `test` and their own step.
++pub fn host(b: *std.Build, family: *Module, test_step: *std.Build.Step) void {
++    const run = b.addRunArtifact(b.addTest(.{ .root_module = family }));
++    test_step.dependOn(&run.step);
++    b.step("test-muse-glimmer-hip-host", "Muse Glimmer HIP cache layout, split plans, rope table and refusals on the CPU").dependOn(&run.step);
++}
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+new file mode 100644
+index 0000000000..c9b1f22a3f
+--- /dev/null
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -0,0 +1,357 @@
++// Muse Glimmer 1.5's text decoder on HIP: ModelOpt NVFP4 products, sandwich norms, QK norms, ring/linear KV attention.
++
++#include <hip/hip_bfloat16.h>
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++
++#include <cstdint>
++
++#include "quant/e4m3_decode.hpp"
++
++using B = hip_bfloat16;
++
++namespace {
++
++constexpr int kThreads = 256;
++constexpr int kHeadDim = 128;
++constexpr int kKvHeads = 2;
++constexpr int kGroupHeads = 16;  // query heads a key head serves
++constexpr int kSlotBytes = 2 * kKvHeads * kHeadDim * 2;  // one position's K then V, both heads, bf16
++constexpr int kKeys = 64;        // keys an attention step stages
++constexpr int kPart = kHeadDim + 2;  // a split's partial: o[128], m, l
++
++// An e2m1 nibble's exact value: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign in bit 3.
++__device__ __forceinline__ float e2m1(uint32_t nib) {
++    const uint32_t mag = nib & 7u;
++    const float big = __uint_as_float((((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
++    const float v = mag < 2u ? 0.5f * static_cast<float>(mag) : big;
++    return (nib & 8u) ? -v : v;
++}
++
++__device__ __forceinline__ float e4m3(uint8_t b) { return tf::rocm::e4m3_to_f32_branchless(b); }
++
++__device__ __forceinline__ float bf(uint32_t bits16) { return __uint_as_float(bits16 << 16); }
++
++// The block's sum of `v` (256 threads, wave32), returned to every thread.
++__device__ __forceinline__ float block_sum(float v, float* red) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
++    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    __syncthreads();
++    if (lane == 0) red[wave] = v;
++    __syncthreads();
++    float t = 0.f;
++#pragma unroll
++    for (int w = 0; w < kThreads / 32; ++w) t += red[w];
++    return t;
++}
++
++}  // namespace
++
++// The embedding row of each id, dequantized (level x E4M3 scale x global) and rounded, then a weight-less RMSNorm.
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_embed_norm(const int* ids, const uint8_t* codes,
++                                                                        const uint8_t* scales, float global, B* h,
++                                                                        int n, float eps) {
++    __shared__ float red[kThreads / 32];
++    const long long row = blockIdx.x;
++    const long long id = ids[row];
++    const uint8_t* c = codes + id * (n / 2);
++    const uint8_t* s = scales + id * (n / 16);
++    B* out = h + row * n;
++    float sq = 0.f;
++    for (int i = threadIdx.x; i < n; i += kThreads) {
++        const float v = float(B(e2m1((c[i >> 1] >> ((i & 1) * 4)) & 0xfu) * e4m3(s[i >> 4]) * global));
++        out[i] = B(v);
++        sq += v * v;
++    }
++    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + eps);
++    for (int i = threadIdx.x; i < n; i += kThreads) out[i] = B(float(out[i]) * inv);
++}
++
++// out = x * rsqrt(mean(x^2) + eps) * w (w null: weight-less), rounded once; a block a row.
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_rms(const B* x, const float* w, B* out, int n, float eps) {
++    __shared__ float red[kThreads / 32];
++    const B* xr = x + static_cast<long long>(blockIdx.x) * n;
++    B* yr = out + static_cast<long long>(blockIdx.x) * n;
++    float sq = 0.f;
++    for (int i = threadIdx.x; i < n; i += kThreads) {
++        const float v = float(xr[i]);
++        sq += v * v;
++    }
++    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + eps);
++    for (int i = threadIdx.x; i < n; i += kThreads) yr[i] = B(float(xr[i]) * inv * (w ? w[i] : 1.f));
++}
++
++// A sublayer's tail: r = rms(o) * pw (peps), h += r rounded, x = rms(h) * nw (neps) for the next sublayer or the head.
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const B* o, B* h, const float* pw, float peps,
++                                                                          const float* nw, float neps, B* x, int n) {
++    __shared__ float red[kThreads / 32];
++    const long long base = static_cast<long long>(blockIdx.x) * n;
++    float sq = 0.f;
++    for (int i = threadIdx.x; i < n; i += kThreads) {
++        const float v = float(o[base + i]);
++        sq += v * v;
++    }
++    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + peps);
++    float sq2 = 0.f;
++    for (int i = threadIdx.x; i < n; i += kThreads) {
++        const float r = float(B(float(o[base + i]) * inv * pw[i]));
++        const float v = float(B(float(h[base + i]) + r));
++        h[base + i] = B(v);
++        sq2 += v * v;
++    }
++    const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
++    for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
++}
++
++// W4A16 NVFP4 product of R rows: a wave a column, lanes over 16-code groups, scale on each group, folded by shuffle.
++template <int R>
++__device__ __forceinline__ void nvfp4_rows(const B* x, const uint8_t* codes, const uint8_t* scales, float global,
++                                           B* out, int n, int k, int ldo) {
++    const int lane = threadIdx.x & 31;
++    const int col = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
++    if (col >= n) return;
++    const int groups = k >> 4;
++    const uint2* w = reinterpret_cast<const uint2*>(codes + static_cast<long long>(col) * (k >> 1));
++    const uint8_t* s = scales + static_cast<long long>(col) * groups;
++    float acc[R];
++#pragma unroll
++    for (int r = 0; r < R; ++r) acc[r] = 0.f;
++#pragma unroll 2
++    for (int g = lane; g < groups; g += 32) {
++        const uint2 cw = w[g];
++        const float sc = e4m3(s[g]);
++        float lv[16];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            lv[j] = e2m1(cw.x >> (4 * j));
++            lv[8 + j] = e2m1(cw.y >> (4 * j));
++        }
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<long long>(r) * k + g * 16);
++            const uint4 a = xp[0], b = xp[1];
++            const uint32_t xw[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
++            float q = 0.f;
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                q = fmaf(lv[2 * j], bf(xw[j] & 0xffffu), q);
++                q = fmaf(lv[2 * j + 1], bf(xw[j] >> 16), q);
++            }
++            acc[r] = fmaf(q, sc, acc[r]);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        float v = acc[r];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
++        if (lane == 0) out[static_cast<long long>(r) * ldo + col] = B(v * global);
++    }
++}
++
++#define TF_MG_ROWS(R)                                                                                           \
++    extern "C" __global__ void __launch_bounds__(kThreads)                                                      \
++        tf_mg_nvfp4_rows##R(const B* x, const uint8_t* codes, const uint8_t* scales, float global, B* out, int n, \
++                            int k, int ldo) {                                                                   \
++        nvfp4_rows<R>(x, codes, scales, global, out, n, k, ldo);                                                \
++    }
++TF_MG_ROWS(1)
++TF_MG_ROWS(2)
++TF_MG_ROWS(3)
++TF_MG_ROWS(4)
++TF_MG_ROWS(5)
++TF_MG_ROWS(6)
++TF_MG_ROWS(7)
++TF_MG_ROWS(8)
++#undef TF_MG_ROWS
++
++// Each 16-code group as level x E4M3 scale in BF16 (exact: at most five significant bits); the global stays out.
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nvfp4_dequant(const uint8_t* codes, const uint8_t* scales,
++                                                                           B* out, long long groups) {
++    const long long g = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
++    if (g >= groups) return;
++    const uint2 cw = reinterpret_cast<const uint2*>(codes)[g];
++    const float sc = e4m3(scales[g]);
++    uint32_t words[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const uint32_t src = j < 4 ? cw.x : cw.y;
++        const int sh = (j & 3) * 8;
++        const B lo(e2m1(src >> sh) * sc), hi(e2m1(src >> (sh + 4)) * sc);
++        words[j] = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, lo)) |
++                   (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, hi)) << 16);
++    }
++    uint4* o = reinterpret_cast<uint4*>(out + g * 16);
++    o[0] = make_uint4(words[0], words[1], words[2], words[3]);
++    o[1] = make_uint4(words[4], words[5], words[6], words[7]);
++}
++
++// QK norms (q x qk_scale), RoPE where inv is set, K/V into slot base[row] + layer + (pos % cap); grid (rows, 34).
++extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk(const B* q, const B* k, const B* v, const int* pos,
++                                                                const unsigned long long* base, long long layer,
++                                                                int cap, const float* inv, float qk_scale, float eps,
++                                                                B* q_out) {
++    __shared__ float red[4];
++    __shared__ float y[kHeadDim];
++    const int row = blockIdx.x, head = blockIdx.y, t = threadIdx.x;
++    const bool is_q = head < 32;
++    const int kh = head - 32;
++    const float x = is_q ? float(q[static_cast<long long>(row) * 32 * kHeadDim + head * kHeadDim + t])
++                         : float(k[static_cast<long long>(row) * kKvHeads * kHeadDim + kh * kHeadDim + t]);
++    float sq = x * x;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
++    if ((t & 31) == 0) red[t >> 5] = sq;
++    __syncthreads();
++    const float total = red[0] + red[1] + red[2] + red[3];
++    const float scaled = x * rsqrtf(total / kHeadDim + eps) * (is_q ? qk_scale : 1.f);
++    float out = scaled;
++    const int p = pos[row];
++    if (inv) {
++        y[t] = scaled;
++        __syncthreads();
++        const int i = t & 63;
++        const float f = static_cast<float>(p) * inv[i];
++        const float c = cosf(f), s = sinf(f);
++        out = t < 64 ? scaled * c - y[t + 64] * s : scaled * c + y[t - 64] * s;
++    }
++    if (is_q) {
++        q_out[static_cast<long long>(row) * 32 * kHeadDim + head * kHeadDim + t] = B(out);
++        return;
++    }
++    char* slot = reinterpret_cast<char*>(base[row] + layer) + static_cast<long long>(p % cap) * kSlotBytes;
++    reinterpret_cast<B*>(slot + kh * kHeadDim * 2)[t] = B(out);
++    reinterpret_cast<B*>(slot + kKvHeads * kHeadDim * 2 + kh * kHeadDim * 2)[t] =
++        v[static_cast<long long>(row) * kKvHeads * kHeadDim + kh * kHeadDim + t];
++}
++
++// One split of a row's attention over keys (pos - window, pos] for a key head's 16 query heads; grid (splits, 2, rows).
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_attend(const B* q, const int* pos,
++                                                                    const unsigned long long* base, long long layer,
++                                                                    int cap, int window, int span, float scale,
++                                                                    float* part) {
++    __shared__ float qs[kGroupHeads][kHeadDim];
++    __shared__ uint4 ks[kKeys][kHeadDim / 8];
++    __shared__ uint4 vs[kKeys][kHeadDim / 8];
++    __shared__ float ps[kGroupHeads][kKeys];
++    const int split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z;
++    const int splits = gridDim.x;
++    const int t = threadIdx.x, hl = t >> 4, sub = t & 15;
++    const int head = kvh * kGroupHeads + hl;
++    const int p = pos[row];
++    const int lo = window > 0 ? max(0, p - window + 1) : 0;
++    const int k0 = lo + split * span;
++    const int k1 = min(p + 1, k0 + span);
++    for (int i = t; i < kGroupHeads * kHeadDim; i += kThreads) {
++        const int h = i / kHeadDim, d = i % kHeadDim;
++        qs[h][d] = float(q[static_cast<long long>(row) * 32 * kHeadDim + (kvh * kGroupHeads + h) * kHeadDim + d]) * scale;
++    }
++    float m = -INFINITY, l = 0.f, o[8];
++#pragma unroll
++    for (int d = 0; d < 8; ++d) o[d] = 0.f;
++    const char* layer_base = reinterpret_cast<const char*>(base[row] + layer);
++    for (int c = k0; c < k1; c += kKeys) {
++        const int nk = min(kKeys, k1 - c);
++        __syncthreads();
++        for (int i = t; i < nk * (kHeadDim / 8); i += kThreads) {
++            const int j = i / (kHeadDim / 8), w = i % (kHeadDim / 8);
++            const char* slot = layer_base + static_cast<long long>((c + j) % cap) * kSlotBytes;
++            ks[j][w] = reinterpret_cast<const uint4*>(slot + kvh * kHeadDim * 2)[w];
++            vs[j][w] = reinterpret_cast<const uint4*>(slot + kKvHeads * kHeadDim * 2 + kvh * kHeadDim * 2)[w];
++        }
++        __syncthreads();
++        float sc[4];
++        float cmax = -INFINITY;
++#pragma unroll
++        for (int u = 0; u < 4; ++u) {
++            const int j = sub + 16 * u;
++            float dot = -INFINITY;
++            if (j < nk) {
++                dot = 0.f;
++#pragma unroll 4
++                for (int w = 0; w < kHeadDim / 8; ++w) {
++                    const uint4 kw = ks[j][w];
++                    const uint32_t e[4] = {kw.x, kw.y, kw.z, kw.w};
++#pragma unroll
++                    for (int z = 0; z < 4; ++z) {
++                        dot = fmaf(qs[hl][w * 8 + 2 * z], bf(e[z] & 0xffffu), dot);
++                        dot = fmaf(qs[hl][w * 8 + 2 * z + 1], bf(e[z] >> 16), dot);
++                    }
++                }
++            }
++            sc[u] = dot;
++            cmax = fmaxf(cmax, dot);
++        }
++#pragma unroll
++        for (int off = 1; off < 16; off <<= 1) cmax = fmaxf(cmax, __shfl_xor(cmax, off, 32));
++        const float mn = fmaxf(m, cmax);
++        const float corr = expf(m - mn);
++        float lsum = 0.f;
++#pragma unroll
++        for (int u = 0; u < 4; ++u) {
++            const int j = sub + 16 * u;
++            const float e = j < nk ? expf(sc[u] - mn) : 0.f;
++            ps[hl][j] = e;
++            lsum += e;
++        }
++#pragma unroll
++        for (int off = 1; off < 16; off <<= 1) lsum += __shfl_xor(lsum, off, 32);
++        l = l * corr + lsum;
++        m = mn;
++        __syncthreads();
++#pragma unroll
++        for (int d = 0; d < 8; ++d) o[d] *= corr;
++        for (int j = 0; j < nk; ++j) {
++            const float pj = ps[hl][j];
++            const uint4 vw = vs[j][sub];
++            const uint32_t e[4] = {vw.x, vw.y, vw.z, vw.w};
++#pragma unroll
++            for (int z = 0; z < 4; ++z) {
++                o[2 * z] = fmaf(pj, bf(e[z] & 0xffffu), o[2 * z]);
++                o[2 * z + 1] = fmaf(pj, bf(e[z] >> 16), o[2 * z + 1]);
++            }
++        }
++    }
++    float* out = part + ((static_cast<long long>(row) * 32 + head) * splits + split) * kPart;
++#pragma unroll
++    for (int d = 0; d < 8; ++d) out[sub * 8 + d] = o[d];
++    if (sub == 0) {
++        out[kHeadDim] = m;
++        out[kHeadDim + 1] = l;
++    }
++}
++
++// The splits' partials merged per head and dim, times sigmoid(gate), rounded: o_proj's input; grid (rows, 32).
++extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_combine_gate(const float* part, int splits, const B* gate,
++                                                                          B* out) {
++    const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
++    const float* p = part + (static_cast<long long>(row) * 32 + head) * splits * kPart;
++    float mx = -INFINITY;
++    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, p[s * kPart + kHeadDim]);
++    float l = 0.f, o = 0.f;
++    for (int s = 0; s < splits; ++s) {
++        const float ms = p[s * kPart + kHeadDim];
++        if (ms == -INFINITY) continue;
++        const float w = expf(ms - mx);
++        l = fmaf(p[s * kPart + kHeadDim + 1], w, l);
++        o = fmaf(p[s * kPart + d], w, o);
++    }
++    const long long i = static_cast<long long>(row) * 32 * kHeadDim + head * kHeadDim + d;
++    const float g = float(gate[i]);
++    out[i] = B(o / l * (1.f / (1.f + expf(-g))));
++}
++
++// SwiGLU: out = silu(gate) * up in fp32, rounded once.
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_swiglu(const B* gate, const B* up, B* out, long long n) {
++    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
++    if (i >= n) return;
++    const float g = float(gate[i]);
++    out[i] = B(g / (1.f + expf(-g)) * float(up[i]));
++}
++
++// The head's tanh softcap in place: cap * tanh(x / cap).
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_softcap(B* x, long long n, float cap) {
++    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
++    if (i < n) x[i] = B(cap * tanhf(float(x[i]) / cap));
++}
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+new file mode 100644
+index 0000000000..d11fbc852c
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -0,0 +1,365 @@
++//! Muse Glimmer 1.5 on one HIP device: weights, per-stream caches, scratch, and the forward over row segments.
++const std = @import("std");
++const hip = @import("hip");
++const serve = @import("hip_serve");
++const c = @import("muse_glimmer_config");
++const ops = @import("ops.zig");
++const wts = @import("weights.zig");
++
++const Allocator = std.mem.Allocator;
++const DeviceBuffer = hip.DeviceBuffer;
++
++/// Rows a decode or verify forward takes at most (all streams' windows together).
++pub const round_rows = 32;
++/// Rows at or below which a projection runs the NVFP4 product kernel; above, dequantized BF16 through rocBLAS.
++pub const product_rows = round_rows;
++/// Device bytes kept free past the planned buffers.
++const reserve: usize = 768 << 20;
++/// Partial bytes the attention splits may take.
++const part_room: usize = 256 << 20;
++
++/// A stream's cache layout: the 39 sliding layers' rings first, then the 13 global layers' `window` positions each.
++pub const Layout = struct {
++    ring: usize,
++    window: usize,
++    layers: [c.layers]ops.Layer,
++    bytes: usize,
++
++    pub fn of(window: usize, chunk: usize) Layout {
++        // a chunk's rows land in the ring before its attention reads 2047 older positions: the ring holds both
++        const ring = c.sliding_window + chunk;
++        var l: Layout = .{ .ring = ring, .window = window, .layers = undefined, .bytes = 0 };
++        var sliding: usize = 0;
++        var full: usize = 0;
++        const ring_bytes = ring * ops.slot_bytes;
++        const sliding_total = c.slidingLayers() * ring_bytes;
++        for (&l.layers, 0..) |*layer, i| {
++            if (c.isFull(i)) {
++                layer.* = .{ .offset = sliding_total + full * window * ops.slot_bytes, .cap = window, .window = 0 };
++                full += 1;
++            } else {
++                layer.* = .{ .offset = sliding * ring_bytes, .cap = ring, .window = c.sliding_window };
++                sliding += 1;
++            }
++        }
++        l.bytes = sliding_total + c.fullLayers() * window * ops.slot_bytes;
++        return l;
++    }
++};
++
++/// Rows of one stream in a forward: its cache slot, its tokens and the position of the first.
++pub const Segment = struct {
++    slot: usize,
++    tokens: []const u32,
++    p0: usize,
++    /// Image rows (bf16 [n, hidden], already normed) replacing placeholder rows after the embedding norm.
++    splice: ?Splice = null,
++};
++
++/// Vision splice hook: `spans` copy rows of `rows` over the segment's rows.
++pub const Splice = struct {
++    rows: u64,
++    spans: []const Span,
++    pub const Span = struct { at: usize, from: usize, n: usize };
++};
++
++/// DFlash-2 taps: `h` is bf16 [rows, hidden], the output of layer `layer` for the forward's rows in segment order.
++pub const TapSink = struct {
++    ctx: *anyopaque,
++    layers: []const u32,
++    take: *const fn (ctx: *anyopaque, layer: u32, h: u64, segments: []const Segment, stream: hip.Stream) anyerror!void,
++};
++
++/// Scratch buffers, one allocation, sized to `chunk` rows.
++const Scratch = struct {
++    buffer: DeviceBuffer,
++    h: u64,
++    x: u64,
++    o: u64,
++    q: u64,
++    g: u64,
++    qn: u64,
++    att: u64,
++    k: u64,
++    v: u64,
++    mg: u64,
++    mu: u64,
++    act: u64,
++    part: u64,
++    deq: u64,
++    logits: u64,
++    ids: u64,
++    pos: u64,
++    base: u64,
++
++    fn bytes(chunk: usize) usize {
++        return plan(chunk, null) catch unreachable;
++    }
++
++    fn plan(chunk: usize, out: ?*Scratch) !usize {
++        var at: usize = 0;
++        const Take = struct {
++            fn f(cursor: *usize, n: usize) usize {
++                const here = std.mem.alignForward(usize, cursor.*, 256);
++                cursor.* = here + n;
++                return here;
++            }
++        };
++        const r = chunk;
++        const offs = [_]usize{
++            Take.f(&at, r * c.hidden * 2),
++            Take.f(&at, r * c.hidden * 2),
++            Take.f(&at, r * c.hidden * 2),
++            Take.f(&at, r * c.q_width * 2),
++            Take.f(&at, r * c.q_width * 2),
++            Take.f(&at, r * c.q_width * 2),
++            Take.f(&at, r * c.q_width * 2),
++            Take.f(&at, r * c.kv_width * 2),
++            Take.f(&at, r * c.kv_width * 2),
++            Take.f(&at, r * c.intermediate * 2),
++            Take.f(&at, r * c.intermediate * 2),
++            Take.f(&at, r * c.intermediate * 2),
++            Take.f(&at, part_room),
++            Take.f(&at, if (r > product_rows) c.intermediate * c.hidden * 2 else 256),
++            Take.f(&at, round_rows * c.vocab * 2),
++            Take.f(&at, r * 4),
++            Take.f(&at, r * 4),
++            Take.f(&at, r * 8),
++        };
++        if (out) |s| {
++            const b = s.buffer.base();
++            s.h = b + offs[0];
++            s.x = b + offs[1];
++            s.o = b + offs[2];
++            s.q = b + offs[3];
++            s.g = b + offs[4];
++            s.qn = b + offs[5];
++            s.att = b + offs[6];
++            s.k = b + offs[7];
++            s.v = b + offs[8];
++            s.mg = b + offs[9];
++            s.mu = b + offs[10];
++            s.act = b + offs[11];
++            s.part = b + offs[12];
++            s.deq = b + offs[13];
++            s.logits = b + offs[14];
++            s.ids = b + offs[15];
++            s.pos = b + offs[16];
++            s.base = b + offs[17];
++        }
++        return at;
++    }
++};
++
++pub const Engine = struct {
++    gpa: Allocator,
++    io: std.Io,
++    driver: hip.Runtime,
++    ctx: hip.Context,
++    stream: hip.Stream,
++    blas: hip.blas.Blas,
++    ops: ops.Ops,
++    w: wts.Weights,
++    launcher: hip.Launcher,
++    arena: hip.Arena,
++    drawer: serve.draw.Drawer,
++    scratch: Scratch,
++    meta: hip.HostBuffer,
++    layout: Layout,
++    /// One cache per stream, `layout.bytes` each.
++    caches: []DeviceBuffer,
++    chunk: usize,
++    window: usize,
++    taps: ?TapSink = null,
++
++    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false };
++
++    pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
++        if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
++        const e = try a.create(Engine);
++        errdefer a.destroy(e);
++        e.gpa = a;
++        e.io = io;
++        e.chunk = o.chunk;
++        e.window = o.window;
++        e.taps = null;
++        e.driver = try hip.Runtime.open();
++        errdefer e.driver.close();
++        _ = try hip.Device.kernelCaps(&e.driver, dev.index);
++        e.ctx = try hip.Context.init(&e.driver, dev.index);
++        errdefer e.ctx.deinit();
++        e.stream = try hip.Stream.init(&e.driver);
++        errdefer e.stream.deinit();
++        e.blas = try hip.blas.Blas.open(e.stream);
++        errdefer e.blas.close();
++        e.ops = try ops.Ops.load(&e.driver, dev.index);
++        errdefer e.ops.unload();
++        e.w = try wts.load(a, io, &e.driver, dir);
++        errdefer e.w.deinit();
++        e.launcher = try hip.Launcher.load(&e.driver, dev.policy.choices(), hip.kernels.images);
++        errdefer e.launcher.unload();
++        e.arena = try hip.Arena.init(&e.driver, 8 << 20);
++        errdefer e.arena.deinit();
++        e.drawer = try serve.draw.Drawer.init(a, &e.driver, .bf16, c.vocab, round_rows);
++        errdefer e.drawer.deinit();
++        e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(o.chunk));
++        errdefer e.scratch.buffer.free();
++        _ = try Scratch.plan(o.chunk, &e.scratch);
++        e.meta = try hip.HostBuffer.alloc(&e.driver, o.chunk * 16);
++        errdefer e.meta.free();
++        e.layout = Layout.of(o.window, o.chunk);
++        const free = (try e.ctx.memInfo()).free -| reserve;
++        const fit = free / e.layout.bytes;
++        const streams = @min(o.streams, fit);
++        if (streams == 0 or (o.fixed and streams != o.streams)) return error.MuseGlimmerCachesDoNotFit;
++        e.caches = try a.alloc(DeviceBuffer, streams);
++        errdefer a.free(e.caches);
++        var made: usize = 0;
++        errdefer for (e.caches[0..made]) |*b| b.free();
++        for (e.caches) |*b| {
++            b.* = try DeviceBuffer.alloc(&e.driver, e.layout.bytes);
++            made += 1;
++        }
++        return e;
++    }
++
++    pub fn deinit(e: *Engine) void {
++        e.ctx.makeCurrent() catch {};
++        e.stream.synchronize() catch {};
++        for (e.caches) |*b| b.free();
++        e.gpa.free(e.caches);
++        e.meta.free();
++        e.scratch.buffer.free();
++        e.drawer.deinit();
++        e.arena.deinit();
++        e.launcher.unload();
++        e.w.deinit();
++        e.ops.unload();
++        e.blas.close();
++        e.stream.deinit();
++        e.ctx.deinit();
++        e.driver.close();
++        e.gpa.destroy(e);
++    }
++
++    pub fn drawOps(e: *Engine) hip.ops.Ops {
++        return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
++    }
++
++    fn project(e: *Engine, x: u64, p: ops.Proj, out: u64, rows: usize, ldo: usize) !void {
++        if (rows <= product_rows) return e.ops.product(e.stream, x, p, out, rows, ldo);
++        if (ldo != p.n) return error.Invalid;
++        try e.ops.dequant(e.stream, p, e.scratch.deq);
++        try e.blas.projectScaled(x, e.scratch.deq, out, rows, p.n, p.k, p.global);
++    }
++
++    fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize) !void {
++        const host = e.meta.slice(u8);
++        const ids = std.mem.bytesAsSlice(i32, host[0 .. rows * 4]);
++        const pos = std.mem.bytesAsSlice(i32, host[e.chunk * 4 ..][0 .. rows * 4]);
++        const base = std.mem.bytesAsSlice(u64, host[e.chunk * 8 ..][0 .. rows * 8]);
++        var at: usize = 0;
++        for (segments) |s| {
++            const cache = e.caches[s.slot].base();
++            for (s.tokens, 0..) |t, i| {
++                ids[at + i] = @intCast(t);
++                pos[at + i] = @intCast(s.p0 + i);
++                base[at + i] = cache;
++            }
++            at += s.tokens.len;
++        }
++        const d = e.scratch;
++        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.ids), host.ptr, rows * 4, e.stream.handle));
++        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.pos), host[e.chunk * 4 ..].ptr, rows * 4, e.stream.handle));
++        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.base), host[e.chunk * 8 ..].ptr, rows * 8, e.stream.handle));
++    }
++
++    /// Checks the segments: distinct slots, positions inside the window, tokens in the vocabulary, rows in range.
++    pub fn validate(e: *const Engine, segments: []const Segment, prompt: bool) !usize {
++        if (segments.len == 0) return error.Invalid;
++        var rows: usize = 0;
++        for (segments, 0..) |s, i| {
++            if (s.tokens.len == 0 or s.slot >= e.caches.len or s.p0 + s.tokens.len > e.window) return error.Invalid;
++            for (segments[0..i]) |prev| if (prev.slot == s.slot) return error.Invalid;
++            for (s.tokens) |t| if (t >= c.vocab) return error.InvalidMuseGlimmerToken;
++            rows += s.tokens.len;
++        }
++        if (rows > (if (prompt) e.chunk else round_rows)) return error.Invalid;
++        if (prompt and segments.len != 1) return error.Invalid;
++        return rows;
++    }
++
++    /// The segments' rows through the decoder, K/V written; logits bf16 [heads, vocab] of the last `heads` rows.
++    pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
++        const rows = try e.validate(segments, prompt);
++        if (heads > rows or heads > round_rows) return error.Invalid;
++        try e.uploadMeta(segments, rows);
++        const d = e.scratch;
++        const s = e.stream;
++        const cfg = &e.w.config;
++        const hidden = c.hidden;
++        try e.ops.embedNorm(s, d.ids, e.w.embed, d.h, rows, cfg.rms_norm_eps);
++        var at: usize = 0;
++        for (segments) |seg| {
++            if (seg.splice) |sp| for (sp.spans) |span| {
++                if (span.at + span.n > seg.tokens.len) return error.Invalid;
++                try check(&e.driver, e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(d.h + (at + span.at) * hidden * 2), @ptrFromInt(sp.rows + span.from * hidden * 2), span.n * hidden * 2, s.handle));
++            };
++            at += seg.tokens.len;
++        }
++        try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
++        var longest: usize = 0;
++        for (segments) |seg| longest = @max(longest, seg.p0 + seg.tokens.len);
++        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ops.head_dim)));
++        for (e.w.layers, 0..) |l, li| {
++            const lay = e.layout.layers[li];
++            try e.project(d.x, l.q, d.q, rows, c.q_width);
++            try e.project(d.x, l.gate, d.g, rows, c.q_width);
++            try e.project(d.x, l.k, d.k, rows, c.kv_width);
++            try e.project(d.x, l.v, d.v, rows, c.kv_width);
++            try e.ops.qk(s, d.q, d.k, d.v, d.pos, d.base, lay, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, rows);
++            const span = if (lay.window > 0) @min(longest, lay.window) else longest;
++            const sp = ops.splitPlan(span, rows, part_room);
++            try e.ops.attend(s, d.qn, d.pos, d.base, lay, sp.splits, sp.keys, scale, d.part, rows);
++            try e.ops.combineGate(s, d.part, sp.splits, d.g, d.att, rows);
++            try e.project(d.att, l.o, d.o, rows, hidden);
++            try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
++            try e.project(d.x, l.mlp_gate, d.mg, rows, c.intermediate);
++            try e.project(d.x, l.mlp_up, d.mu, rows, c.intermediate);
++            try e.ops.swiglu(s, d.mg, d.mu, d.act, rows * c.intermediate);
++            try e.project(d.act, l.mlp_down, d.o, rows, hidden);
++            const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
++            try e.ops.postAddRms(s, d.o, d.h, l.post_ffn_norm, cfg.post_norm_eps, next, cfg.rms_norm_eps, d.x, rows, hidden);
++            if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
++        }
++        if (heads == 0) return null;
++        const hx = d.x + (rows - heads) * hidden * 2;
++        try e.ops.product(s, hx, e.w.head, d.logits, heads, c.vocab);
++        try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
++        return d.logits;
++    }
++};
++
++fn check(r: *const hip.Runtime, res: hip.abi.Result) !void {
++    if (res != 0) {
++        std.log.err("muse_glimmer hip: {s}", .{r.errorName(res)});
++        return error.HipFailed;
++    }
++}
++
++test "muse_glimmer hip: cache layout puts the rings first and fits a chunk past the window" {
++    const l = Layout.of(32768, 2048);
++    try std.testing.expectEqual(@as(usize, 4096), l.ring);
++    try std.testing.expectEqual(@as(usize, 0), l.layers[0].offset);
++    try std.testing.expectEqual(@as(usize, 32768), l.layers[3].cap);
++    try std.testing.expectEqual(@as(usize, 0), l.layers[3].window);
++    try std.testing.expectEqual(@as(usize, 39 * 4096 * ops.slot_bytes), l.layers[3].offset);
++    try std.testing.expectEqual(@as(usize, 39 * 4096 * ops.slot_bytes + 32768 * ops.slot_bytes), l.layers[7].offset);
++    try std.testing.expectEqual(@as(usize, 4096 * ops.slot_bytes), l.layers[1].offset);
++    try std.testing.expectEqual(l.layers[51].offset + 32768 * ops.slot_bytes, l.bytes);
++}
++
++test "muse_glimmer hip: scratch planning grows with the chunk" {
++    try std.testing.expect(Scratch.bytes(4096) > Scratch.bytes(2048));
++    try std.testing.expect(Scratch.bytes(32) < Scratch.bytes(2048));
++}
+diff --git a/zig/src/families/muse_glimmer/hip/hip.zig b/zig/src/families/muse_glimmer/hip/hip.zig
+new file mode 100644
+index 0000000000..a7600e2851
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/hip.zig
+@@ -0,0 +1,14 @@
++//! Muse Glimmer 1.5's HIP text family: ModelOpt NVFP4 weights, ring and global caches, and the native registry entry.
++pub const ops = @import("ops.zig");
++pub const weights = @import("weights.zig");
++pub const engine = @import("engine.zig");
++pub const lanes = @import("lanes.zig");
++pub const native = @import("native.zig");
++
++test {
++    _ = ops;
++    _ = weights;
++    _ = engine;
++    _ = native;
++    @import("std").testing.refAllDecls(lanes.Hip);
++}
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+new file mode 100644
+index 0000000000..c5f58a0ff4
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -0,0 +1,167 @@
++//! Muse Glimmer 1.5 on HIP over the shared lane core: prompt chunks, shared verify rounds and the GPU drawer.
++const std = @import("std");
++const lanes = @import("lanes");
++const serve = @import("hip_serve");
++const eng = @import("engine.zig");
++
++const Engine = eng.Engine;
++const glue = serve.backend;
++const be = lanes.backend;
++
++pub const Lane = struct {
++    slot: usize,
++    len: usize = 0,
++    id: u32 = 0,
++    fill: ?glue.Fill = null,
++    pending: ?glue.Pending = null,
++    first_row: ?[]u16 = null,
++    held: [0]u32 = .{},
++    held_n: usize = 0,
++};
++
++pub const Hip = struct {
++    gpa: std.mem.Allocator,
++    e: *Engine,
++    streams: glue.Streams(Lane),
++    tp: serve.protocol.Sender,
++    /// Which cache slots a stream holds.
++    taken: []bool,
++    max_shared: usize = 0,
++    const Shared = glue.Backend(Hip);
++    pub const backend = Shared.backend;
++
++    pub fn init(a: std.mem.Allocator, e: *Engine) !*Hip {
++        const h = try a.create(Hip);
++        errdefer a.destroy(h);
++        const taken = try a.alloc(bool, e.caches.len);
++        @memset(taken, false);
++        h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken };
++        return h;
++    }
++
++    pub fn deinit(h: *Hip) void {
++        var it = h.streams.map.valueIterator();
++        while (it.next()) |lane| h.release(lane.*);
++        h.streams.deinit();
++        h.tp.deinit();
++        h.gpa.free(h.taken);
++        h.gpa.destroy(h);
++    }
++
++    pub fn facts(h: *const Hip) lanes.Model {
++        return .{ .exact_width = eng.round_rows, .hidden_rows = true, .batch_rows = eng.round_rows, .max_streams = @intCast(h.e.caches.len), .mtp = false, .speculate = false, .drafts = 0 };
++    }
++
++    pub fn drawer(h: *Hip) *serve.draw.Drawer {
++        return &h.e.drawer;
++    }
++
++    pub fn release(h: *Hip, lane: *Lane) void {
++        h.taken[lane.slot] = false;
++        if (lane.first_row) |row| h.gpa.free(row);
++        h.gpa.destroy(lane);
++    }
++
++    pub fn begin(h: *Hip, s: *lanes.Stream) !*Lane {
++        const ids = s.prompt();
++        if (ids.len == 0 or ids.len > h.e.window or s.max_new > h.e.window - ids.len) return error.PromptTooLong;
++        if (s.images.len > 0) return error.ImagesUnsupported;
++        const slot = std.mem.indexOfScalar(bool, h.taken, false) orelse return error.NoFreeLane;
++        const lane = try h.gpa.create(Lane);
++        errdefer h.gpa.destroy(lane);
++        s.cached = 0;
++        lane.* = .{ .slot = slot, .fill = glue.Fill.init(0, &.{}) };
++        lane.id = try h.streams.idOf(s);
++        errdefer _ = h.streams.ids.remove(s);
++        try h.streams.map.put(h.gpa, s, lane);
++        h.taken[slot] = true;
++        return lane;
++    }
++
++    /// A chunk reaches at most the engine's chunk rows past `at`.
++    pub fn reach(h: *Hip, _: *Lane, at: usize, limit: usize) !usize {
++        return @min(limit, at + h.e.chunk);
++    }
++
++    pub fn cancelOf(_: *Hip, s: *lanes.Stream) *lanes.Stream {
++        return s;
++    }
++
++    /// A prompt chunk short of the end: its K/V written, no logits.
++    pub fn advance(h: *Hip, lane: *Lane, prompt: []const u32, from: usize, to: usize, cancel: *lanes.Stream) !void {
++        if (cancel.isCancelled()) return error.Cancelled;
++        if (from != lane.len or to <= from) return error.UnplannedPromptCut;
++        _ = try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[from..to], .p0 = from }}, true, 0);
++        lane.len = to;
++    }
++
++    pub fn keepCut(_: *Hip, _: *Lane, _: []const u32, _: usize) !void {
++        return error.PromptCacheUnsupported;
++    }
++
++    /// The prompt's last chunk, then the first token drawn from its last row.
++    pub fn finish(h: *Hip, lane: *Lane, prompt: []const u32, from: usize, request: serve.draw.Request, cancel: *lanes.Stream) !u32 {
++        if (cancel.isCancelled()) return error.Cancelled;
++        if (from != lane.len or from >= prompt.len) return error.UnplannedPromptCut;
++        var at = from;
++        while (prompt.len - at > h.e.chunk) : (at += h.e.chunk) {
++            _ = try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[at .. at + h.e.chunk], .p0 = at }}, true, 0);
++        }
++        const logits = (try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[at..], .p0 = at }}, true, 1)).?;
++        lane.len = prompt.len;
++        var token: [1]u32 = undefined;
++        h.e.arena.reset();
++        try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, &.{request}, &token, false);
++        return token[0];
++    }
++
++    pub fn keepRows(_: *Hip, lane: *Lane, rows: usize) !void {
++        const pending = lane.pending orelse return error.NoPendingRows;
++        if (rows > pending.rows) return error.Invalid;
++        lane.len += rows;
++        lane.pending = null;
++    }
++
++    pub fn flush(_: *Hip) !void {}
++
++    pub fn draft(h: *Hip, requests: []const be.DraftRequest) !void {
++        for (requests) |r| {
++            if (r.depth != 0) return error.NoDraftHead;
++            try glue.keepFor(h, try h.streams.get(r.stream), r);
++        }
++    }
++
++    pub fn verify(h: *Hip, windows: []const be.Window, out: []be.Verified) !void {
++        const most = eng.round_rows;
++        if (windows.len == 0 or windows.len > h.e.caches.len or windows.len != out.len) return error.WindowTooWide;
++        var segments: [most]eng.Segment = undefined;
++        var tokens: [most][most]u32 = undefined;
++        var reqs: [most]serve.draw.Request = undefined;
++        var drawn: [most]u32 = undefined;
++        var total: usize = 0;
++        for (windows, out, 0..) |w, result, i| {
++            const lane = try h.streams.get(w.stream);
++            try glue.settle(h, lane);
++            const n = try glue.windowTokens(w, &.{}, lane.len, &tokens[i]);
++            if (n > most - total or result.sampled.len != n or result.drafts.len != n - 1 or lane.len + n > h.e.window) return error.WindowTooWide;
++            if (w.masks.len != 0 and w.masks.len != n * ((h.e.drawer.vocab + 31) / 32)) return error.Invalid;
++            segments[i] = .{ .slot = lane.slot, .tokens = tokens[i][0..n], .p0 = lane.len };
++            glue.requests(w, reqs[total..]);
++            total += n;
++        }
++        const logits = (try h.e.forward(segments[0..windows.len], false, total)).?;
++        h.e.arena.reset();
++        try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, reqs[0..total], drawn[0..total], false);
++        if (windows.len > 1 and windows.len > h.max_shared) {
++            h.max_shared = windows.len;
++            std.log.info("muse_glimmer HIP shared verify: {d} streams, {d} rows", .{ windows.len, total });
++        }
++        var at: usize = 0;
++        for (windows, out) |w, *result| {
++            @memcpy(result.sampled, drawn[at..][0..w.rows()]);
++            @memcpy(result.drafts, w.tokens);
++            (try h.streams.get(w.stream)).pending = .{ .rows = w.rows() };
++            at += w.rows();
++        }
++    }
++};
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+new file mode 100644
+index 0000000000..a24c42b79b
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -0,0 +1,92 @@
++//! Muse Glimmer 1.5 (ModelOpt NVFP4) for the native HIP server: one rank, text, W4A16 products.
++const std = @import("std");
++const hip = @import("hip");
++const api = @import("engine_api");
++const lanes = @import("lanes");
++const serve = @import("hip_serve");
++const eng = @import("engine.zig");
++const Hip = @import("lanes.zig").Hip;
++
++pub const model_type = "muse_glimmer";
++pub const also_model_types: []const []const u8 = &.{"muse_glimmer_text"};
++pub const formats: []const []const u8 = &.{"modelopt-nvfp4"};
++pub const default_context: i64 = 32768;
++/// The lane core asks for whole prompts; the family cuts them into chunks of its own (Hip.reach).
++pub const prefill_step: u32 = 0;
++pub const slide_refusal = "--slide: Muse Glimmer on HIP has no Sliding Weights learner";
++pub const confidence_refusal = "--mtp-confidence: Muse Glimmer has no MTP head; its drafts come from a DFlash-2 drafter";
++pub const tp_refusal = "--tp: Muse Glimmer on HIP runs on one GPU; serve with --tp 1";
++
++pub fn refusal(o: api.Open) ?[]const u8 {
++    if (o.tp != 1) return tp_refusal;
++    if (o.mtp_drafts) |n| if (n > 0) return "--mtp-drafts: Muse Glimmer has no MTP head";
++    if (o.precision != null) return "--precision: Muse Glimmer's NVFP4 arithmetic on HIP is fixed (W4A16); serve without --precision";
++    if (o.prompt_int8) return "--prompt-precision int8: Muse Glimmer's prompt products keep the checkpoint's arithmetic on HIP";
++    return null;
++}
++
++const Owned = struct {
++    gpa: std.mem.Allocator,
++    e: *eng.Engine,
++    h: *Hip,
++    startup: []const u8,
++};
++
++pub const Loaded = struct {
++    backend: lanes.backend.Backend,
++    facts: lanes.Model,
++    rows: u32 = eng.round_rows,
++    ctx: *anyopaque,
++    deinit: *const fn (*anyopaque) void,
++    streams: usize,
++    startup: []const u8,
++    offer: serve.Offer,
++};
++
++fn refuse(a: std.mem.Allocator, problem: *[]const u8, comptime fmt: []const u8, args: anytype) error{Refused} {
++    problem.* = std.fmt.allocPrint(a, fmt, args) catch fmt;
++    return error.Refused;
++}
++
++fn release(ptr: *anyopaque) void {
++    const own: *Owned = @ptrCast(@alignCast(ptr));
++    own.e.ctx.makeCurrent() catch {};
++    own.h.deinit();
++    own.e.deinit();
++    own.gpa.free(own.startup);
++    own.gpa.destroy(own);
++}
++
++pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: serve.Options, problem: *[]const u8) !Loaded {
++    if (o.world != 1 or o.rank != 0 or dev.group != null) return refuse(a, problem, "{s}", .{tp_refusal});
++    if (o.cache_gib) |g| if (g > 0) std.log.info("muse_glimmer HIP: no prompt cache yet; --prompt-cache-gib is ignored", .{});
++    // the policy's prefill_step (--policy prefill_step=N) is the prompt chunk; the ring holds a chunk past the window
++    const chunk = @max(@as(usize, dev.policy.prefill_step), eng.round_rows);
++    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
++    errdefer e.deinit();
++    const h = try Hip.init(gpa, e);
++    errdefer h.deinit();
++    const own = try gpa.create(Owned);
++    errdefer gpa.destroy(own);
++    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows", .{
++        hip.kernels.arch,
++        dev.index,
++        @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
++        e.caches.len,
++        e.window,
++        @as(f64, @floatFromInt(e.layout.bytes)) / (1 << 30),
++        chunk,
++    });
++    own.* = .{ .gpa = gpa, .e = e, .h = h, .startup = startup };
++    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.caches.len, .startup = startup, .offer = .{} };
++}
++
++pub fn follow(a: std.mem.Allocator, _: std.mem.Allocator, _: std.Io, _: hip.Device, _: []const u8, _: serve.Options, problem: *[]const u8) !void {
++    return refuse(a, problem, "{s}", .{tp_refusal});
++}
++
++test "muse_glimmer hip native: refusals come before any load" {
++    try std.testing.expectEqualStrings(tp_refusal, refusal(.{ .dir = "d", .model_type = model_type, .tp = 2 }).?);
++    try std.testing.expect(refusal(.{ .dir = "d", .model_type = model_type, .mtp_drafts = 2 }) != null);
++    try std.testing.expect(refusal(.{ .dir = "d", .model_type = model_type }) == null);
++}
+diff --git a/zig/src/families/muse_glimmer/hip/ops.zig b/zig/src/families/muse_glimmer/hip/ops.zig
+new file mode 100644
+index 0000000000..5bdb6c0484
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/ops.zig
+@@ -0,0 +1,164 @@
++//! Muse Glimmer 1.5's HIP text kernels (kernels/hip/muse_glimmer/text.hip) and their launches.
++const std = @import("std");
++const hip = @import("hip");
++const kernels = @import("muse_glimmer_kernels");
++
++const Function = hip.Function;
++const Stream = hip.Stream;
++
++pub const threads: u32 = 256;
++pub const head_dim: usize = 128;
++pub const q_heads: usize = 32;
++pub const kv_heads: usize = 2;
++/// One cache position: K then V, both key heads, bf16.
++pub const slot_bytes: usize = 2 * kv_heads * head_dim * 2;
++/// A split's partial: o[128], m, l (f32).
++pub const part_floats: usize = head_dim + 2;
++/// Rows a product kernel takes in one launch.
++pub const most_rows: usize = 8;
++
++/// One NVFP4 projection on the device: codes (n, k / 2), E4M3 scales (n, k / 16), the global scale.
++pub const Proj = struct {
++    codes: u64,
++    scales: u64,
++    global: f32,
++    n: usize,
++    k: usize,
++
++    pub fn groups(p: Proj) usize {
++        return p.n * (p.k / 16);
++    }
++};
++
++/// One attention layer's cache: `cap` positions a stream (a ring when `window` > 0) at `layer` bytes into its buffer.
++pub const Layer = struct { offset: usize, cap: usize, window: usize };
++
++pub const Ops = struct {
++    module: hip.Module,
++    embed_norm: Function,
++    rms_fn: Function,
++    post_add: Function,
++    rows: [most_rows]Function,
++    dequant_fn: Function,
++    qk_fn: Function,
++    attend_fn: Function,
++    combine: Function,
++    swiglu_fn: Function,
++    softcap_fn: Function,
++
++    pub fn load(r: *hip.Runtime, device: c_int) !Ops {
++        var buf: [64]u8 = undefined;
++        const full = try hip.Device.archName(r, device, &buf);
++        const arch = full[0 .. std.mem.indexOfScalar(u8, full, ':') orelse full.len];
++        var module = try hip.Module.loadForArchitecture(r, &.{.{ .arch = kernels.arch, .bytes = kernels.bytes[0..] }}, arch);
++        errdefer module.unload();
++        var rows: [most_rows]Function = undefined;
++        inline for (0..most_rows) |i| rows[i] = try module.function(std.fmt.comptimePrint("tf_mg_nvfp4_rows{d}", .{i + 1}));
++        return .{
++            .module = module,
++            .embed_norm = try module.function("tf_mg_embed_norm"),
++            .rms_fn = try module.function("tf_mg_rms"),
++            .post_add = try module.function("tf_mg_post_add_rms"),
++            .rows = rows,
++            .dequant_fn = try module.function("tf_mg_nvfp4_dequant"),
++            .qk_fn = try module.function("tf_mg_qk"),
++            .attend_fn = try module.function("tf_mg_attend"),
++            .combine = try module.function("tf_mg_combine_gate"),
++            .swiglu_fn = try module.function("tf_mg_swiglu"),
++            .softcap_fn = try module.function("tf_mg_softcap"),
++        };
++    }
++
++    pub fn unload(o: *Ops) void {
++        o.module.unload();
++        o.* = undefined;
++    }
++
++    fn go(f: Function, s: Stream, grid: hip.launch.Dim3, block: u32, args: anytype) !void {
++        var a: hip.launch.Args = .{};
++        inline for (args) |v| try a.add(v);
++        try hip.launch.launch(f, .{ .grid = grid, .block = .{ .x = block } }, s, &a);
++    }
++
++    fn count(n: usize) !u32 {
++        const blocks = (n + threads - 1) / threads;
++        if (blocks == 0 or blocks > std.math.maxInt(u32)) return error.Invalid;
++        return @intCast(blocks);
++    }
++
++    /// h = rmsnorm(embed(ids)) without a weight; the embedding is NVFP4 like the projections.
++    pub fn embedNorm(o: *const Ops, s: Stream, ids: u64, table: Proj, h: u64, rows: usize, eps: f32) !void {
++        try go(o.embed_norm, s, .{ .x = @intCast(rows) }, threads, .{ ids, table.codes, table.scales, table.global, h, @as(c_int, @intCast(table.k)), eps });
++    }
++
++    /// out = rmsnorm(x) * w (w 0: weight-less), each of `rows` rows of `n`.
++    pub fn rms(o: *const Ops, s: Stream, x: u64, w: u64, out: u64, rows: usize, n: usize, eps: f32) !void {
++        try go(o.rms_fn, s, .{ .x = @intCast(rows) }, threads, .{ x, w, out, @as(c_int, @intCast(n)), eps });
++    }
++
++    /// h += rmsnorm(o) * pw; x = rmsnorm(h) * nw.
++    pub fn postAddRms(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, x: u64, rows: usize, n: usize) !void {
++        try go(o.post_add, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, x, @as(c_int, @intCast(n)) });
++    }
++
++    /// out (rows, ldo) bf16 = x (rows, k) times the NVFP4 weight, `most_rows` rows a launch.
++    pub fn product(o: *const Ops, s: Stream, x: u64, w: Proj, out: u64, rows: usize, ldo: usize) !void {
++        if (w.k % 16 != 0 or rows == 0) return error.Invalid;
++        const blocks: u32 = @intCast((w.n + 7) / 8);
++        var at: usize = 0;
++        while (at < rows) {
++            const n = @min(most_rows, rows - at);
++            try go(o.rows[n - 1], s, .{ .x = blocks }, threads, .{ x + at * w.k * 2, w.codes, w.scales, w.global, out + at * ldo * 2, @as(c_int, @intCast(w.n)), @as(c_int, @intCast(w.k)), @as(c_int, @intCast(ldo)) });
++            at += n;
++        }
++    }
++
++    /// The weight as BF16 level x scale (n, k) into `out`; the global scale is the product's alpha.
++    pub fn dequant(o: *const Ops, s: Stream, w: Proj, out: u64) !void {
++        const g = w.groups();
++        try go(o.dequant_fn, s, .{ .x = try count(g) }, threads, .{ w.codes, w.scales, out, @as(i64, @intCast(g)) });
++    }
++
++    /// Per-head QK norms, RoPE where `inv` is set, the K/V slot writes and the normed q into `q_out`.
++    pub fn qk(o: *const Ops, s: Stream, q: u64, k: u64, v: u64, pos: u64, base: u64, l: Layer, inv: u64, qk_scale: f32, eps: f32, q_out: u64, rows: usize) !void {
++        try go(o.qk_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{ q, k, v, pos, base, @as(i64, @intCast(l.offset)), @as(c_int, @intCast(l.cap)), inv, qk_scale, eps, q_out });
++    }
++
++    /// Split attention of every row over its stream's cache, `span` keys a split, into the partials.
++    pub fn attend(o: *const Ops, s: Stream, q: u64, pos: u64, base: u64, l: Layer, splits: usize, span: usize, scale: f32, part: u64, rows: usize) !void {
++        try go(o.attend_fn, s, .{ .x = @intCast(splits), .y = kv_heads, .z = @intCast(rows) }, threads, .{ q, pos, base, @as(i64, @intCast(l.offset)), @as(c_int, @intCast(l.cap)), @as(c_int, @intCast(l.window)), @as(c_int, @intCast(span)), scale, part });
++    }
++
++    /// The partials merged, times sigmoid(gate): o_proj's bf16 input.
++    pub fn combineGate(o: *const Ops, s: Stream, part: u64, splits: usize, gate: u64, out: u64, rows: usize) !void {
++        try go(o.combine, s, .{ .x = @intCast(rows), .y = q_heads }, head_dim, .{ part, @as(c_int, @intCast(splits)), gate, out });
++    }
++
++    pub fn swiglu(o: *const Ops, s: Stream, gate: u64, up: u64, out: u64, n: usize) !void {
++        try go(o.swiglu_fn, s, .{ .x = try count(n) }, threads, .{ gate, up, out, @as(i64, @intCast(n)) });
++    }
++
++    pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {
++        try go(o.softcap_fn, s, .{ .x = try count(n) }, threads, .{ x, @as(i64, @intCast(n)), cap });
++    }
++};
++
++/// Splits and keys a split for rows whose longest span is `span`, with at most `room` partial bytes.
++pub fn splitPlan(span: usize, rows: usize, room: usize) struct { splits: usize, keys: usize } {
++    const least: usize = 256;
++    const most_splits = @max(1, room / (rows * q_heads * part_floats * 4));
++    var keys = @max(least, (span + most_splits - 1) / most_splits);
++    keys = (keys + 63) / 64 * 64;
++    return .{ .splits = @max(1, (span + keys - 1) / keys), .keys = keys };
++}
++
++test "muse_glimmer hip: split plans cover the span within the partial room" {
++    const a = splitPlan(2048, 1, 64 << 20);
++    try std.testing.expectEqual(@as(usize, 8), a.splits);
++    try std.testing.expectEqual(@as(usize, 256), a.keys);
++    const b = splitPlan(131072, 2048, 256 << 20);
++    try std.testing.expect(b.splits * b.keys >= 131072);
++    try std.testing.expect(2048 * q_heads * part_floats * 4 * b.splits <= 256 << 20);
++    const c = splitPlan(1, 32, 1 << 20);
++    try std.testing.expectEqual(@as(usize, 1), c.splits);
++}
+diff --git a/zig/src/families/muse_glimmer/hip/weights.zig b/zig/src/families/muse_glimmer/hip/weights.zig
+new file mode 100644
+index 0000000000..347ede9bcd
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/weights.zig
+@@ -0,0 +1,147 @@
++//! Muse Glimmer 1.5's ModelOpt NVFP4 text checkpoint on one HIP device: codes and E4M3 scales as stored, f32 norms.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const c = @import("muse_glimmer_config");
++const ops = @import("ops.zig");
++
++const Proj = ops.Proj;
++const bfr = core.bf16_round;
++
++pub const Layer = struct {
++    sliding: bool,
++    input_norm: u64, // f32 [hidden] = 1 + w
++    post_attn_norm: u64,
++    pre_ffn_norm: u64,
++    post_ffn_norm: u64,
++    q: Proj,
++    k: Proj,
++    v: Proj,
++    gate: Proj,
++    o: Proj,
++    mlp_gate: Proj,
++    mlp_up: Proj,
++    mlp_down: Proj,
++};
++
++pub const Weights = struct {
++    gpa: std.mem.Allocator,
++    config: c.Config,
++    buffers: std.ArrayList(hip.DeviceBuffer) = .empty,
++    bytes: usize = 0,
++    embed: Proj = undefined,
++    head: Proj = undefined,
++    /// f32 [hidden] = norm.weight * output_multiplier: the final RMSNorm with the head's multiplier folded in.
++    final_norm: u64 = 0,
++    /// f32 [64]: RoPE inverse frequencies of the sliding layers, as transformers computes them.
++    inv: u64 = 0,
++    layers: []Layer = &.{},
++
++    pub fn deinit(w: *Weights) void {
++        for (w.buffers.items) |*b| b.free();
++        w.buffers.deinit(w.gpa);
++        if (w.layers.len > 0) w.gpa.free(w.layers);
++        w.* = undefined;
++    }
++
++    fn upload(w: *Weights, r: *const hip.Runtime, bytes: []const u8) !u64 {
++        var b = try hip.DeviceBuffer.fromHost(r, bytes);
++        errdefer b.free();
++        try w.buffers.append(w.gpa, b);
++        w.bytes += bytes.len;
++        return b.base();
++    }
++};
++
++fn scalar(ck: *core.checkpoint.Checkpoint, name: []const u8) !f32 {
++    const t = try ck.get(name);
++    if (t.dtype != .f32 or t.bytes.len != 4) return error.UnexpectedMuseGlimmerTensor;
++    return @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
++}
++
++/// RoPE inverse frequencies 1 / theta^(2i / 128) in f32, as transformers' default rope computes them.
++pub fn inverseFrequencies(theta: f64) [ops.head_dim / 2]f32 {
++    var out: [ops.head_dim / 2]f32 = undefined;
++    const base: f32 = @floatCast(theta);
++    for (&out, 0..) |*v, i| {
++        const e: f32 = @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(ops.head_dim));
++        v.* = 1.0 / std.math.pow(f32, base, e);
++    }
++    return out;
++}
++
++const Loader = struct {
++    w: *Weights,
++    r: *const hip.Runtime,
++    ck: *core.checkpoint.Checkpoint,
++
++    fn proj(x: Loader, name: []const u8, n: usize, k: usize) !Proj {
++        var buf: [192]u8 = undefined;
++        const codes = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ n, k / 2 });
++        const scales = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{name}), .f8_e4m3, &.{ n, k / 16 });
++        const global = try scalar(x.ck, try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{name}));
++        if (!std.math.isFinite(global) or global <= 0) return error.UnexpectedMuseGlimmerTensor;
++        return .{ .codes = try x.w.upload(x.r, codes.bytes), .scales = try x.w.upload(x.r, scales.bytes), .global = global, .n = n, .k = k };
++    }
++
++    fn norm(x: Loader, name: []const u8, add_one: bool, mult: f32) !u64 {
++        const t = try x.ck.expect(name, .bf16, &.{c.hidden});
++        var out: [c.hidden]f32 = undefined;
++        for (&out, 0..) |*o, i| {
++            const v = bfr.value(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
++            o.* = (if (add_one) 1.0 + v else v) * mult;
++        }
++        return x.w.upload(x.r, std.mem.sliceAsBytes(&out));
++    }
++};
++
++/// The NVFP4 text decoder and head; a BF16 checkpoint is refused (this family serves the ModelOpt one on HIP).
++pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8) !Weights {
++    const cfg = try c.Config.read(gpa, io, dir);
++    if (cfg.scheme != .nvfp4) return error.MuseGlimmerHipNeedsNvfp4;
++    var w: Weights = .{ .gpa = gpa, .config = cfg };
++    errdefer w.deinit();
++    var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
++    defer ck.close();
++    const x: Loader = .{ .w = &w, .r = r, .ck = &ck };
++    const pre = if (cfg.text_prefix) "model.language_model." else "model.";
++    var b1: [192]u8 = undefined;
++    var b2: [192]u8 = undefined;
++    w.embed = try x.proj(try std.fmt.bufPrint(&b1, "{s}embed_tokens", .{pre}), c.vocab, c.hidden);
++    w.head = try x.proj("lm_head", c.vocab, c.hidden);
++    w.final_norm = try x.norm(try std.fmt.bufPrint(&b1, "{s}norm.weight", .{pre}), false, cfg.output_multiplier);
++    const inv = inverseFrequencies(cfg.rope_theta);
++    w.inv = try w.upload(r, std.mem.sliceAsBytes(&inv));
++    w.layers = try gpa.alloc(Layer, c.layers);
++    for (w.layers, 0..) |*l, i| {
++        const lp = try std.fmt.bufPrint(&b1, "{s}layers.{d}.", .{ pre, i });
++        const n = struct {
++            fn at(buf: []u8, p: []const u8, s: []const u8) ![]const u8 {
++                return std.fmt.bufPrint(buf, "{s}{s}", .{ p, s });
++            }
++        }.at;
++        l.* = .{
++            .sliding = !c.isFull(i),
++            .input_norm = try x.norm(try n(&b2, lp, "input_layernorm.weight"), true, 1),
++            .post_attn_norm = try x.norm(try n(&b2, lp, "post_attention_layernorm.weight"), true, 1),
++            .pre_ffn_norm = try x.norm(try n(&b2, lp, "pre_feedforward_layernorm.weight"), true, 1),
++            .post_ffn_norm = try x.norm(try n(&b2, lp, "post_feedforward_layernorm.weight"), true, 1),
++            .q = try x.proj(try n(&b2, lp, "self_attn.q_proj"), c.q_width, c.hidden),
++            .k = try x.proj(try n(&b2, lp, "self_attn.k_proj"), c.kv_width, c.hidden),
++            .v = try x.proj(try n(&b2, lp, "self_attn.v_proj"), c.kv_width, c.hidden),
++            .gate = try x.proj(try n(&b2, lp, "self_attn.gate_proj"), c.q_width, c.hidden),
++            .o = try x.proj(try n(&b2, lp, "self_attn.o_proj"), c.hidden, c.q_width),
++            .mlp_gate = try x.proj(try n(&b2, lp, "mlp.gate_proj"), c.intermediate, c.hidden),
++            .mlp_up = try x.proj(try n(&b2, lp, "mlp.up_proj"), c.intermediate, c.hidden),
++            .mlp_down = try x.proj(try n(&b2, lp, "mlp.down_proj"), c.hidden, c.intermediate),
++        };
++        ck.release();
++    }
++    return w;
++}
++
++test "muse_glimmer hip: rope inverse frequencies start at one and fall to theta^(-126/128)" {
++    const inv = inverseFrequencies(500000.0);
++    try std.testing.expectEqual(@as(f32, 1), inv[0]);
++    try std.testing.expectApproxEqRel(@as(f32, @floatCast(std.math.pow(f64, 500000.0, -126.0 / 128.0))), inv[63], 1e-5);
++}
+diff --git a/zig/src/hip/blas.zig b/zig/src/hip/blas.zig
+index 4ec8709e44..eb607ccad1 100644
+--- a/zig/src/hip/blas.zig
++++ b/zig/src/hip/blas.zig
+@@ -97,22 +97,26 @@ pub const Blas = struct {
+ 
+     /// BF16 x[M,K] times BF16 w[N,K] transposed, BF16 out[M,N]; FP32 scalar/accumulator, beta zero.
+     pub fn project(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
+-        return b.product(x, w, out, m, n, k, false);
++        return b.product(x, w, out, m, n, k, false, 1);
++    }
++
++    /// `project` with the FP32 dot scaled by `alpha` before its one BF16 rounding (a quantized weight's global scale).
++    pub fn projectScaled(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, alpha: f32) Error!void {
++        return b.product(x, w, out, m, n, k, false, alpha);
+     }
+ 
+     /// Add existing BF16 out[M,N] to the FP32 dot before its one BF16 rounding; bias rows use this epilogue.
+     pub fn projectAdd(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
+-        return b.product(x, w, out, m, n, k, true);
++        return b.product(x, w, out, m, n, k, true, 1);
+     }
+ 
+-    fn product(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool) Error!void {
++    fn product(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool, alpha: f32) Error!void {
+         const shape = try Shape.of(m, n, k);
+         if (x == 0 or w == 0 or out == 0 or x % 2 != 0 or w % 2 != 0 or out % 2 != 0) return error.Invalid;
+         const xb = try extent(x, m, k, 2);
+         const wb = try extent(w, n, k, 2);
+         const yb = try extent(out, m, n, 2);
+         if (overlap(x, xb, out, yb) or overlap(w, wb, out, yb)) return error.Invalid;
+-        const alpha: f32 = 1;
+         const beta: f32 = if (addend) 1 else 0;
+         try check(b.api.rocblas_gemm_ex(
+             b.handle,
+diff --git a/zig/src/hip/kernels.zig b/zig/src/hip/kernels.zig
+index e7a210c451..5a3c9af8f9 100644
+--- a/zig/src/hip/kernels.zig
++++ b/zig/src/hip/kernels.zig
+@@ -32,6 +32,7 @@ pub const Group = enum {
+     inkling2_norms,
+     dsv41_route,
+     affine_pair,
++    muse_glimmer,
+ };
+ pub const group_count = @typeInfo(Group).@"enum".field_names.len;
+ 
+diff --git a/zig/src/native/hip.zig b/zig/src/native/hip.zig
+index a0deb7290c..f8d5389847 100644
+--- a/zig/src/native/hip.zig
++++ b/zig/src/native/hip.zig
+@@ -19,7 +19,7 @@ const admission = hip.admission;
+ const modelContext = admission.modelContext;
+ 
+ /// The HIP families: namespaces with `model_type`, `formats`, `default_context`, `prefill_step`, `open` and `follow`.
+-const registry = .{ qwen35.native, qwen35.native_moe, flashnext.native, nemotron.native, glm_ocr.native, qwen3.native, dots.native, parse, lighton.native };
++const registry = .{ qwen35.native, qwen35.native_moe, flashnext.native, nemotron.native, glm_ocr.native, qwen3.native, dots.native, parse, lighton.native, @import("muse_glimmer").native };
+ 
+ pub const backends: []const []const u8 = &.{"hip"};
+ /// No per-thread alternate signal stack: its thread-local leaves RCCL's and HIP's threads too little stack to start.

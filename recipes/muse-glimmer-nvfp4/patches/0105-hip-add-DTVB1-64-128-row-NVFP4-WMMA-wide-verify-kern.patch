@@ -1,0 +1,693 @@
+From b405be4a397938c50c3ced47c22478cc6751d4d7 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:16:32 +0700
+Subject: [PATCH 105/146] hip: add DTVB1 64/128-row NVFP4 WMMA wide-verify
+ kernels
+
+---
+ tools/bench/hip/nvfp4_wmma_verify.hip         |  26 +-
+ zig/hip_gfx942_records_host.zig               |   2 +-
+ zig/kernels/hip/contract_controls.hip         |   4 +-
+ zig/kernels/hip/quant/nvfp4_wmma.hpp          | 144 +----------
+ zig/kernels/hip/quant/nvfp4_wmma_dtvb.hpp     | 224 ++++++++++++++++++
+ zig/src/core/contract/hip_gfx942_records.zig  |   8 +-
+ .../core/contract/hip_records_families.zig    |   1 +
+ zig/src/core/contract/hip_records_nvfp4.zig   |  16 +-
+ zig/src/hip/launches/nvfp4_wmma.zig           |  50 ++--
+ zig/tests/hip/contract_nvfp4_wmma.zig         |   4 +-
+ 10 files changed, 288 insertions(+), 191 deletions(-)
+ create mode 100644 zig/kernels/hip/quant/nvfp4_wmma_dtvb.hpp
+
+diff --git a/tools/bench/hip/nvfp4_wmma_verify.hip b/tools/bench/hip/nvfp4_wmma_verify.hip
+index a03ba5ab5c..9c13deba6b 100644
+--- a/tools/bench/hip/nvfp4_wmma_verify.hip
++++ b/tools/bench/hip/nvfp4_wmma_verify.hip
+@@ -37,15 +37,11 @@ struct Part {
+ 
+ // The launch policy of zig/src/hip/launches/nvfp4_wmma.zig (choose, unitCols, go).
+ static void go(const void* x, int m, int k, const Part* parts, int np, int epi, hipStream_t s) {
+-    int tiles16 = 0;
+-    for (int i = 0; i < np; ++i) tiles16 += epi == 2 && i == 1 ? 0 : parts[i].n / 16;
+-    enum { R16, R32, R32_PAIR, R64, W64, W128, W128_PAIR } kind;
++    enum { R16, R32, R32_PAIR, D64, D64_PAIR, D128, D128_PAIR } kind;
+     if (m <= 16) kind = R16;
+     else if (m <= 32) kind = epi == 2 ? R32_PAIR : R32;
+-    else if (m <= 64) kind = R64;
+-    else if (epi == 2 || tiles16 >= 2048 || (tiles16 <= 480 && m > 128)) kind = W128_PAIR;
+-    else kind = tiles16 > 480 ? W64 : W128;
+-    const int cols = kind == W128_PAIR && epi != 2 ? 32 : 16;
++    else if (m <= 64) kind = epi == 2 ? D64_PAIR : D64;
++    else kind = epi == 2 ? D128_PAIR : D128;
+     Nv4Wmma a{};
+     a.x = x;
+     a.ldx = k;
+@@ -61,21 +57,23 @@ static void go(const void* x, int m, int k, const Part* parts, int np, int epi,
+         M.global = parts[i].global;
+         M.n = parts[i].n;
+         M.ldo = parts[i].ldo;
+-        if (!(epi == 2 && i == 1)) tiles += parts[i].n / cols;
++        if (!(epi == 2 && i == 1)) tiles += parts[i].n / 16;
+         M.tiles = tiles;
+     }
+     a.tiles = tiles;
+-    const int waves = kind == R16 ? 4 : 8, per = epi == 2 && kind != R32_PAIR ? waves / 2 : waves;
++    const int waves = (kind == R32 || kind == R32_PAIR) ? 8 : 4;
++    const int per = epi == 2 && kind != R32_PAIR ? waves / 2 : waves;
+     const int narrow = (tiles + per - 1) / per;
+-    const int wide = (tiles + 7) / 8 * ((m + (kind == W64 ? 63 : 127)) / (kind == W64 ? 64 : 128));
++    const int d64_g = (tiles + 3) / 4 * ((m + 63) / 64);
++    const int d128_g = (tiles + 3) / 4 * ((m + 127) / 128);
+     switch (kind) {
+         case R16: tf_nv4_r16<<<narrow, 128, 0, s>>>(a); break;
+         case R32: tf_nv4_r32<<<narrow, 256, 0, s>>>(a); break;
+         case R32_PAIR: tf_nv4_r32_pair<<<narrow, 256, 0, s>>>(a); break;
+-        case R64: tf_nv4_r64<<<narrow, 256, 0, s>>>(a); break;
+-        case W64: tf_nv4_w64<<<wide, 256, 0, s>>>(a); break;
+-        case W128: tf_nv4_w128<<<wide, 256, 0, s>>>(a); break;
+-        case W128_PAIR: tf_nv4_w128_pair<<<wide, 256, 0, s>>>(a); break;
++        case D64: tf_nv4_d64<<<d64_g, 128, 0, s>>>(a); break;
++        case D64_PAIR: tf_nv4_d64_pair<<<d64_g, 128, 0, s>>>(a); break;
++        case D128: tf_nv4_d128<<<d128_g, 128, 0, s>>>(a); break;
++        case D128_PAIR: tf_nv4_d128_pair<<<d128_g, 128, 0, s>>>(a); break;
+     }
+ }
+ 
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index 8b37101242..6ca630bf8f 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 523), records.records.len);
++    try t.expectEqual(@as(usize, 524), records.records.len);
+     try t.expectEqual(@as(usize, 899), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+diff --git a/zig/kernels/hip/contract_controls.hip b/zig/kernels/hip/contract_controls.hip
+index 705b87687a..5be3b95abd 100644
+--- a/zig/kernels/hip/contract_controls.hip
++++ b/zig/kernels/hip/contract_controls.hip
+@@ -168,8 +168,8 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_ctl
+ }
+ 
+ // Gate 4: the 128-row wide NVFP4 W4A16 kernel with the same BF16 step.
+-extern "C" __global__ void __launch_bounds__(256) tf_ctl_nv4_wide_bf16_sum(tf::rocm::Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_wide<8, 1, TfCtlNv4Bf16Step>(a);
++extern "C" __global__ void __launch_bounds__(128) tf_ctl_nv4_wide_bf16_sum(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_dtvb<4, false, TfCtlNv4Bf16Step>(a);
+ }
+ 
+ __device__ __forceinline__ uint16_t tf_ctl_bf16(float f) {
+diff --git a/zig/kernels/hip/quant/nvfp4_wmma.hpp b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+index c40d9e7f0d..e4bc33d6ae 100644
+--- a/zig/kernels/hip/quant/nvfp4_wmma.hpp
++++ b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+@@ -360,127 +360,6 @@ __device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a, const typename Ta
+ // Wide rows: eight waves take MW * 16 rows (slice blockIdx.x % slices) of NT tiles a wave. Activations pass through
+ // two LDS buffers of one record piece (64 K) with one barrier each, loaded one piece ahead, and a wave reloads each
+ // record piece for the next block once it is used. Steps and their order match nv4_wmma_lds.
+-template <int MW, int NT, class Step = Nv4Exact>
+-__device__ __forceinline__ void nv4_wmma_wide(const Nv4Wmma& a) {
+-#if TF_DEVICE_WMMA_GFX12
+-    constexpr int W = kNv4LdsWaves;
+-    constexpr int kUnits = MW * 16 * 8;                // 16-byte pieces of the rows' activations for one record piece
+-    constexpr int kPer = kUnits / (W * 32);
+-    __shared__ nv4_u32x4 xs[2][kUnits];
+-    const int tid = threadIdx.x;
+-    const int lane = tid & 31;
+-    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+-    const int c16 = lane & 15, h = lane >> 4;
+-    const int slices = (a.m + MW * 16 - 1) / (MW * 16);
+-    const int slice = blockIdx.x % slices;
+-    const int row0 = slice * MW * 16;
+-    const int t = blockIdx.x / slices * W + wave;
+-    const bool active = t < a.tiles;
+-    const Nv4Tile tile = nv4_tile<NT>(a, active ? t : 0);
+-    const int blocks = a.k / kNv4Block;
+-    const nv4_u32x4* x = static_cast<const nv4_u32x4*>(a.x);
+-    const int ldx = a.ldx / 8;
+-
+-    int src[kPer], dst[kPer];
+-    bool live[kPer];
+-#pragma unroll
+-    for (int i = 0; i < kPer; ++i) {
+-        const int u = tid + i * W * 32;
+-        const int row = u >> 3, hh = (u >> 2) & 1, j = u & 3;
+-        live[i] = row0 + row < a.m;
+-        src[i] = (live[i] ? row0 + row : 0) * ldx + hh * 16 + j;
+-        dst[i] = ((row >> 4) * 4 + j) * 32 + hh * 16 + ((row & 15) ^ (hh * 4 + j));
+-    }
+-    nv4_u32x4 stage[kPer];
+-    auto load_x = [&](int st) {
+-#pragma unroll
+-        for (int i = 0; i < kPer; ++i) stage[i] = live[i] ? x[src[i] + (st >> 2) * 32 + (st & 3) * 4] : nv4_u32x4{0, 0, 0, 0};
+-    };
+-    auto store_x = [&](int buf) {
+-#pragma unroll
+-        for (int i = 0; i < kPer; ++i) xs[buf][dst[i]] = stage[i];
+-    };
+-
+-    const nv4_u32x4* wp[NT];
+-    const unsigned* sp[NT];
+-#pragma unroll
+-    for (int nt = 0; nt < NT; ++nt) {
+-        wp[nt] = reinterpret_cast<const nv4_u32x4*>(tile.rec[nt]) + lane;
+-        sp[nt] = reinterpret_cast<const unsigned*>(tile.rec[nt] + 2048) + lane * 2;
+-    }
+-    nv4_u32x4 wc[NT][4];
+-    unsigned sc[NT][2];
+-    // Piece q of block b, and the scale word it finishes.
+-    auto fetch = [&](int b, int q) {
+-#pragma unroll
+-        for (int nt = 0; nt < NT; ++nt) {
+-            wc[nt][q] = __builtin_nontemporal_load(wp[nt] + b * (kNv4Record / 16) + q * 32);
+-            if (q & 1) sc[nt][q >> 1] = __builtin_nontemporal_load(sp[nt] + b * (kNv4Record / 4) + (q >> 1));
+-        }
+-    };
+-    nv4_f32x8 acc[NT][MW];
+-#pragma unroll
+-    for (int nt = 0; nt < NT; ++nt) {
+-#pragma unroll
+-        for (int mt = 0; mt < MW; ++mt) acc[nt][mt] = nv4_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+-    }
+-
+-    // Piece q's four steps j, each reading its MW activation fragments before its WMMAs.
+-    auto run = [&](int q) {
+-        Nv4Table tb[NT];
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) {
+-            if ((j & 1) == 0) {
+-#pragma unroll
+-                for (int nt = 0; nt < NT; ++nt) {
+-                    const unsigned sw = sc[nt][q >> 1];
+-                    const int by = (q & 1) * 2 + (j >> 1);
+-                    tb[nt] = by == 0 ? nv4_table<0>(sw) : by == 1 ? nv4_table<1>(sw) : by == 2 ? nv4_table<2>(sw) : nv4_table<3>(sw);
+-                }
+-            }
+-            nv4_u32x4 xa[MW];
+-#pragma unroll
+-            for (int mt = 0; mt < MW; ++mt) xa[mt] = xs[q & 1][(mt * 4 + j) * 32 + h * 16 + (c16 ^ (h * 4 + j))];
+-            nv4_bf16x8 bf[NT];
+-#pragma unroll
+-            for (int nt = 0; nt < NT; ++nt) bf[nt] = nv4_dequant(tb[nt], wc[nt][q][j]);
+-#pragma unroll
+-            for (int mt = 0; mt < MW; ++mt) {
+-#pragma unroll
+-                for (int nt = 0; nt < NT; ++nt) acc[nt][mt] = Step::mma(__builtin_bit_cast(nv4_bf16x8, xa[mt]), bf[nt], acc[nt][mt]);
+-            }
+-        }
+-    };
+-
+-    // Stage st (block st / 4, piece st % 4): its activations load during stage st - 1 and reach LDS buffer st & 1 at its end.
+-    const int stages = blocks * 4;
+-    load_x(0);
+-    if (active) {
+-#pragma unroll
+-        for (int q = 0; q < 4; ++q) fetch(0, q);
+-    }
+-    store_x(0);
+-    __syncthreads();
+-    for (int b = 0; b < blocks; ++b) {
+-#pragma unroll
+-        for (int q = 0; q < 4; ++q) {
+-            const int st = b * 4 + q;
+-            if (st + 1 < stages) load_x(st + 1);
+-            if (active) {
+-                run(q);
+-                if (b + 1 < blocks) fetch(b + 1, q);
+-            }
+-            if (st + 1 < stages) store_x((q + 1) & 1);
+-            __syncthreads();
+-        }
+-    }
+-    if (!active) return;
+-    nv4_store<MW, NT>(a, tile, acc, c16, h, row0);
+-#else
+-    __builtin_trap();
+-#endif
+-}
+-
+ // The load-time repack: one thread a (tile, block, lane) moves its 64 code bytes and 8 scale bytes into the record.
+ __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
+     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+@@ -502,6 +381,8 @@ __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* sc
+ }  // namespace rocm
+ }  // namespace tf
+ 
++#include "quant/nvfp4_wmma_dtvb.hpp"
++
+ #ifndef TF_NV4_NO_ENTRIES
+ // One tile a wave; SwiGLU's 17 to 32 rows keep gate and up on one wave (pair), elsewhere they meet in LDS. Up to 16
+ // rows a workgroup has four waves, spreading the tiles finer over the CUs.
+@@ -514,22 +395,19 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4
+ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32_pair(tf::rocm::Nv4Wmma a) {
+     tf::rocm::nv4_wmma_lds<2, 2>(a);
+ }
+-extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r64(tf::rocm::Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_lds<4, 1>(a);
+-}
+ 
+-// Wide rows (more than 64): eight waves on 64 or 128 rows of one tile a wave, or 128 rows of tile pairs (SwiGLU's gate
+-// and up, or two adjacent tiles); more rows run as slices of the grid.
+-extern "C" __global__ void __launch_bounds__(256) tf_nv4_w64(tf::rocm::Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_wide<4, 1>(a);
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d64(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_dtvb<2, false>(a);
+ }
+-extern "C" __global__ void __launch_bounds__(256) tf_nv4_w128(tf::rocm::Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_wide<8, 1>(a);
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d64_pair(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_dtvb<2, true>(a);
+ }
+-extern "C" __global__ void __launch_bounds__(256) tf_nv4_w128_pair(tf::rocm::Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_wide<8, 2>(a);
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d128(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_dtvb<4, false>(a);
++}
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d128_pair(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_dtvb<4, true>(a);
+ }
+-
+ extern "C" __global__ void __launch_bounds__(256) tf_nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
+     tf::rocm::nv4_pack(codes, scales, pack, n, k);
+ }
+diff --git a/zig/kernels/hip/quant/nvfp4_wmma_dtvb.hpp b/zig/kernels/hip/quant/nvfp4_wmma_dtvb.hpp
+new file mode 100644
+index 0000000000..9f8cf69897
+--- /dev/null
++++ b/zig/kernels/hip/quant/nvfp4_wmma_dtvb.hpp
+@@ -0,0 +1,224 @@
++#pragma once
++
++// Exact DTVB1 wide-row NVFP4 W4A16 WMMA for gfx12: activations read straight from global/L2 into VGPRs while four
++// waves cooperatively dequantize each 64-column weight block once into double-buffered LDS, preserving r16 K order.
++
++namespace tf {
++namespace rocm {
++
++constexpr int kNv4DtvbWaves = 4;
++
++template <int TM, bool PAIR, class Step = Nv4Exact>
++__device__ __forceinline__ void nv4_wmma_dtvb(const Nv4Wmma& a) {
++#if TF_DEVICE_WMMA_GFX12
++    constexpr int NP = PAIR ? 2 : 1;
++    constexpr int BM = 2 * TM * 16;
++    __shared__ nv4_u32x4 bs[2][NP * 4][4][32];
++
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
++    const int wm = wave >> 1, wn = wave & 1;
++    const int c16 = lane & 15, h = lane >> 4;
++
++    const int m_slices = (a.m + BM - 1) / BM;
++    const int by = static_cast<int>(blockIdx.x) % m_slices;
++    const int bx = static_cast<int>(blockIdx.x) / m_slices;
++    const int row0 = by * BM;
++
++    const int t_load = bx * 4 + wave;
++    const bool load_active = t_load < a.tiles;
++    const Nv4Tile ltile = nv4_tile<1>(a, load_active ? t_load : 0);
++
++    const uint8_t* rec[NP];
++#pragma unroll
++    for (int p = 0; p < NP; ++p) rec[p] = ltile.rec[p];
++
++    const int ldx4 = a.ldx >> 3;
++    const nv4_u32x4* x_base = reinterpret_cast<const nv4_u32x4*>(a.x) + h * 16;
++    long long x_off[TM];
++#pragma unroll
++    for (int mt = 0; mt < TM; ++mt) {
++        const int r = row0 + (wm * TM + mt) * 16 + c16;
++        const int rs = r < a.m ? r : a.m - 1;
++        x_off[mt] = static_cast<long long>(rs) * ldx4;
++    }
++
++    nv4_f32x8 acc[NP][2][TM];
++#pragma unroll
++    for (int p = 0; p < NP; ++p) {
++#pragma unroll
++        for (int u = 0; u < 2; ++u) {
++#pragma unroll
++            for (int mt = 0; mt < TM; ++mt) acc[p][u][mt] = nv4_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
++        }
++    }
++
++    auto fetch_w = [&](int b, int q, nv4_u32x4 (&dst)[NP]) {
++        if (!load_active) return;
++        const long long off = static_cast<long long>(b) * kNv4Record + q * 512 + lane * 16;
++#pragma unroll
++        for (int p = 0; p < NP; ++p) dst[p] = *reinterpret_cast<const nv4_u32x4*>(rec[p] + off);
++    };
++    auto fetch_s = [&](int b, nv4_u32x2 (&dst)[NP]) {
++        if (!load_active) return;
++        const long long off = static_cast<long long>(b) * kNv4Record + 2048 + lane * 8;
++#pragma unroll
++        for (int p = 0; p < NP; ++p) dst[p] = *reinterpret_cast<const nv4_u32x2*>(rec[p] + off);
++    };
++    auto dequant_q = [&](int buf, int q_piece, const nv4_u32x4 (&wc)[NP], const nv4_u32x2 (&sc)[NP]) {
++        if (!load_active) return;
++#pragma unroll
++        for (int p = 0; p < NP; ++p) {
++            const unsigned sw = sc[p][q_piece >> 1];
++            const Nv4Table t0 = (q_piece & 1) == 0 ? nv4_table<0>(sw) : nv4_table<2>(sw);
++            const Nv4Table t1 = (q_piece & 1) == 0 ? nv4_table<1>(sw) : nv4_table<3>(sw);
++            bs[buf][p * 4 + wave][0][lane] = __builtin_bit_cast(nv4_u32x4, nv4_dequant(t0, wc[p][0]));
++            bs[buf][p * 4 + wave][1][lane] = __builtin_bit_cast(nv4_u32x4, nv4_dequant(t0, wc[p][1]));
++            bs[buf][p * 4 + wave][2][lane] = __builtin_bit_cast(nv4_u32x4, nv4_dequant(t1, wc[p][2]));
++            bs[buf][p * 4 + wave][3][lane] = __builtin_bit_cast(nv4_u32x4, nv4_dequant(t1, wc[p][3]));
++        }
++    };
++    auto load_a = [&](int k_off, nv4_bf16x8 (&xa)[TM]) {
++#pragma unroll
++        for (int mt = 0; mt < TM; ++mt) xa[mt] = __builtin_bit_cast(nv4_bf16x8, x_base[x_off[mt] + k_off]);
++    };
++    auto mma_step = [&](int cur, int j, const nv4_bf16x8 (&xa)[TM]) {
++        nv4_bf16x8 bf[NP][2];
++#pragma unroll
++        for (int p = 0; p < NP; ++p) {
++#pragma unroll
++            for (int u = 0; u < 2; ++u) bf[p][u] = __builtin_bit_cast(nv4_bf16x8, bs[cur][p * 4 + wn * 2 + u][j][lane]);
++        }
++#pragma unroll
++        for (int p = 0; p < NP; ++p) {
++#pragma unroll
++            for (int u = 0; u < 2; ++u) {
++#pragma unroll
++                for (int mt = 0; mt < TM; ++mt) acc[p][u][mt] = Step::mma(xa[mt], bf[p][u], acc[p][u][mt]);
++            }
++        }
++    };
++
++    const int blocks = a.k / kNv4Block;
++    nv4_u32x2 sc_cur[NP], sc_nxt[NP];
++    nv4_u32x4 wc_cur[NP], wc_nxt[NP];
++    fetch_s(0, sc_cur);
++    fetch_w(0, 0, wc_cur);
++    fetch_w(0, 1, wc_nxt);
++    dequant_q(0, 0, wc_cur, sc_cur);
++    __syncthreads();
++
++    for (int b = 0; b < blocks; ++b) {
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            const int cur = q & 1, nxt = cur ^ 1;
++            const int k_off = b * 32 + q * 4;
++            if (q == 0) {
++                fetch_w(b, 2, wc_cur);
++            } else if (q == 1) {
++                fetch_w(b, 3, wc_cur);
++            } else if (q == 2) {
++                if (b + 1 < blocks) {
++                    fetch_s(b + 1, sc_nxt);
++                    fetch_w(b + 1, 0, wc_cur);
++                }
++            } else {
++                if (b + 1 < blocks) fetch_w(b + 1, 1, wc_cur);
++            }
++
++            if constexpr (TM <= 2 || !PAIR) {
++                // Double-buffered A fragment prefetch across j=0..3 hides L2/global latency behind WMMAs.
++                nv4_bf16x8 xa0[TM], xa1[TM];
++                load_a(k_off + 0, xa0);
++                load_a(k_off + 1, xa1);
++                mma_step(cur, 0, xa0);
++                load_a(k_off + 2, xa0);
++                mma_step(cur, 1, xa1);
++
++                if (q < 3) {
++                    dequant_q(nxt, q + 1, wc_nxt, sc_cur);
++                } else if (b + 1 < blocks) {
++#pragma unroll
++                    for (int p = 0; p < NP; ++p) sc_cur[p] = sc_nxt[p];
++                    dequant_q(nxt, 0, wc_nxt, sc_cur);
++                }
++
++                load_a(k_off + 3, xa1);
++                mma_step(cur, 2, xa0);
++                mma_step(cur, 3, xa1);
++            } else {
++                // d128_pair keeps A single-buffered so VGPRs stay comfortably under 256 with zero spills.
++                nv4_bf16x8 xa[TM];
++                load_a(k_off + 0, xa);
++                mma_step(cur, 0, xa);
++                load_a(k_off + 1, xa);
++                mma_step(cur, 1, xa);
++
++                if (q < 3) {
++                    dequant_q(nxt, q + 1, wc_nxt, sc_cur);
++                } else if (b + 1 < blocks) {
++#pragma unroll
++                    for (int p = 0; p < NP; ++p) sc_cur[p] = sc_nxt[p];
++                    dequant_q(nxt, 0, wc_nxt, sc_cur);
++                }
++
++                load_a(k_off + 2, xa);
++                mma_step(cur, 2, xa);
++                load_a(k_off + 3, xa);
++                mma_step(cur, 3, xa);
++            }
++
++#pragma unroll
++            for (int p = 0; p < NP; ++p) wc_nxt[p] = wc_cur[p];
++            if (q < 3 || b + 1 < blocks) __syncthreads();
++        }
++    }
++
++#pragma unroll
++    for (int u = 0; u < 2; ++u) {
++        const int t_out = bx * 4 + wn * 2 + u;
++        if (t_out >= a.tiles) continue;
++        const Nv4Tile otile = nv4_tile<1>(a, t_out);
++        if constexpr (PAIR) {
++            const float g0 = a.mem[0].global, g1 = a.mem[1].global;
++            unsigned short* out0 = static_cast<unsigned short*>(a.mem[0].out);
++            const int ldo = a.mem[0].ldo;
++#pragma unroll
++            for (int mt = 0; mt < TM; ++mt) {
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    const int r = row0 + (wm * TM + mt) * 16 + h * 8 + i;
++                    if (r >= a.m) continue;
++                    const float gt = acc[0][u][mt][i] * g0;
++                    const float up = acc[1][u][mt][i] * g1;
++                    const float v = gt / (1.0f + __expf(-gt)) * up;
++                    out0[static_cast<long long>(r) * ldo + otile.col + c16] = nv4_bf16_bits(v);
++                }
++            }
++        } else {
++            const int mi = otile.mi;
++            const float g0 = nv4_pick(a, mi, [](const Nv4Member& m) { return m.global; });
++            void* out0 = nv4_pick(a, mi, [](const Nv4Member& m) { return m.out; });
++            const int ldo = nv4_pick(a, mi, [](const Nv4Member& m) { return m.ldo; });
++#pragma unroll
++            for (int mt = 0; mt < TM; ++mt) {
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    const int r = row0 + (wm * TM + mt) * 16 + h * 8 + i;
++                    if (r >= a.m) continue;
++                    const float v = acc[0][u][mt][i] * g0;
++                    const long long at = static_cast<long long>(r) * ldo + otile.col + c16;
++                    if (a.epi == 1) static_cast<unsigned short*>(out0)[at] = nv4_bf16_bits(v);
++                    else static_cast<float*>(out0)[at] = v;
++                }
++            }
++        }
++    }
++#else
++    __builtin_trap();
++#endif
++}
++
++}  // namespace rocm
++}  // namespace tf
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index 0a5ca784cd..ae82a47502 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -73,10 +73,10 @@ const nv4_rows = [_]Row{
+     affineTrap("tf_nv4_r16", 128),
+     affineTrap("tf_nv4_r32", 256),
+     affineTrap("tf_nv4_r32_pair", 256),
+-    affineTrap("tf_nv4_r64", 256),
+-    affineTrap("tf_nv4_w64", 256),
+-    affineTrap("tf_nv4_w128", 256),
+-    affineTrap("tf_nv4_w128_pair", 256),
++    affineTrap("tf_nv4_d64", 128),
++    affineTrap("tf_nv4_d64_pair", 128),
++    affineTrap("tf_nv4_d128", 128),
++    affineTrap("tf_nv4_d128_pair", 128),
+     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+     .{ .symbol = "tf_embed_nvfp4", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+ };
+diff --git a/zig/src/core/contract/hip_records_families.zig b/zig/src/core/contract/hip_records_families.zig
+index f744a535c0..2b910162af 100644
+--- a/zig/src/core/contract/hip_records_families.zig
++++ b/zig/src/core/contract/hip_records_families.zig
+@@ -71,6 +71,7 @@ test "HIP record counts stay pinned in their owning files" {
+         @import("hip_records_tfq6.zig").records.len,
+         @import("hip_records_vision.zig").records.len,
+         @import("hip_records_mg_attention.zig").records.len,
++        @import("hip_records_nvfp4.zig").wmma_records.len,
+     };
+     var expected: usize = hip.own_count;
+     inline for (counts) |count| expected += count;
+diff --git a/zig/src/core/contract/hip_records_nvfp4.zig b/zig/src/core/contract/hip_records_nvfp4.zig
+index 7d0f41c8bf..0fe7aee84c 100644
+--- a/zig/src/core/contract/hip_records_nvfp4.zig
++++ b/zig/src/core/contract/hip_records_nvfp4.zig
+@@ -106,39 +106,39 @@ pub const wmma_records = [_]Record{
+         },
+     },
+     .{
+-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 64 rows", .symbol = "tf_nv4_r64", .image = "affine_tiles", .threads = 256 },
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 64-row slices", .symbol = "tf_nv4_d64", .image = "affine_tiles", .threads = 128 },
+         .usage = .{
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+-            .{ .vgprs = 207, .sgprs = 32, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 106, .sgprs = 29, .lds = 16384, .private = 0, .bound = 128, .wave = 32 },
+         },
+     },
+     .{
+-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, wide 64-row slices", .symbol = "tf_nv4_w64", .image = "affine_tiles", .threads = 256 },
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 64-row slices paired", .symbol = "tf_nv4_d64_pair", .image = "affine_tiles", .threads = 128 },
+         .usage = .{
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+-            .{ .vgprs = 131, .sgprs = 26, .lds = 16384, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 176, .sgprs = 33, .lds = 32768, .private = 0, .bound = 128, .wave = 32 },
+         },
+     },
+     .{
+-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, wide 128-row slices", .symbol = "tf_nv4_w128", .image = "affine_tiles", .threads = 256 },
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 128-row slices", .symbol = "tf_nv4_d128", .image = "affine_tiles", .threads = 128 },
+         .usage = .{
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+-            .{ .vgprs = 189, .sgprs = 28, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 170, .sgprs = 29, .lds = 16384, .private = 0, .bound = 128, .wave = 32 },
+         },
+     },
+     .{
+-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, wide 128-row slices paired", .symbol = "tf_nv4_w128_pair", .image = "affine_tiles", .threads = 256 },
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 128-row slices paired", .symbol = "tf_nv4_d128_pair", .image = "affine_tiles", .threads = 128 },
+         .usage = .{
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+-            .{ .vgprs = 227, .sgprs = 32, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 252, .sgprs = 31, .lds = 32768, .private = 0, .bound = 128, .wave = 32 },
+         },
+     },
+     .{
+diff --git a/zig/src/hip/launches/nvfp4_wmma.zig b/zig/src/hip/launches/nvfp4_wmma.zig
+index 7a6a975198..ee051ee816 100644
+--- a/zig/src/hip/launches/nvfp4_wmma.zig
++++ b/zig/src/hip/launches/nvfp4_wmma.zig
+@@ -56,20 +56,14 @@ pub fn fits(n: usize, k: usize) bool {
+     return n > 0 and k > 0 and n % 32 == 0 and k % block == 0 and k <= std.math.maxInt(c_int);
+ }
+ 
+-/// The kernel a launch takes: r16/r32/r64 to 64 rows (SwiGLU pairs at 17-32), then wide slices picked by tile count.
+-pub const Kind = enum { r16, r32, r32_pair, r64, w64, w128, w128_pair };
++/// The kernel a launch takes: r16/r32 to 32 rows (SwiGLU pairs at 17-32), then DTVB1 64/128-row slices past 32.
++pub const Kind = enum { r16, r32, r32_pair, d64, d64_pair, d128, d128_pair };
+ 
+-pub fn choose(m: usize, epi: Epi, tiles16: usize) Kind {
++pub fn choose(m: usize, epi: Epi, _: usize) Kind {
+     if (m <= 16) return .r16;
+     if (m <= 32) return if (epi == .swiglu) .r32_pair else .r32;
+-    if (m <= 64) return .r64;
+-    if (epi == .swiglu or tiles16 >= 2048 or (tiles16 <= 480 and m > 128)) return .w128_pair;
+-    return if (tiles16 > 480) .w64 else .w128;
+-}
+-
+-/// Columns one tile unit covers: two tiles for the pair kernel off SwiGLU.
+-fn unitCols(kind: Kind, epi: Epi) usize {
+-    return if (kind == .w128_pair and epi != .swiglu) 32 else 16;
++    if (m <= 64) return if (epi == .swiglu) .d64_pair else .d64;
++    return if (epi == .swiglu) .d128_pair else .d128;
+ }
+ 
+ pub const Kernels = struct {
+@@ -85,10 +79,10 @@ pub const Kernels = struct {
+                 .r16 = try tiles.function("tf_nv4_r16"),
+                 .r32 = try tiles.function("tf_nv4_r32"),
+                 .r32_pair = try tiles.function("tf_nv4_r32_pair"),
+-                .r64 = try tiles.function("tf_nv4_r64"),
+-                .w64 = try tiles.function("tf_nv4_w64"),
+-                .w128 = try tiles.function("tf_nv4_w128"),
+-                .w128_pair = try tiles.function("tf_nv4_w128_pair"),
++                .d64 = try tiles.function("tf_nv4_d64"),
++                .d64_pair = try tiles.function("tf_nv4_d64_pair"),
++                .d128 = try tiles.function("tf_nv4_d128"),
++                .d128_pair = try tiles.function("tf_nv4_d128_pair"),
+             }),
+             .pack_fn = try tiles.function("tf_nv4_pack"),
+             .wmma12 = wmma12,
+@@ -113,18 +107,18 @@ pub const Kernels = struct {
+     pub fn go(k: *const Kernels, r: *const runtime.Runtime, x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
+         if (!k.wmma12) return error.Invalid;
+         const base = try args(x, ldx, m, kdim, parts, epi);
+-        const kind = choose(m, epi, @intCast(retile(base, parts, epi, 16).tiles));
+-        const a = retile(base, parts, epi, unitCols(kind, epi));
++        const a = retile(base, parts, epi, 16);
+         const tiles: u32 = @intCast(a.tiles);
++        const kind = choose(m, epi, tiles);
+         var la: hl.Args = .{};
+         try la.add(a);
+-        // one tile unit a wave; narrow SwiGLU's gate and up take two waves unless paired; wide kernels add row slices
+-        const w: u32 = if (kind == .r16) r16_waves else waves;
++        // r16 and DTVB1 kernels run 4 waves (128 threads); r32 and r32_pair run 8 waves (256 threads)
++        const w: u32 = if (kind == .r32 or kind == .r32_pair) waves else r16_waves;
+         const grid: u32 = switch (kind) {
+-            .r16, .r32, .r64 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
++            .r16, .r32 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
+             .r32_pair => ceilDiv(tiles, waves),
+-            .w64 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 64),
+-            .w128, .w128_pair => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 128),
++            .d64, .d64_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 64),
++            .d128, .d128_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 128),
+         };
+         try go_(r, k.fns.get(kind), .{ .x = grid }, .{ .x = w * 32 }, s, &la);
+     }
+@@ -184,12 +178,12 @@ test "records keep the checkpoint's byte count" {
+ test "the pick follows the measured table" {
+     try std.testing.expectEqual(Kind.r16, choose(16, .swiglu, 1248));
+     try std.testing.expectEqual(Kind.r32_pair, choose(17, .swiglu, 1248));
+-    try std.testing.expectEqual(Kind.r64, choose(64, .f32, 416));
+-    try std.testing.expectEqual(Kind.w128_pair, choose(65, .swiglu, 1248));
+-    try std.testing.expectEqual(Kind.w64, choose(128, .bf16, 544));
+-    try std.testing.expectEqual(Kind.w128, choose(128, .f32, 416));
+-    try std.testing.expectEqual(Kind.w128_pair, choose(129, .f32, 416));
+-    try std.testing.expectEqual(Kind.w128_pair, choose(128, .f32, 12628));
++    try std.testing.expectEqual(Kind.d64, choose(64, .f32, 416));
++    try std.testing.expectEqual(Kind.d64_pair, choose(64, .swiglu, 1248));
++    try std.testing.expectEqual(Kind.d128_pair, choose(65, .swiglu, 1248));
++    try std.testing.expectEqual(Kind.d128, choose(128, .bf16, 544));
++    try std.testing.expectEqual(Kind.d128, choose(129, .f32, 416));
++    try std.testing.expectEqual(Kind.d128, choose(128, .f32, 12628));
+ }
+ 
+ test "refusals" {
+diff --git a/zig/tests/hip/contract_nvfp4_wmma.zig b/zig/tests/hip/contract_nvfp4_wmma.zig
+index 47e8ac4160..dd9ebab298 100644
+--- a/zig/tests/hip/contract_nvfp4_wmma.zig
++++ b/zig/tests/hip/contract_nvfp4_wmma.zig
+@@ -280,7 +280,9 @@ pub const Nv4 = struct {
+         a.m = @intCast(m);
+         var la: hip.launch.Args = .{};
+         try la.add(a);
+-        try hip.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 7) / 8 * if (wide) (m + 127) / 128 else 1) }, .block = .{ .x = 256 } }, t.rig.s, &la);
++        const per: usize = if (wide) 4 else 8;
++        const threads: u32 = if (wide) 128 else 256;
++        try hip.launch.launch(f, .{ .grid = .{ .x = @intCast((total + per - 1) / per * if (wide) (m + 127) / 128 else 1) }, .block = .{ .x = threads } }, t.rig.s, &la);
+     }
+ 
+     pub fn run(t: *Nv4) !void {

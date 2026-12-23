@@ -1,0 +1,312 @@
+From 2052e28ef7a95bc3718b318861c5a4e7766416ce Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:23:53 +0700
+Subject: [PATCH 106/146] muse_glimmer/hip: 4-wave deadlock-free tail fusion
+ and 256-row x16 verify
+
+---
+ zig/kernels/hip/muse_glimmer/text.hip         | 94 +++++++++++++++++--
+ zig/src/core/contract/hip_gfx942_records.zig  |  2 +-
+ .../contract/hip_records_muse_glimmer.zig     |  6 +-
+ zig/src/families/muse_glimmer/hip/draft.zig   | 50 +++++++++-
+ zig/src/families/muse_glimmer/hip/engine.zig  |  6 +-
+ zig/src/families/muse_glimmer/hip/lanes.zig   |  6 +-
+ zig/src/families/muse_glimmer/hip/ops.zig     |  5 +-
+ 7 files changed, 147 insertions(+), 22 deletions(-)
+
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+index ed393e5016..274270a7e4 100644
+--- a/zig/kernels/hip/muse_glimmer/text.hip
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -179,16 +179,96 @@ struct SandwichTail {
+     }
+ };
+ 
+-template <int MT>
+-__device__ __forceinline__ void project_tail(const tf::rocm::Nv4Wmma& a, const TailArgs& t) {
+-    tf::rocm::nv4_wmma_lds<MT, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 2, SandwichTail>(a, t);
+-}
++// 4-wave deadlock-free tail: only the last arriving workgroup runs post_add_rms (no spin-wait, safe at 104 WGs on
++// 64 CUs), simulating the 8-wave sum order in two halves without holding rows in VGPRs during the NVFP4 matmul.
++struct SandwichTail4 {
++    static constexpr bool on = true;
++    using Args = TailArgs;
++    __device__ static void run(const tf::rocm::Nv4Wmma& a, const Args& t) {
++        __shared__ float red[8];
++        __shared__ int last;
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            last = __hip_atomic_fetch_add(t.ticket, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1;
++        }
++        __syncthreads();
++        if (!last) return;
++        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
++        const int t4 = threadIdx.x, wave = t4 >> 5, lane = t4 & 31;
++        const B* o = static_cast<const B*>(a.mem[0].out);
++        for (int r = 0; r < a.m; ++r) {
++            const long long base = static_cast<long long>(r) * kHidden;
++            float sq0 = 0.f, sq1 = 0.f;
++#pragma unroll 1
++            for (int j = 0; j < kHidden / kThreads; ++j) {
++                const int i0 = t4 + j * kThreads;
++                const float v0 = float(o[base + i0]);
++                const float v1 = float(o[base + i0 + 128]);
++                sq0 += v0 * v0;
++                sq1 += v1 * v1;
++            }
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                sq0 += __shfl_xor(sq0, off, 32);
++                sq1 += __shfl_xor(sq1, off, 32);
++            }
++            if (lane == 0) {
++                red[wave] = sq0;
++                red[4 + wave] = sq1;
++            }
++            __syncthreads();
++            float tot = 0.f;
++#pragma unroll
++            for (int w = 0; w < 8; ++w) tot += red[w];
++            const float inv = rsqrtf(tot / static_cast<float>(kHidden) + t.peps);
++            float sq20 = 0.f, sq21 = 0.f;
++#pragma unroll 1
++            for (int j = 0; j < kHidden / kThreads; ++j) {
++                const int i0 = t4 + j * kThreads;
++                const int i1 = i0 + 128;
++                const float r0 = float(B(float(o[base + i0]) * inv * t.pw[i0]));
++                const float v0 = float(B(float(t.h[base + i0]) + r0));
++                t.h[base + i0] = B(v0);
++                sq20 += v0 * v0;
++                const float r1 = float(B(float(o[base + i1]) * inv * t.pw[i1]));
++                const float v1 = float(B(float(t.h[base + i1]) + r1));
++                t.h[base + i1] = B(v1);
++                sq21 += v1 * v1;
++            }
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                sq20 += __shfl_xor(sq20, off, 32);
++                sq21 += __shfl_xor(sq21, off, 32);
++            }
++            __syncthreads();
++            if (lane == 0) {
++                red[wave] = sq20;
++                red[4 + wave] = sq21;
++            }
++            __syncthreads();
++            float tot2 = 0.f;
++#pragma unroll
++            for (int w = 0; w < 8; ++w) tot2 += red[w];
++            const float inv2 = rsqrtf(tot2 / static_cast<float>(kHidden) + t.neps);
++#pragma unroll 1
++            for (int j = 0; j < kHidden / kThreads; ++j) {
++                const int i0 = t4 + j * kThreads;
++                const int i1 = i0 + 128;
++                t.x[base + i0] = B(float(t.h[base + i0]) * inv2 * t.nw[i0]);
++                t.x[base + i1] = B(float(t.h[base + i1]) * inv2 * t.nw[i1]);
++            }
++            __syncthreads();
++        }
++        if (threadIdx.x == 0) __hip_atomic_store(t.ticket, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
++    }
++};
+ 
+-extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r16(tf::rocm::Nv4Wmma a, TailArgs t) {
+-    project_tail<1>(a, t);
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4R16Waves * 32) tf_mg_nv4_tail_r16(tf::rocm::Nv4Wmma a,
++                                                                                            TailArgs t) {
++    tf::rocm::nv4_wmma_lds<1, 1, 1, tf::rocm::kNv4R16Waves, tf::rocm::Nv4Exact, 2, SandwichTail4>(a, t);
+ }
+ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r32(tf::rocm::Nv4Wmma a, TailArgs t) {
+-    project_tail<2>(a, t);
++    tf::rocm::nv4_wmma_lds<2, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 2, SandwichTail>(a, t);
+ }
+ 
+ // QK norms (q x qk_scale), RoPE where inv is set, the q and k rows out (k_out may be k); grid (rows, 34).
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index ae82a47502..3dd954b2f1 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -84,7 +84,7 @@ const nv4_rows = [_]Row{
+ // Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way: qk_kv, the tails' traps.
+ const mg_text_rows = [_]Row{
+     .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
+-    affineTrap("tf_mg_nv4_tail_r16", 256),
++    affineTrap("tf_mg_nv4_tail_r16", 128),
+     affineTrap("tf_mg_nv4_tail_r32", 256),
+ };
+ 
+diff --git a/zig/src/core/contract/hip_records_muse_glimmer.zig b/zig/src/core/contract/hip_records_muse_glimmer.zig
+index 28f53e71cb..6ba8b6c209 100644
+--- a/zig/src/core/contract/hip_records_muse_glimmer.zig
++++ b/zig/src/core/contract/hip_records_muse_glimmer.zig
+@@ -37,16 +37,16 @@ pub const records = [_]Record{
+         .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+         .{ .vgprs = 20, .sgprs = 32, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+     } },
+-    .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r16", .symbol = "tf_mg_nv4_tail_r16", .image = "muse_glimmer", .threads = 256 }, .usage = .{
++    .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r16", .symbol = "tf_mg_nv4_tail_r16", .image = "muse_glimmer", .threads = 128 }, .usage = .{
+         .{ .vgprs = 0, .served = false },
+         .{ .vgprs = 0, .served = false },
+         .{ .vgprs = 0, .served = false },
+-        .{ .vgprs = 142, .sgprs = 42, .lds = 8240, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 135, .sgprs = 44, .lds = 8240, .private = 0, .bound = 128, .wave = 32 },
+     } },
+     .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r32", .symbol = "tf_mg_nv4_tail_r32", .image = "muse_glimmer", .threads = 256 }, .usage = .{
+         .{ .vgprs = 0, .served = false },
+         .{ .vgprs = 0, .served = false },
+         .{ .vgprs = 0, .served = false },
+-        .{ .vgprs = 150, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 151, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
+     } },
+ };
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index f5c0347449..b89b6a0588 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -166,19 +166,44 @@ const Rig = struct {
+     }
+ 
+     pub fn time(r: *Rig, widths: []const usize) !f64 {
+-        var segments: [serve.costs.most_streams]eng.Segment = undefined;
++        var segments: [eng.round_rows]eng.Segment = undefined;
+         if (widths.len > segments.len or widths.len > r.e.streams()) return error.WindowTooWide;
+         var rows: usize = 0;
+         for (widths, 0..) |w, i| {
+             segments[i] = .{ .slot = i, .tokens = r.tokens[0..w], .p0 = 0 };
+             rows += w;
+         }
+-        return serve.costs.mean(Run{ .e = r.e, .segments = segments[0..widths.len], .rows = rows }, once);
++        const n = serve.costs.runs(rows);
++        var spent: u64 = 0;
++        for (0..n.warm + n.reps) |i| {
++            const t0 = std.Io.Clock.awake.now(r.e.io).toNanoseconds();
++            try once(.{ .e = r.e, .segments = segments[0..widths.len], .rows = rows });
++            if (i >= n.warm) spent += @intCast(std.Io.Clock.awake.now(r.e.io).toNanoseconds() - t0);
++        }
++        return @as(f64, @floatFromInt(spent)) / @as(f64, @floatFromInt(n.reps)) / 1e6;
+     }
+ };
+ 
+ /// Milliseconds of verify rounds run before the first timing.
+ const warm_ms = 1500;
++/// Shared-round totals timed across up to `streams` lanes so the DTVB1 cost curve is measured through 256 rows.
++const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
++
++/// Time lone verify windows to `widest` and shared anchor totals up to `eng.round_rows` over `streams` lanes.
++pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.costs.Costs) !void {
++    try serve.costs.windows(r, widest, out);
++    out.shareds = 0;
++    const lanes_n = @min(streams, serve.draft.max_streams);
++    if (lanes_n == 0) return;
++    for (shared_anchors) |total| {
++        if (total > eng.round_rows or total > lanes_n * widest) break;
++        const n = @min(lanes_n, total);
++        var widths: [serve.draft.max_streams]usize = undefined;
++        for (widths[0..n], 0..) |*w, i| w.* = total / n + @intFromBool(i < total % n);
++        out.shared[out.shareds] = .{ .width = total, .ms = try r.time(widths[0..n]) };
++        out.shareds += 1;
++    }
++}
+ 
+ /// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
+ pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
+@@ -186,7 +211,7 @@ pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
+     // the card idles at low clocks after the load: widest-row rounds first, so the first window timed reads steady
+     const t0 = std.Io.Clock.awake.now(e.io).toNanoseconds();
+     while (std.Io.Clock.awake.now(e.io).toNanoseconds() - t0 < warm_ms * std.time.ns_per_ms) _ = try r.time(&.{widest});
+-    try serve.costs.forwards(&r, widest, @min(e.streams(), serve.costs.most_streams), eng.round_rows, out);
++    try measureShared(&r, widest, e.streams(), out);
+ }
+ 
+ /// The timed costs as the lane core reads them: lone windows guard plain decode, shared rounds price shared drafts.
+@@ -229,3 +254,22 @@ test "muse_glimmer hip draft: a ring holds the drafter's window and a chunk; fea
+     try std.testing.expectEqual(@as(u64, 6), f.offset);
+     try std.testing.expectEqual(@as(u32, 2 * 6656 * 2), f.row_bytes);
+ }
++
++test "muse_glimmer hip draft: shared cost anchors span 2..256 rows across 16 streams" {
++    const Fake = struct {
++        pub fn time(_: @This(), widths: []const usize) !f64 {
++            var rows: usize = 0;
++            for (widths) |w| rows += w;
++            return @floatFromInt(rows);
++        }
++    };
++    var out: serve.costs.Costs = .{};
++    try measureShared(Fake{}, 16, 16, &out);
++    try std.testing.expectEqual(@as(usize, 16), out.windows);
++    try std.testing.expectEqual(shared_anchors.len, out.shareds);
++    try std.testing.expectEqual(@as(u32, 256), out.shared[out.shareds - 1].width);
++    try std.testing.expectApproxEqAbs(@as(f64, 256), out.shared[out.shareds - 1].ms, 1e-12);
++    var narrow: serve.costs.Costs = .{};
++    try measureShared(Fake{}, 16, 4, &narrow);
++    try std.testing.expectEqual(@as(u32, 64), narrow.shared[narrow.shareds - 1].width);
++}
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index fad4fa2c43..5e2300271a 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -13,7 +13,7 @@ const attn = hip.mg_attention;
+ const pre = hip.mg_prefill;
+ 
+ /// Rows a decode or verify forward takes at most (all streams' windows together).
+-pub const round_rows = 32;
++pub const round_rows = 256;
+ /// Default prompt chunk on gfx12 (fills 64 CUs on prefill attention); narrows if VRAM is tight.
+ pub const default_chunk: usize = 4096;
+ /// Device bytes kept free past the planned buffers.
+@@ -249,11 +249,11 @@ pub const Engine = struct {
+         try e.pre.gemm(&e.driver, a, e.stream.handle);
+     }
+ 
+-    /// o = x . p, then the sublayer tail h += rms(o) * pw, x = rms(h) * nw: one launch for decode and verify rows.
++    /// o = x . p, then h += rms(o) * pw, x = rms(h) * nw: the 4-wave fused tail for 1-2 decode rows, else postAddRms.
+     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
+         const d = e.scratch;
+         const cfg = &e.w.config;
+-        if (!gemm and rows <= round_rows and e.launcher.nvfp4_wmma.wmma12) {
++        if (!gemm and rows <= 2 and e.launcher.nvfp4_wmma.wmma12) {
+             const t: ops.TailArgs = .{ .h = d.h, .pw = pw, .nw = nw, .x = d.x, .ticket = d.ticket, .peps = cfg.post_norm_eps, .neps = cfg.rms_norm_eps };
+             return e.ops.projectTail(e.stream, x, k, rows, p.part(d.o), t);
+         }
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index 04b2939405..5c0fd7b798 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -327,17 +327,17 @@ pub const Hip = struct {
+         const most = eng.round_rows;
+         if (windows.len == 0 or windows.len > h.e.streams() or windows.len != out.len) return error.WindowTooWide;
+         var segments: [most]eng.Segment = undefined;
+-        var tokens: [most][most]u32 = undefined;
++        var tokens: [most]u32 = undefined;
+         var reqs: [most]serve.draw.Request = undefined;
+         var drawn: [most]u32 = undefined;
+         var total: usize = 0;
+         for (windows, out, 0..) |w, result, i| {
+             const lane = try h.streams.get(w.stream);
+             try glue.settle(h, lane);
+-            const n = try glue.windowTokens(w, &.{}, lane.len, &tokens[i]);
++            const n = try glue.windowTokens(w, &.{}, lane.len, tokens[total..]);
+             if (n > most - total or result.sampled.len != n or result.drafts.len != n - 1 or lane.len + n > h.e.window) return error.WindowTooWide;
+             if (w.masks.len != 0 and w.masks.len != n * ((h.e.drawer.vocab + 31) / 32)) return error.Invalid;
+-            segments[i] = .{ .slot = lane.slot, .tokens = tokens[i][0..n], .p0 = lane.len };
++            segments[i] = .{ .slot = lane.slot, .tokens = tokens[total..][0..n], .p0 = lane.len };
+             glue.requests(w, reqs[total..]);
+             total += n;
+         }
+diff --git a/zig/src/families/muse_glimmer/hip/ops.zig b/zig/src/families/muse_glimmer/hip/ops.zig
+index ead3e47a60..452c554be6 100644
+--- a/zig/src/families/muse_glimmer/hip/ops.zig
++++ b/zig/src/families/muse_glimmer/hip/ops.zig
+@@ -134,8 +134,9 @@ pub const Ops = struct {
+         a.m = @intCast(rows);
+         a.tiles = @intCast(part.n / 16);
+         a.mem[0].tiles = a.tiles;
+-        const grid: u32 = @intCast((part.n / 16 + 7) / 8);
+-        try go(o.tail_fns[if (rows <= 16) 0 else 1], s, .{ .x = grid }, threads, .{ a, t });
++        const r16 = rows <= 16;
++        const grid: u32 = @intCast(if (r16) (part.n / 16 + 3) / 4 else (part.n / 16 + 7) / 8);
++        try go(o.tail_fns[if (r16) 0 else 1], s, .{ .x = grid }, if (r16) 128 else threads, .{ a, t });
+     }
+ 
+     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {

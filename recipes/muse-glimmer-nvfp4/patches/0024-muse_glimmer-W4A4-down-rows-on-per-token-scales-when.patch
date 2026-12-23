@@ -1,0 +1,68 @@
+From b0282b91c8e50222c2101d3812197043a3c94378 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 04:29:08 +0700
+Subject: [PATCH 024/146] muse_glimmer: W4A4 down rows on per-token scales when
+ enabled
+
+The opt-in W4A4 down projection (prompt_down_w4a4) now quantizes its rows
+with the QAT recipe's per-token 2688 / row amax rather than the static
+input_scale: last-row KL against W4A16 0.020 / 0.012 vs 0.028 / 0.013 over
+24 / 72 natural prompts. The default (W4A4 gate|up, W4A16 down: 0.011 /
+0.0065) is unchanged, greedy token hashes equal.
+---
+ zig/src/families/muse_glimmer/cuda_q/forward.zig |  4 ++--
+ zig/src/families/muse_glimmer/cuda_q/kernels.zig | 11 ++++++-----
+ 2 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index 482b778102..928014850b 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -110,7 +110,7 @@ const Pass = struct {
+     }
+ };
+ 
+-/// Down on W4A4 too: 1.4x faster prompts again, but last-row KL 0.028 vs W4A16 (24 prompts) misses the 0.025 bar.
++/// Down on W4A4 (per-token rows): ~1.4x faster prompts; last-row KL 0.020-0.012, too near the 0.025 bar to default.
+ const prompt_down_w4a4 = false;
+ 
+ /// The MLP's three NVFP4 weights when they take the W4A4 prompt path.
+@@ -263,7 +263,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+     const mg = x.wide;
+     const mu = x.wide + rows * inter * 2;
+ 
+-    // Prompt MLPs: W4A4 gate|up on the static input_scale (last-row KL 0.011 vs W4A16 over 24 prompts, 0.6-10K).
++    // Prompt MLPs: W4A4 gate|up on the static input_scale (last-row KL 0.011 / 0.0065 vs W4A16, 24 / 72 prompts).
+     const mlp_scales: ?kern.W4a4.Scales = if (prompt) .static else null;
+     var full_at: usize = 0;
+     var sliding_at: usize = 0;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index e5ead43c86..14fca30721 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -263,7 +263,7 @@ pub const W4a4 = struct {
+         try go(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, threads, shared_bytes, &a);
+     }
+ 
+-    /// y = swiglu(gate x, up x), then out [rows, hidden] = down(y) unless `d` is null; codes, sf: rows to 128.
++    /// y = swiglu(gate x, up x) on `scales`, then out = down(y) unless `d` is null; codes, sf: rows to 128.
+     pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, d: ?cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+         const tok = scales == .token;
+         const row_inv: u64 = if (tok) inv else 0;
+@@ -272,11 +272,12 @@ pub const W4a4 = struct {
+         const au = if (tok) up.scale else up.scale * up.act;
+         try product(s, q.gemm_swiglu, smem, 128, codes, sf, row_inv, gate, ag, up, au, y, rows);
+         const down = d orelse return;
+-        try q.quantize(s, scales, y, rows, down.k, down.act, codes, sf, inv);
+-        const ad = if (tok) down.scale else down.scale * down.act;
++        // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
++        try q.quantize(s, .token, y, rows, down.k, down.act, codes, sf, inv);
++        const ad = down.scale;
+         if ((rows + bm - 1) / bm <= narrow_rows_t) {
+-            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, row_inv, down, ad, null, 0, out, rows);
+-        } else try product(s, q.gemm, smem, 256, codes, sf, row_inv, down, ad, null, 0, out, rows);
++            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, inv, down, ad, null, 0, out, rows);
++        } else try product(s, q.gemm, smem, 256, codes, sf, inv, down, ad, null, 0, out, rows);
+     }
+ };
+ 

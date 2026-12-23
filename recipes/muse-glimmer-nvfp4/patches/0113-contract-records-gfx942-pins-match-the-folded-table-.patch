@@ -1,0 +1,46 @@
+From 87c6b9638be7fb90d8c2d426b14160b4ee88ec7e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:42:18 +0700
+Subject: [PATCH 113/146] contract records: gfx942 pins match the folded table;
+ tf_embed_nvfp4's measured gfx942 row
+
+---
+ zig/hip_gfx942_records_host.zig              | 2 +-
+ zig/src/core/contract/hip_gfx942_records.zig | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index 897e9a6f35..3355a94a1a 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -13,7 +13,7 @@ test "gfx942 resources: every receiving main launch is measured and supported re
+         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
+         if (cdna.isUnserved(row.symbol)) unavailable += 1;
+     }
+-    try t.expectEqual(@as(usize, 45), unavailable);
++    try t.expectEqual(@as(usize, 40), unavailable);
+     var unmeasured = records.records[0];
+     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
+     unmeasured.launch.symbols = null;
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index 9eeeea411c..cc4f15b93f 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -68,7 +68,7 @@ const muse_glimmer_vision = [_]Row{
+     .{ .symbol = "tf_mgv_attention96", .usage = .{ .vgprs = 120, .sgprs = 30, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+ };
+ 
+-// NVFP4 W4A16 WMMA (group 7) postdates the pinned TSV too; measured with the same compiler: traps, then the repack.
++// NVFP4 W4A16 WMMA (group 7) and tf_embed_nvfp4 postdate the pinned TSV too; same compiler: traps, repack, gather.
+ const nv4_rows = [_]Row{
+     affineTrap("tf_nv4_r16", 128),
+     affineTrap("tf_nv4_r32", 256),
+@@ -78,7 +78,7 @@ const nv4_rows = [_]Row{
+     affineTrap("tf_nv4_d128", 256),
+     affineTrap("tf_nv4_d128_pair", 256),
+     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+-    .{ .symbol = "tf_embed_nvfp4", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
++    .{ .symbol = "tf_embed_nvfp4", .usage = .{ .vgprs = 13, .sgprs = 25, .wave = 64, .bound = 1024 }, .agprs = 0 },
+     .{ .symbol = "tf_topk_part", .usage = .{ .vgprs = 68, .sgprs = 106, .lds = 2604, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+     .{ .symbol = "tf_topk_join", .usage = .{ .vgprs = 76, .sgprs = 106, .lds = 2604, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+ };

@@ -1,0 +1,49 @@
+From 2a474a8bccf57efb1987f424cb45c1aaeef5d248 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 05:45:48 +0700
+Subject: [PATCH 007/146] muse-glimmer: one-line comments in the CUDA image
+ serving path (lean rule)
+
+---
+ zig/src/families/muse_glimmer/cuda_q/backend.zig | 3 +--
+ zig/src/families/muse_glimmer/cuda_vision.zig    | 6 ++----
+ 2 files changed, 3 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/backend.zig b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+index cad08b824e..e64af2c086 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/backend.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+@@ -283,8 +283,7 @@ pub const Backend = struct {
+         return l;
+     }
+ 
+-    /// The prompt's images through the tower into the lane's rows: each placeholder run checked, and images
+-    /// wholly before the restored prefix skipped (their rows are already in the cache).
++    /// The prompt's images through the tower into the lane's rows; images inside the restored prefix are skipped.
+     fn encodeImages(x: *Backend, s: *Stream, l: *Lane) !void {
+         x.clearImages(l);
+         if (s.images.len == 0) return;
+diff --git a/zig/src/families/muse_glimmer/cuda_vision.zig b/zig/src/families/muse_glimmer/cuda_vision.zig
+index b312ba9fca..b29ffdd6bc 100644
+--- a/zig/src/families/muse_glimmer/cuda_vision.zig
++++ b/zig/src/families/muse_glimmer/cuda_vision.zig
+@@ -282,8 +282,7 @@ const Scratch = struct {
+     }
+ };
+ 
+-/// The device bytes the tower takes: its bf16 weights, one image's scratch at max_image_tokens, and vit.Gemms'
+-/// workspace (cuda/vit.zig's 32 MiB).
++/// Device bytes of the tower: bf16 weights, one image's scratch at max_image_tokens, and vit.Gemms' 32 MiB.
+ pub fn deviceBytes(c: *const VisionConfig) u64 {
+     const D: u64 = c.hidden_size;
+     const F: u64 = c.intermediate_size;
+@@ -443,8 +442,7 @@ pub fn spliceRows(d: *const cuda.Driver, s: cuda.Stream, rows: u64, h: u64, widt
+     }
+ }
+ 
+-/// What the server reads of the tower (native/cuda_vision_offer.zig): the processor, the image token and the
+-/// markers the server writes around each image's placeholder run, and the request limits.
++/// What the server reads of the tower (cuda_vision_offer.zig): processor, image token, markers and limits.
+ pub const Offer = struct {
+     pub const part_type = "image_url";
+     pub const Marks = struct { open: u32, image: u32, close: u32 };

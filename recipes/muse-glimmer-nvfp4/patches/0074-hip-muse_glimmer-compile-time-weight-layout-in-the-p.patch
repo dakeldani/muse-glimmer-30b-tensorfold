@@ -1,0 +1,166 @@
+From d7b98ec7e7a02969dd3129c6dda1a9fa9f63c3fa Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:52:01 +0700
+Subject: [PATCH 074/146] hip(muse_glimmer): compile-time weight layout in the
+ prompt GEMMs; R9700 receipts
+
+The native/records choice is now a template parameter dispatched once per
+launch, so the records fetch no longer branches inside the K loop. The ABI is
+unchanged. Adds kernel-level receipts for the exact and FP8 arms and the
+measured 52-layer 8K/32K prefill-linear sequence.
+---
+ .../muse-glimmer-r9700-prefill/README.md      | 67 +++++++++++++++++++
+ .../hip/muse_glimmer/nvfp4_prefill.hpp        | 19 ++++--
+ .../core/contract/hip_records_mg_prefill.zig  |  8 +--
+ 3 files changed, 84 insertions(+), 10 deletions(-)
+ create mode 100644 docs/receipts/muse-glimmer-r9700-prefill/README.md
+
+diff --git a/docs/receipts/muse-glimmer-r9700-prefill/README.md b/docs/receipts/muse-glimmer-r9700-prefill/README.md
+new file mode 100644
+index 0000000000..b4baf75ed7
+--- /dev/null
++++ b/docs/receipts/muse-glimmer-r9700-prefill/README.md
+@@ -0,0 +1,67 @@
++# Muse Glimmer NVFP4 prompt GEMMs on R9700 (gfx1201)
++
++Kernel-level receipts for `zig/kernels/hip/muse_glimmer/nvfp4_prefill.{hpp,hip}`.
++One Radeon AI PRO R9700 (gfx1201, 300 W board cap), ROCm hipcc, `-O3 -ffp-contract=off`.
++These are GEMM timings only; they are not an end-to-end prefill receipt and they
++exclude attention, norms and the router.
++
++## Method
++
++- Weights are ModelOpt NVFP4 (packed e2m1, E4M3 per-16-K scales, fp32
++  `weight_scale_2`), read in place, either in the native tensor layout or in the
++  decode lane's 2304-byte records (`rec = 1`).
++- Cold: every timed launch rotates through 8 distinct weight sets
++  (8 x ~272 MB per layer, far above the 64 MB infinity cache).
++- Exactness: 64 rows per shape (first 32, last 32) against a float64 GPU
++  reference; bound is half a BF16 ulp plus `K * 2^-24 * sum|x*w|`. SwiGLU is
++  checked at the corners of the rounded gate/up interval.
++- Roof: sustained register-only WMMA with random operands at the 300 W cap,
++  BF16 162 TF (about 2.67 GHz). Burst constant-operand roof is 196 TF.
++
++## Exact arm (BF16 WMMA, fp32 accumulate)
++
++0 rows outside the float64 bound for every shape at M = 512, 1000, 2048, 4096,
++native and records layouts.
++
++Cold TF at M = 4096, native layout (same session):
++
++| shape | TF | % of 162 |
++|---|---|---|
++| q/k/v/gate 8704 x 6656 | 112.1 | 69 |
++| o 6656 x 4096 | 104.9 | 65 |
++| gate/up 2 x 19968 x 6656 + SwiGLU | 119.0 | 73 |
++| down 6656 x 19968 | 116.9 | 72 |
++
++Records layout, same session: 108.5 / 102.1 / 116.0 / 112.8 TF (2.5-3.5% slower).
++
++Reference point: hipBLASLt on dense BF16 copies of the same shapes, random data,
++best of 16 algorithms: 132-139 TF.
++
++## 52-layer prefill-linear sequence (measured)
++
++Every layer runs q/k/v/gate -> o -> gate/up+SwiGLU -> down on chained activation
++buffers in passes of 8192 rows; layer L uses weight set L % 8. 50.33 GFLOP/row.
++Median of 3 runs:
++
++| rows | native | records |
++|---|---|---|
++| 8192 | 3617 ms (114.0 TF, 2265 rows/s) | 3663 ms (112.6 TF) |
++| 32768 | 14733 ms (111.9 TF, 2224 rows/s) | 14991 ms (110.0 TF) |
++
++The 32K run is about 45 s of continuous load: the board sat at 290-317 W with
++the shader clock at 2.38-2.52 GHz throughout. The projection from the M = 4096
++microbench (2 x 52 x 33.97 ms = 3533 ms for 8K) is within 2.4% of the measured
++8K sequence.
++
++## Fast arm (FP8, opt-in, lossy, needs the KL gate)
++
++Folds e2m1 x E4M3 into one e4m3 per weight with a per-column power-of-two `c`,
++activations quantised per row (amax / 448). Cold: 134-172 TF across shapes and M.
++Relative MSE against the exact arm on real layers 0/26/51 at M = 1024:
++q/k/v/gate 1.0e-3, o 0.9e-3, gate/up+SwiGLU 2.0e-3, down 0.8-1.1e-3, chained
++FFN 2.4-3.1e-3. Not qualified; it must pass a KL gate before any default use.
++
++On gfx1201 VALU work does not overlap WMMA, so an exact W4A8 path that applies
++per-16-K scales to the accumulator runs at about the BF16 rate (158 TF register
++bound against 284 TF chained FP8). That is why the fast arm folds scales into
++the weights instead.
+diff --git a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+index 335fd8f358..d4c61126a9 100644
+--- a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
++++ b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+@@ -123,16 +123,14 @@ __device__ __forceinline__ void band(int& bx, int& by) {
+ 
+ // PAIR: seg[0] gate and seg[1] up of BN / 2 features a block, out = bf16(bf16(silu(g)) * u) with g and u the bf16
+ // products (ops/elementwise.hpp's tf_silu_mul on bf16 operands). F8: the FP8 arm.
+-template <bool PAIR, bool F8, class Fault = Exact>
+-__device__ __forceinline__ void gemm(const Args& a) {
++template <bool PAIR, bool F8, bool REC, class Fault>
++__device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS], uint8_t (*ws)[BN * RS]) {
+     constexpr int E = F8 ? 1 : 2;           // operand bytes
+     constexpr int KS = RB / E;              // K a step
+     constexpr int WPC = KS / 8;             // code words a column a step
+     constexpr int BU = BN * WPC / THREADS;  // code words a thread a step
+     constexpr int KK = 16 * E;              // bytes of a WMMA's K
+     static_assert(ACH >= 1 && BU >= 1, "staging divides the block");
+-    __shared__ __attribute__((aligned(16))) uint8_t xs[2][BM * RS];
+-    __shared__ __attribute__((aligned(16))) uint8_t ws[2][BN * RS];
+     int bx, by;
+     band(bx, by);
+     const int m0 = by * BM, n0 = bx * BN;
+@@ -165,7 +163,7 @@ __device__ __forceinline__ void gemm(const Args& a) {
+             p = c < BN / 2 ? &a.seg[0] : &a.seg[1];
+             col = n0 / 2 + (c & (BN / 2 - 1));
+         }
+-        if (a.rec) {
++        if constexpr (REC) {
+             const long long rec = static_cast<long long>(col >> 4) * (K / 256) * 2304;
+             wrow[q] = p->w + rec + (col & 15) * 16 + 4 * (w & 3) + 512 * (w >> 2);
+             srow[q] = p->w + rec + 2048 + (col & 15) * 8 + (w >> 1);
+@@ -189,7 +187,7 @@ __device__ __forceinline__ void gemm(const Args& a) {
+         for (int q = 0; q < ACH; ++q) rx[sl][q] = xsrc[q][s * 4];
+ #pragma unroll
+         for (int q = 0; q < BU; ++q) {
+-            if (a.rec) {
++            if constexpr (REC) {
+                 const int kb = s * KS, p32 = (kb & 255) >> 5;  // the step's 32-K piece in its block
+                 const long long rb = static_cast<long long>(kb >> 8) * 2304;
+                 rw[sl][q] = *reinterpret_cast<const unsigned*>(wrow[q] + rb + 256 * (p32 >> 2) + 512 * (p32 & 3));
+@@ -319,6 +317,15 @@ __device__ __forceinline__ void gemm(const Args& a) {
+     }
+ }
+ 
++// The layout is a launch argument; each layout gets its own loop, both on the same LDS.
++template <bool PAIR, bool F8, class Fault = Exact>
++__device__ __forceinline__ void gemm(const Args& a) {
++    __shared__ __attribute__((aligned(16))) uint8_t xs[2][BM * RS];
++    __shared__ __attribute__((aligned(16))) uint8_t ws[2][BN * RS];
++    if (a.rec) gemm_body<PAIR, F8, true, Fault>(a, xs, ws);
++    else gemm_body<PAIR, F8, false, Fault>(a, xs, ws);
++}
++
+ // The FP8 arm's activations: row r's e4m3 codes q = rne(x / sc[r]) with sc[r] = amax / 448 (1 for a zero row).
+ // One 256-thread block a row; k even.
+ __device__ __forceinline__ void quant_rows(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
+diff --git a/zig/src/core/contract/hip_records_mg_prefill.zig b/zig/src/core/contract/hip_records_mg_prefill.zig
+index 251b3ed82c..1012a6c357 100644
+--- a/zig/src/core/contract/hip_records_mg_prefill.zig
++++ b/zig/src/core/contract/hip_records_mg_prefill.zig
+@@ -13,10 +13,10 @@ fn launch(comptime symbol: []const u8, threads: u32, u: [4]u32) Record {
+ 
+ pub const records = [_]Record{
+     // 256 x 128 outputs a 512-thread block, two LDS buffers of 256 + 128 rows of 80 bytes
+-    launch("tf_mg_pre_gemm_bf16", 512, .{ 154, 44, 61440, 512 }),
+-    launch("tf_mg_pre_swiglu_bf16", 512, .{ 154, 26, 61440, 512 }),
+-    launch("tf_mg_pre_gemm_fp8", 512, .{ 159, 49, 61440, 512 }),
+-    launch("tf_mg_pre_swiglu_fp8", 512, .{ 159, 40, 61440, 512 }),
++    launch("tf_mg_pre_gemm_bf16", 512, .{ 150, 50, 61440, 512 }),
++    launch("tf_mg_pre_swiglu_bf16", 512, .{ 151, 38, 61440, 512 }),
++    launch("tf_mg_pre_gemm_fp8", 512, .{ 164, 54, 61440, 512 }),
++    launch("tf_mg_pre_swiglu_fp8", 512, .{ 164, 46, 61440, 512 }),
+     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
+     launch("tf_mg_pre_quant_rows", 256, .{ 10, 16, 32, 256 }),
+ };

@@ -1,0 +1,903 @@
+From 2bea6b3e1859592acc64c750f495899fe290bfdd Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:46:30 +0700
+Subject: [PATCH 130/146] Muse Glimmer: per-head W4A4 o_proj, fused softcap
+ argmax, d64w verify tile, staircase calibration
+
+---
+ zig/kernels/cuda/muse_glimmer_w4a4.cu         |  95 ++++++++++
+ zig/kernels/cuda/muse_glimmer_w4a4_core.cuh   |   3 +-
+ zig/kernels/cuda/muse_glimmer_w4a4_head2.cuh  | 179 ++++++++++++++++++
+ zig/kernels/cuda/tree_round.cu                |  76 ++++++++
+ .../core/contract/muse_glimmer_records.zig    |  20 ++
+ zig/src/cuda/tree_round.zig                   |  16 +-
+ .../families/muse_glimmer/cuda_q/backend.zig  |  49 +++--
+ .../families/muse_glimmer/cuda_q/dflash2.zig  |  18 +-
+ .../muse_glimmer/cuda_q/dflash2_config.zig    |  29 ++-
+ .../muse_glimmer/cuda_q/dflash2_run.zig       |  19 +-
+ .../families/muse_glimmer/cuda_q/forward.zig  |  29 ++-
+ .../families/muse_glimmer/cuda_q/kernels.zig  |   4 +-
+ .../families/muse_glimmer/cuda_q/model.zig    |   1 +
+ zig/src/families/muse_glimmer/cuda_q/w4a4.zig |  48 +++++
+ 14 files changed, 535 insertions(+), 51 deletions(-)
+ create mode 100644 zig/kernels/cuda/muse_glimmer_w4a4_head2.cuh
+
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4.cu b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+index 547d27175e..31d16bd7b0 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4.cu
++++ b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+@@ -1,6 +1,7 @@
+ // Muse Glimmer 1.5 prompt MLP as trained: NVFP4 rows x NVFP4 qmm.pack/frag weights (W4A4) on the block-scaled FP4 mma.
+ 
+ #include "muse_glimmer_w4a4_core.cuh"
++#include "muse_glimmer_w4a4_head2.cuh"
+ 
+ // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
+ extern "C" __global__ void __launch_bounds__(128)
+@@ -269,6 +270,100 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Swi64::THREADS, 2)
+ TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d256, Dec2Swi256, SWIGLU)
+ TF_MG4_DEC2(tf_mg4_gemm2_d16, Dec2Out16, BF16)
+ TF_MG4_DEC2(tf_mg4_gemm2_d64, Dec2Out64, BF16)
++extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Out64W::THREADS, 2) tf_mg4_gemm2_d64w(TF_MG4_ARGS) {
++    tf_mg4::gemm<tf_mg4::Dec2Out64W, tf_mg4::BF16>(TF_MG4_PASS);
++}
++
++// Fused sigmoid output gate (when gate != null) + per-head (128-col) two-term NVFP4 quant; 1 warp = 1 head.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_mg4_gate_quant2_head128(const __nv_bfloat16* __restrict__ att, const __nv_bfloat16* __restrict__ gate,
++                               int gate_ld, int K, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
++                               float* __restrict__ inv_head) {
++    tf_common::pdl_wait();
++    tf_common::pdl_launch();
++    const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int head = blockIdx.y * 8 + warp, n_heads = K >> 7;
++    if (head >= n_heads) return;
++    const int col = head * 128 + lane * 4;
++    const uint2 ra = *reinterpret_cast<const uint2*>(att + static_cast<size_t>(row) * K + col);
++    const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ra.x));
++    const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ra.y));
++    float v[4];
++    if (gate != nullptr) {
++        const uint2 rg = *reinterpret_cast<const uint2*>(gate + static_cast<size_t>(row) * gate_ld + col);
++        const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rg.x));
++        const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rg.y));
++        v[0] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a0.x, tf_common::sigmoid_rn(g0.x))));
++        v[1] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a0.y, tf_common::sigmoid_rn(g0.y))));
++        v[2] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a1.x, tf_common::sigmoid_rn(g1.x))));
++        v[3] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a1.y, tf_common::sigmoid_rn(g1.y))));
++    } else {
++        v[0] = a0.x, v[1] = a0.y, v[2] = a1.x, v[3] = a1.y;
++    }
++    float amax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++    const float g = 2688.0f / fmaxf(amax, 1e-12f);
++    if (lane == 0) inv_head[static_cast<size_t>(row) * n_heads + head] = 1.0f / g;
++
++    float bmax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
++    bmax = tf_mg4::max_nan(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
++    bmax = tf_mg4::max_nan(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
++    const nvfp4q::Scale sc_hi = nvfp4q::block_scale(bmax, g);
++    uint32_t hi_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_hi.mul, v[1] * sc_hi.mul) |
++                                            (tf_mg4::cvt_e2m1x2(v[2] * sc_hi.mul, v[3] * sc_hi.mul) << 8));
++    const uint32_t hi_lo = hi_16 | (__shfl_down_sync(0xffffffffu, hi_16, 1) << 16);
++    const uint32_t hi_hi =
++        __shfl_down_sync(0xffffffffu, hi_16, 2) | (__shfl_down_sync(0xffffffffu, hi_16, 3) << 16);
++
++    const float deq_hi = sc_hi.mul != 0.0f ? __fdiv_rn(1.0f, sc_hi.mul) : 0.0f;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const uint32_t q = (hi_16 >> (4 * j)) & 15u;
++        const float dv = nvfp4q::e2m1_mag(q) * deq_hi;
++        v[j] -= (q & 8u) ? -dv : dv;
++    }
++    float rmax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
++    rmax = tf_mg4::max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
++    rmax = tf_mg4::max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
++    const nvfp4q::Scale sc_lo = nvfp4q::block_scale(rmax, g);
++    uint32_t lo_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_lo.mul, v[1] * sc_lo.mul) |
++                                            (tf_mg4::cvt_e2m1x2(v[2] * sc_lo.mul, v[3] * sc_lo.mul) << 8));
++    const uint32_t lo_lo = lo_16 | (__shfl_down_sync(0xffffffffu, lo_16, 1) << 16);
++    const uint32_t lo_hi =
++        __shfl_down_sync(0xffffffffu, lo_16, 2) | (__shfl_down_sync(0xffffffffu, lo_16, 3) << 16);
++
++    if ((lane & 3) == 0) {
++        const int blk = head * 8 + (lane >> 2);
++        const int at = (blk >> 2) * 8 + (blk & 3);
++        tf_mg4::put(codes, scales, row, at, 2 * K, make_uint2(hi_lo, hi_hi), sc_hi.sf8);
++        tf_mg4::put(codes, scales, row, at + 4, 2 * K, make_uint2(lo_lo, lo_hi), sc_lo.sf8);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_64s3::THREADS, 2)
++    tf_mg4_gemm2_head128_s3(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
++                            const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
++                            const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out, int M, int N,
++                            int K, int group) {
++    tf_mg4::gemm2_head128<tf_mg4::Head2_64s3>(codes, xs, inv_head, w, ws, alpha, out, M, N, K, group);
++}
++
++extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_64s4::THREADS, 2)
++    tf_mg4_gemm2_head128_s4(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
++                            const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
++                            const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out, int M, int N,
++                            int K, int group) {
++    tf_mg4::gemm2_head128<tf_mg4::Head2_64s4>(codes, xs, inv_head, w, ws, alpha, out, M, N, K, group);
++}
++
++extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_128_192::THREADS, 1)
++    tf_mg4_gemm2_head128_n192(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
++                              const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
++                              const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out, int M, int N,
++                              int K, int group) {
++    tf_mg4::gemm2_head128<tf_mg4::Head2_128_192>(codes, xs, inv_head, w, ws, alpha, out, M, N, K, group);
++}
+ 
+ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
+     tf_mg4_gemm2_swiglu_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh b/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
+index 44db41e957..aba22e1ae9 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
++++ b/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
+@@ -191,10 +191,11 @@ using Dec2Swi64 = Geo<64, 128, 1, 8, 4, 1, 2>;
+ using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
+ using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
+ using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2>;
++using Dec2Out64W = Geo<64, 128, 1, 8, 4, 1, 2>;
+ static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
+               Pair1Swi::SMEM == 55344 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
+ static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 && Dec2Swi256::SMEM == 92224 &&
+-              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712);
++              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 && Dec2Out64W::SMEM == 36928);
+ 
+ struct Operands {
+     const uint8_t* codes;
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4_head2.cuh b/zig/kernels/cuda/muse_glimmer_w4a4_head2.cuh
+new file mode 100644
+index 0000000000..d4c07179ba
+--- /dev/null
++++ b/zig/kernels/cuda/muse_glimmer_w4a4_head2.cuh
+@@ -0,0 +1,179 @@
++// Per-head (128-col) two-term NVFP4 GEMM for Muse Glimmer 1.5 attention o_proj.
++#pragma once
++
++#include "muse_glimmer_w4a4_core.cuh"
++
++namespace tf_mg4 {
++
++using Head2_64s3 = Geo<64, 128, 2, 4, 3, 1, 2>;
++using Head2_64s4 = Geo<64, 128, 2, 4, 4, 1, 2>;
++using Head2_128_192 = Geo<128, 192, 2, 4, 3, 1, 2>;
++static_assert(Head2_64s3::SMEM == 27696 && Head2_64s4::SMEM == 36928 && Head2_128_192::SMEM == 48432);
++
++// Per-head (128-col) two-term NVFP4 GEMM: scales each 128-input head's two-term sub-sum by inv_head[row, head].
++template <class G, bool B1 = false>
++__device__ __forceinline__ void gemm2_head128(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
++                                              const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
++                                              const uint8_t* __restrict__ ws, float alpha,
++                                              __nv_bfloat16* __restrict__ out, int M, int N, int K, int group) {
++    static_assert(G::PAIR == 2 && G::KS == 1 && !G::COPY && G::BM <= 128, "head128");
++    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, G::BM, G::BN, group);
++    const int m0 = at.x, n0 = at.y;
++    constexpr int BM = G::BM, STAGES = G::STAGES, PAIR = G::PAIR;
++    constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES, WM = G::WM, WN = G::WN;
++    using Stage = typename G::Stage;
++    extern __shared__ __align__(128) unsigned char smem_raw[];
++    Stage* st = reinterpret_cast<Stage*>(smem_raw);
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
++    const int wm = warp / WN, wn = warp % WN;
++    const int KG = K / 64, NBt = (N + 63) / 64, steps = KG, n_heads = K / 128;
++    const int rt = m0 >> 7, rm = m0 & 127;
++#if !TF_QMM_FRAG
++    const uint32_t sel = 0x6420u + (t >> 1) * 0x1111u;
++    const int sh = 4 * (t & 1);
++#endif
++    const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
++    const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
++    if (tid == 0) {
++#pragma unroll
++        for (int s = 0; s < STAGES; ++s) {
++            mbar_init(full + s * 8, 1);
++            mbar_init(empty + s * 8, G::WARPS);
++        }
++        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
++    }
++    __syncthreads();
++    tf_common::pdl_wait();
++    constexpr int A_PIECES = BM == 128 ? 2 : 2 * PAIR;
++    constexpr int PIECES = A_PIECES + 2 * NB;
++    const uint8_t* src = nullptr;
++    uint32_t dst = 0, stride = 0, xfer = 0;
++    uint64_t pol = 0;
++    if (warp == 0 && lane < PIECES) {
++        if (lane < A_PIECES) {
++            if constexpr (BM == 128) {
++                stride = (lane == 0 ? 4096 : 512) * PAIR;
++                xfer = stride;
++                src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
++                dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
++            } else {
++                const bool is_sa = lane >= PAIR;
++                const int uh = is_sa ? lane - PAIR : lane, chunk = is_sa ? 512 : 4096;
++                stride = chunk * PAIR;
++                xfer = is_sa ? BM * 4 : BM * 32;
++                src = (is_sa ? xs : codes) + static_cast<size_t>(rt) * KG * stride + static_cast<size_t>(uh) * chunk +
++                      static_cast<size_t>(rm) * (is_sa ? 4 : 32);
++                dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + uh * xfer;
++            }
++            pol = tf_common::l2_evict_last_policy();
++        } else {
++            const int bt = (lane - A_PIECES) % NB, sc = (lane - A_PIECES) / NB;
++            const int tile = min(n0 / 64 + bt, NBt - 1);
++            stride = sc ? 256 : 2048;
++            xfer = stride;
++            src = (sc ? ws : reinterpret_cast<const uint8_t*>(w)) + static_cast<size_t>(tile) * KG * stride;
++            dst = sc ? offsetof(Stage, sb) + bt * 256 : offsetof(Stage, b) + bt * 2048;
++            pol = tf_common::l2_evict_first_policy();
++        }
++    }
++    auto issue = [&](int s, int step) {
++        const uint32_t bar = full + s * 8;
++        if (lane == 0) mbar_expect(bar, BYTES);
++        __syncwarp();
++        if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * stride, xfer, bar, pol);
++    };
++    if (warp == 0) {
++#pragma unroll
++        for (int s = 0; s < STAGES - 1; ++s)
++            if (s < steps) issue(s, s);
++    }
++    float acc[MT][NT][4];
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int j = 0; j < NT; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
++
++    float sub[MT][NT][4];
++    for (int step = 0; step < steps; ++step) {
++        if ((step & 1) == 0) {
++#pragma unroll
++            for (int i = 0; i < MT; ++i)
++#pragma unroll
++                for (int j = 0; j < NT; ++j) sub[i][j][0] = sub[i][j][1] = sub[i][j][2] = sub[i][j][3] = 0.0f;
++        }
++        const int s = step % STAGES;
++        mbar_wait(full + s * 8, (step / STAGES) & 1);
++        const Stage& p = st[s];
++        uint2 b[NT];
++        uint32_t sb[NT];
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            const int nt_idx = G::template frag<BF16>(wn, j);
++#if TF_QMM_FRAG
++            b[j] = p.b[nt_idx >> 3][0][(nt_idx & 7) * 32 + g * 4 + t];
++#else
++            b[j] = B1 ? frag_b1(&p.b[nt_idx >> 3][0][(nt_idx & 7) * 32], g, t)
++                      : frag_b2(&p.b[nt_idx >> 3][0][(nt_idx & 7) * 32], g, sel, sh);
++#endif
++            sb[j] = p.sb[nt_idx >> 3][0][(nt_idx & 7) * 8 + g];
++        }
++#pragma unroll
++        for (int i = 0; i < MT; ++i) {
++            const int r0 = wm * (BM / WM) + i * 16;
++            const int r = r0 + lrow;
++#pragma unroll
++            for (int h = 0; h < PAIR; ++h) {
++                uint32_t a[4];
++                qmm_frag::ldmatrix4(a, &p.a[0][h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
++                const uint32_t sa = p.sa[0][h][r0 + g + (t & 1) * 8];
++#pragma unroll
++                for (int j = 0; j < NT; ++j) mma4::mma_fp4(sub[i][j], a, b[j].x, b[j].y, sa, sb[j]);
++            }
++        }
++        if ((step & 1) == 1) {
++            const int kh = step >> 1;
++#pragma unroll
++            for (int i = 0; i < MT; ++i) {
++                const int r0 = m0 + wm * (BM / WM) + i * 16 + g;
++                const int r1 = r0 + 8;
++                const float sc0 = (r0 < M) ? inv_head[static_cast<size_t>(r0) * n_heads + kh] : 0.0f;
++                const float sc1 = (r1 < M) ? inv_head[static_cast<size_t>(r1) * n_heads + kh] : 0.0f;
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    acc[i][j][0] = __fmaf_rn(sub[i][j][0], sc0, acc[i][j][0]);
++                    acc[i][j][1] = __fmaf_rn(sub[i][j][1], sc0, acc[i][j][1]);
++                    acc[i][j][2] = __fmaf_rn(sub[i][j][2], sc1, acc[i][j][2]);
++                    acc[i][j][3] = __fmaf_rn(sub[i][j][3], sc1, acc[i][j][3]);
++                }
++            }
++        }
++        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
++        __syncwarp();
++        if (lane == 0) mbar_arrive(empty + s * 8);
++        const int next = step + STAGES - 1;
++        if (warp == 0 && next < steps) {
++            const int ns = next % STAGES;
++            if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
++            issue(ns, next);
++        }
++    }
++    tf_common::pdl_launch();
++#pragma unroll
++    for (int i = 0; i < MT; ++i) {
++        const int r0 = m0 + wm * (BM / WM) + i * 16 + g;
++        const int r1 = r0 + 8;
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            const int nt_idx = G::template frag<BF16>(wn, j);
++            const int c = n0 + nt_idx * 8 + t * 2;
++            if (r0 < M && c < N)
++                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r0) * N + c) =
++                    __floats2bfloat162_rn(acc[i][j][0] * alpha, acc[i][j][1] * alpha);
++            if (r1 < M && c < N)
++                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(r1) * N + c) =
++                    __floats2bfloat162_rn(acc[i][j][2] * alpha, acc[i][j][3] * alpha);
++        }
++    }
++}
++
++}  // namespace tf_mg4
+diff --git a/zig/kernels/cuda/tree_round.cu b/zig/kernels/cuda/tree_round.cu
+index 0b39455f09..a5d0d72d12 100644
+--- a/zig/kernels/cuda/tree_round.cu
++++ b/zig/kernels/cuda/tree_round.cu
+@@ -2,6 +2,7 @@
+ 
+ // Deterministic BF16 picks, each tree's verified path and emitted tokens, and the commit steps that read the result.
+ 
++#include <cuda_bf16.h>
+ #include <stdint.h>
+ 
+ #include "round_ids.cuh"
+@@ -91,6 +92,81 @@ extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax(const uin
+     if (lane == 0) picks[row] = {masks[0] != 0 ? INVALID : ids[0], masks[0]};
+ }
+ 
++namespace tf_tree_round {
++__device__ __forceinline__ float bf16_rn(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
++// Bit-exact match to act_round.cuh tf_act_round::softcap(x, cap, SOFTCAP_ALL) rounded to bf16.
++__device__ __forceinline__ float softcap_bf16(float x, float cap) {
++    const float t = bf16_rn(__fdiv_rn(x, cap));
++    return bf16_rn(__fmul_rn(bf16_rn(tanhf(t)), cap));
++}
++// Conservative raw threshold below which softcap_bf16(v, cap) is strictly less than best_sc (finite).
++__device__ __forceinline__ float softcap_raw_thresh(float best_sc, float cap) {
++    const uint16_t b = __bfloat16_as_ushort(__float2bfloat16_rn(best_sc));
++    const uint16_t bp = (b == 0u || b == 0x8000u)
++                            ? 0x8001u
++                            : ((b & 0x8000u) ? static_cast<uint16_t>(b + 1u) : static_cast<uint16_t>(b - 1u));
++    const float lo_sc = __uint_as_float(static_cast<uint32_t>(bp) << 16);
++    const float th_lo = (lo_sc / cap) - 0.02f;
++    if (th_lo <= -0.999f) return -INFINITY;
++    return cap * atanhf(th_lo) - 0.5f;
++}
++}  // namespace tf_tree_round
++
++// Bit-exact fused tf_softcap_rows(logits, cap) + tf_round_bf16_argmax without writing capped logits to DRAM.
++extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax_softcap(const uint16_t* __restrict__ logits,
++                                                                               Pick* __restrict__ picks, uint32_t vocab,
++                                                                               uint32_t stride, float cap) {
++    __shared__ float values[256];
++    __shared__ uint32_t ids[256], masks[256];
++    const uint32_t row = blockIdx.x, lane = threadIdx.x;
++    float best = -INFINITY, raw_thresh = -INFINITY;
++    uint32_t id = INVALID, mask = 0;
++    const uint16_t* row_ptr = logits + static_cast<uint64_t>(row) * stride;
++    auto update = [&](uint32_t bits, uint32_t tok) {
++        const float raw = __uint_as_float(bits << 16);
++        if (isfinite(raw) && raw < raw_thresh) return;
++        const float value = softcap_bf16(raw, cap);
++        if (!isfinite(value)) mask |= isnan(value) ? 1u : value > 0 ? 2u : 4u;
++        else if (id == INVALID || value > best || (value == best && tok < id)) {
++            if (id == INVALID || value > best) raw_thresh = softcap_raw_thresh(value, cap);
++            best = value;
++            id = tok;
++        }
++    };
++    const uint32_t vec_n = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) ? (vocab & ~7u) : 0u;
++    const uint4* vec_ptr = reinterpret_cast<const uint4*>(row_ptr);
++    for (uint32_t v = lane; v < (vec_n >> 3); v += 256) {
++        const uint4 pack = vec_ptr[v];
++        const uint32_t base = v << 3;
++        const uint32_t ws[4] = {pack.x, pack.y, pack.z, pack.w};
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            update(ws[k] & 0xFFFFu, base + 2 * k);
++            update(ws[k] >> 16, base + 2 * k + 1);
++        }
++    }
++    for (uint32_t token = vec_n + lane; token < vocab; token += 256) {
++        update(static_cast<uint32_t>(row_ptr[token]), token);
++    }
++    values[lane] = best;
++    ids[lane] = id;
++    masks[lane] = mask;
++    __syncthreads();
++    for (uint32_t step = 128; step > 0; step >>= 1) {
++        if (lane < step) {
++            const float other = values[lane + step];
++            const uint32_t other_id = ids[lane + step];
++            if (other > values[lane] || (other == values[lane] && other_id < ids[lane])) {
++                values[lane] = other;
++                ids[lane] = other_id;
++            }
++            masks[lane] |= masks[lane + step];
++        }
++        __syncthreads();
++    }
++    if (lane == 0) picks[row] = {masks[0] != 0 ? INVALID : ids[0], masks[0]};
++}
++
+ // out[t]: tree t's verified round (core/tree_round.oracle), one thread a tree.
+ extern "C" __global__ void tf_tree_round_match(const uint32_t* __restrict__ tokens, const int32_t* __restrict__ parents,
+                                                const Pick* __restrict__ picks, const uint32_t* __restrict__ eos,
+diff --git a/zig/src/core/contract/muse_glimmer_records.zig b/zig/src/core/contract/muse_glimmer_records.zig
+index 7016b2dc64..1ff07224d3 100644
+--- a/zig/src/core/contract/muse_glimmer_records.zig
++++ b/zig/src/core/contract/muse_glimmer_records.zig
+@@ -44,6 +44,26 @@ pub const cuda = [_]R{
+     .{ .launch = .{ .name = "modelopt_pack tf_pack_fp4_frag", .image = "modelopt_pack", .symbol = "tf_pack_fp4_frag", .threads = 256 }, .usage = .{ .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_d16", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_d16", .threads = 128, .dynamic = 27712, .min_sm = 120 }, .usage = .{ .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_d64", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_d64", .threads = 128, .dynamic = 27712, .min_sm = 120 }, .usage = .{ .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_d64w", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_d64w", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2_d64w", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2_d64w", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gate_quant2_head128", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gate_quant2_head128", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gate_quant2_head128", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gate_quant2_head128", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 }, .{ .regs = 30, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_head128_s3", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_head128_s3", .threads = 256, .dynamic = 27696, .min_sm = 120 }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2_head128_s3", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2_head128_s3", .threads = 256, .dynamic = 27696, .min_sm = 120 }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_head128_s4", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_head128_s4", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2_head128_s4", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2_head128_s4", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_head128_n192", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_head128_n192", .threads = 256, .dynamic = 48432, .min_sm = 120 }, .usage = .{ .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2_head128_n192", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2_head128_n192", .threads = 256, .dynamic = 48432, .min_sm = 120 }, .usage = .{ .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 }, .{ .regs = 255, .static = 0, .bound = 256 } } },
++    .{
++        .launch = .{ .name = "tree_round tf_round_bf16_argmax_softcap", .image = "tree_round", .symbol = "tf_round_bf16_argmax_softcap", .threads = 256 },
++        .usage = .{
++            .{ .regs = 28, .static = 3072, .bound = 256 },
++            .{ .regs = 30, .static = 3072, .bound = 256 },
++            .{ .regs = 30, .static = 3072, .bound = 256 },
++            .{ .regs = 35, .static = 3072, .bound = 256 },
++            .{ .regs = 35, .static = 3072, .bound = 256 },
++        },
++    },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d16", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d16", .threads = 128, .dynamic = 46144, .min_sm = 120 }, .usage = .{ .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d64", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d64", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d64_amax", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d64_amax", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 } } },
+diff --git a/zig/src/cuda/tree_round.zig b/zig/src/cuda/tree_round.zig
+index c3aaf6553f..0a93973bfa 100644
+--- a/zig/src/cuda/tree_round.zig
++++ b/zig/src/cuda/tree_round.zig
+@@ -32,6 +32,7 @@ pub const Tree = extern struct { first: u32, rows: u32, budget: u32, eos_first:
+ /// tree_round.cu's kernels, resolved from the loaded `tree_round` module (kernels.tree_round).
+ pub const Kernels = struct {
+     argmax_fn: Function,
++    argmax_softcap_fn: Function,
+     match_fn: Function,
+     keep_fn: Function,
+     gather_fn: Function,
+@@ -39,7 +40,7 @@ pub const Kernels = struct {
+     ids_fn: Function,
+ 
+     pub fn resolve(mod: Module) !Kernels {
+-        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
++        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .argmax_softcap_fn = try mod.function("tf_round_bf16_argmax_softcap"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
+     }
+ 
+     /// ids i32 [rows]: each pick's token, or `fallback` for one with none (its flag stays in the picks).
+@@ -66,6 +67,19 @@ pub const Kernels = struct {
+         try launch_.launch(g.argmax_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+     }
+ 
++    /// Fused softcap + argmax: bit-exact to tf_softcap_rows(cap) followed by argmax(), without writing logits.
++    pub fn argmaxSoftcap(g: *const Kernels, s: Stream, logits: u64, picks: u64, rows: usize, vocab: usize, stride: usize, cap: f32) !void {
++        if (rows == 0) return;
++        if (vocab == 0 or stride < vocab or !(cap > 0)) return error.BadRoundShape;
++        var a: launch_.Args = .{};
++        a.add(logits);
++        a.add(picks);
++        a.add(@as(u32, @intCast(vocab)));
++        a.add(@as(u32, @intCast(stride)));
++        a.add(cap);
++        try launch_.launch(g.argmax_softcap_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++    }
++
+     /// results[t] for `count` trees (Tree [count] at `trees`): each tree's verified path and emitted tokens.
+     pub fn match(g: *const Kernels, s: Stream, tokens: u64, parents: u64, picks: u64, eos: u64, trees: u64, results: u64, vocab: usize, count: usize) !void {
+         if (count == 0) return;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/backend.zig b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+index 86dfd5c75c..573e95732d 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/backend.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+@@ -508,26 +508,39 @@ pub const Backend = struct {
+             total += l.rows.items.len;
+         }
+         if (total > round_rows) return error.RoundTooWide;
+-        try mdl.forward(x.m, x.k, x.s, chains, false, 0, total);
++        const fuse_sc = chains.len > 1 and blk: {
++            for (windows) |w| {
++                const l = x.lanes.getPtr(w.stream).?;
++                if (l.sampled or w.masks.len != 0) break :blk false;
++            }
++            break :blk true;
++        };
++        try mdl.forwardEx(x.m, x.k, x.s, chains, false, 0, total, fuse_sc);
+         var at: usize = 0;
+-        var i: usize = 0;
+-        while (i < windows.len) {
+-            const l = x.lanes.getPtr(windows[i].stream).?;
+-            if (!l.sampled and windows[i].masks.len == 0) {
+-                const start = at;
+-                while (i < windows.len) : (i += 1) {
+-                    const wl = x.lanes.getPtr(windows[i].stream).?;
+-                    if (wl.sampled or windows[i].masks.len != 0) break;
+-                    at += wl.rows.items.len;
++        if (fuse_sc) {
++            @memset(x.greedy[ring..][0..total], true);
++            const v = c.vocab;
++            try x.k.round.argmaxSoftcap(x.s, x.m.s.logits, x.picks.ptr + ring * @sizeOf(Pick), total, v, v, x.m.w.config.final_logit_softcapping);
++        } else {
++            var i: usize = 0;
++            while (i < windows.len) {
++                const l = x.lanes.getPtr(windows[i].stream).?;
++                if (!l.sampled and windows[i].masks.len == 0) {
++                    const start = at;
++                    while (i < windows.len) : (i += 1) {
++                        const wl = x.lanes.getPtr(windows[i].stream).?;
++                        if (wl.sampled or windows[i].masks.len != 0) break;
++                        at += wl.rows.items.len;
++                    }
++                    const run = at - start;
++                    @memset(x.greedy[ring + start ..][0..run], true);
++                    const v = c.vocab;
++                    try x.k.round.argmax(x.s, x.m.s.logits + start * v * 2, x.picks.ptr + (ring + start) * @sizeOf(Pick), run, v, v);
++                } else {
++                    try x.drawRows(l, x.m.s.logits, at, l.rows.items.len, windows[i].positions[0], ring + at, i, windows[i].masks, at);
++                    at += l.rows.items.len;
++                    i += 1;
+                 }
+-                const run = at - start;
+-                @memset(x.greedy[ring + start ..][0..run], true);
+-                const v = c.vocab;
+-                try x.k.round.argmax(x.s, x.m.s.logits + start * v * 2, x.picks.ptr + (ring + start) * @sizeOf(Pick), run, v, v);
+-            } else {
+-                try x.drawRows(l, x.m.s.logits, at, l.rows.items.len, windows[i].positions[0], ring + at, i, windows[i].masks, at);
+-                at += l.rows.items.len;
+-                i += 1;
+             }
+         }
+         var got: [round_rows]u32 = undefined;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+index d1bbfd2b77..f423cdbab9 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+@@ -104,6 +104,9 @@ pub const Drafter = struct {
+     csegs: u64 = 0, // PrepSeg [layers * max_pieces]
+     part: u64 = 0, // qmmf slice partials
+     s_bufs: std.ArrayList(DeviceBuffer) = .empty,
++    h_vals_buf: ?cuda.HostBuffer = null,
++    h_ids_buf: ?cuda.HostBuffer = null,
++    h_hid_buf: ?cuda.HostBuffer = null,
+     h_vals: []f32 = &.{},
+     h_ids: []u32 = &.{},
+     h_hid: []u16 = &.{},
+@@ -338,9 +341,12 @@ pub const Drafter = struct {
+         self.hid = try self.allocS(max_n1 * cfg.sel_rank * 2);
+         self.tap_in = try self.allocS(absorb_rows * num_taps * cfg.hidden * 2);
+         self.fcx = try self.allocS(absorb_rows * cfg.hidden * 2);
+-        self.h_vals = try gpa.alloc(f32, max_n1 * cfg.sel_top_k);
+-        self.h_ids = try gpa.alloc(u32, max_n1 * cfg.sel_top_k);
+-        self.h_hid = try gpa.alloc(u16, max_n1 * cfg.sel_rank);
++        self.h_vals_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(f32));
++        self.h_ids_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(u32));
++        self.h_hid_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_rank * @sizeOf(u16));
++        self.h_vals = self.h_vals_buf.?.slice(f32);
++        self.h_ids = self.h_ids_buf.?.slice(u32);
++        self.h_hid = self.h_hid_buf.?.slice(u16);
+         self.hctx = try self.allocS(absorb_rows * cfg.hidden * 2);
+         self.k_abs = try self.allocS(absorb_rows * kv_w * 2);
+         self.v_abs = try self.allocS(absorb_rows * kv_w * 2);
+@@ -396,9 +402,9 @@ pub const Drafter = struct {
+         self.w_bufs.deinit(self.gpa);
+         if (self.pred_cb.len > 0) self.gpa.free(self.pred_cb);
+         if (self.succ_cb.len > 0) self.gpa.free(self.succ_cb);
+-        if (self.h_vals.len > 0) self.gpa.free(self.h_vals);
+-        if (self.h_ids.len > 0) self.gpa.free(self.h_ids);
+-        if (self.h_hid.len > 0) self.gpa.free(self.h_hid);
++        if (self.h_vals_buf) |*b| b.free();
++        if (self.h_ids_buf) |*b| b.free();
++        if (self.h_hid_buf) |*b| b.free();
+         self.dk.unload();
+         self.gpa.destroy(self);
+     }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+index 84ceb1c071..6fda348ec5 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+@@ -23,8 +23,8 @@ pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 =
+ pub const absorb_rows: usize = 512;
+ pub const max_pieces: usize = 64;
+ pub const windows: usize = 16;
+-/// Shared verify rows timed at load past the windows (a round of several streams), up to the model's round rows.
+-pub const shared_widths = [_]u32{ 24, 32, 48, 64, 96, 128, 192, 256 };
++/// Shared verify rows timed at load past the windows (including GEMM tile steps 17, 65, 129, 193).
++pub const shared_widths = [_]u32{ 17, 24, 32, 48, 64, 65, 96, 128, 129, 192, 193, 256 };
+ 
+ /// DFlash-2 draft config parsed from the assistant checkpoint config.json.
+ pub const DConfig = struct {
+@@ -280,10 +280,27 @@ pub fn selWalk(
+             const b = succ[@as(usize, id) * rank ..][0..rank];
+             var pair: f32 = 0;
+             var g: usize = 0;
+-            while (g < rank) : (g += 32) {
+-                var part: f32 = 0;
+-                for (ah[g..][0..32], b[g..][0..32]) |x, y| part += x * bfr.value(y);
+-                pair += part;
++            if (rank % 32 == 0) {
++                const V8f = @Vector(8, f32);
++                const V8u = @Vector(8, u32);
++                const V8h = @Vector(8, u16);
++                const sh16: @Vector(8, u5) = @splat(16);
++                while (g < rank) : (g += 32) {
++                    var acc: V8f = @splat(0);
++                    inline for (0..4) |k| {
++                        const ax: V8f = ah[g + k * 8 ..][0..8].*;
++                        const bh: V8h = b[g + k * 8 ..][0..8].*;
++                        const by: V8f = @bitCast(@as(V8u, bh) << sh16);
++                        acc = @mulAdd(V8f, ax, by, acc);
++                    }
++                    pair += @reduce(.Add, acc);
++                }
++            } else {
++                while (g < rank) : (g += 32) {
++                    var part: f32 = 0;
++                    for (ah[g..][0..32], b[g..][0..32]) |x, y| part += x * bfr.value(y);
++                    pair += part;
++                }
+             }
+             const s = values[e * top + cand_i] + pair;
+             scores[cand_i] = s;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+index e3f43b8759..880dbbb923 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+@@ -250,10 +250,10 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
+     const vals = self.h_vals;
+     const ids = self.h_ids;
+     const hid = self.h_hid;
++    try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(vals[0 .. n1 * 16].ptr, self.vals, n1 * 16 * 4, self.s.handle), "cuMemcpyDtoHAsync");
++    try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(ids[0 .. n1 * 16].ptr, self.top_ids, n1 * 16 * 4, self.s.handle), "cuMemcpyDtoHAsync");
++    try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2, self.s.handle), "cuMemcpyDtoHAsync");
+     try self.s.synchronize();
+-    try self.d.check(self.d.api.cuMemcpyDtoH_v2(vals[0 .. n1 * 16].ptr, self.vals, n1 * 16 * 4), "cuMemcpyDtoH");
+-    try self.d.check(self.d.api.cuMemcpyDtoH_v2(ids[0 .. n1 * 16].ptr, self.top_ids, n1 * 16 * 4), "cuMemcpyDtoH");
+-    try self.d.check(self.d.api.cuMemcpyDtoH_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2), "cuMemcpyDtoH");
+ 
+     for (items, ls[0..S], 0..) |it, l, j| {
+         const off = j * draft_depth;
+@@ -482,13 +482,15 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
+     const one = [_]*Lane{l};
+     const p = [_]u32{0};
+     const a = [_]u64{0};
+-    var block_ms: f64 = 0;
+-    for (0..3) |run| {
++    var block_ms_samples: [3]f64 = undefined;
++    for (0..4) |run| {
+         const t0 = nowNs(self.io);
+         try runBlock(self, &one, &p, &a);
+         try self.s.synchronize();
+-        if (run == 2) block_ms = msSince(self.io, t0);
++        if (run > 0) block_ms_samples[run - 1] = msSince(self.io, t0);
+     }
++    std.mem.sort(f64, &block_ms_samples, {}, std.sort.asc(f64));
++    const block_ms = block_ms_samples[1];
+     // The block's graph at every stream count, so no round waits for a capture
+     const same: [max_batch]*Lane = @splat(l);
+     const none: [max_batch]u32 = @splat(0);
+@@ -546,8 +548,9 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
+         cost.* = .{ .width = w, .ms = ms[1] };
+     }
+     self.n_shared = dc.shared_widths.len;
+-    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 24/32/48/64/96/128/192/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
+-        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms, self.shared[6].ms, self.shared[7].ms,
++    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 17/24/32/48/64/65/96/128/129/192/193/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
++        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms,
++        self.shared[6].ms, self.shared[7].ms, self.shared[8].ms, self.shared[9].ms, self.shared[10].ms, self.shared[11].ms,
+     });
+     std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
+         self.costs[0].ms, self.costs[windows - 1].ms, block_ms, self.step_ms,
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index aa3b7f58bf..bf006a1359 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -298,6 +298,10 @@ fn scatterTaps(m: *const Model, s: Stream, ch: Chain) !void {
+ 
+ /// Prompts or decode chains; bf16 logits of rows [head0, head0 + heads), or of each of several prompts' last row.
+ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
++    return forwardEx(m, k, s, chains, prompt, head0, heads, false);
++}
++
++pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize, skip_softcap: bool) !void {
+     var rows: usize = 0;
+     for (chains) |ch| {
+         if (ch.tokens.len == 0 or ch.slot >= m.slots or ch.p0 + ch.tokens.len > m.context) return error.BadChain;
+@@ -312,17 +316,17 @@ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Cha
+     try uploadMeta(m, s, chains, rows);
+ 
+     // Single-chain decode/verify (rows 1..16): replay slot-independent CUDA graph.
+-    const use_graph = !prompt and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
++    const use_graph = !prompt and !skip_softcap and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
+     if (use_graph) {
+         const ch = chains[0];
+         try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.cur_pt, m.tableOf(ch.slot), m.perSlot() * 4, s.handle), "cuMemcpyDtoDAsync");
+         if (m.graphs[rows] == null or m.graph_taps != m.n_taps) {
+             if (m.graph_taps != m.n_taps) m.clearGraphs();
+             // Warm up once before capturing
+-            try forwardBody(m, k, s, chains, rows, false, 0, rows, true);
++            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false);
+             try s.synchronize();
+             try cuda.graph.beginCapture(s, .thread_local);
+-            forwardBody(m, k, s, chains, rows, false, 0, rows, true) catch |err| {
++            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false) catch |err| {
+                 if (cuda.graph.endCapture(s)) |g| {
+                     var gg = g;
+                     gg.deinit();
+@@ -342,10 +346,10 @@ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Cha
+         return;
+     }
+ 
+-    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false);
++    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false, skip_softcap);
+ }
+ 
+-fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool) !void {
++fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool, skip_softcap: bool) !void {
+     const p: Pass = .{ .m = m, .k = k, .s = s, .chains = chains, .rows = rows, .prompt = prompt, .graphed = graphed };
+     const x = m.s;
+     const w = m.w;
+@@ -476,9 +480,16 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+             }
+         }
+ 
+-        // Elementwise sigmoid attention gate (decode only when fused) + o_proj + post-attention RMSNorm
+-        if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+-        try p.attnProject(l.o, false, x.y, x.o, rows);
++        // Elementwise sigmoid attention gate + o_proj (per-head 128-col two-term W4A4 on layers > 0; L0 stays W4A16)
++        const use_o_head2 = li > 0 and k.attn4 == .qg and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
++        if (use_o_head2) {
++            const o_in = if (ag == null) x.att else x.y;
++            const o_gate: u64 = if (ag == null) at[3] else 0;
++            try k.w4a4.?.oHead2(s, o_in, o_gate, ld[3], l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, rows);
++        } else {
++            if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
++            try p.attnProject(l.o, false, x.y, x.o, rows);
++        }
+         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
+         const two = if (k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+         if (two != null) {
+@@ -546,5 +557,5 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+     } else {
+         try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
+     }
+-    try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
++    if (!skip_softcap) try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
+ }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index f5f2201372..bcddf9d939 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -284,8 +284,8 @@ pub const Attn4 = enum(u32) {
+ 
+ test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
+     const W = W4a4;
+-    const got = [_]u32{ W.smem, W.smem_narrow, W.smem_p1, W.smem_p1_swi, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem_decode };
+-    try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 36928, 55344, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 55344 }, &got);
++    const got = [_]u32{ W.smem, W.smem_narrow, W.smem_p1, W.smem_p1_swi, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem2_h64s3, W.smem2_h64s4, W.smem2_h128n192, W.smem_decode };
++    try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 36928, 55344, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 27696, 36928, 48432, 55344 }, &got);
+     try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);
+     try std.testing.expectEqual(@as(usize, 304), @sizeOf(AttnSegs));
+     try std.testing.expectEqual(@as(u32, 32768), pattn_smem);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/model.zig b/zig/src/families/muse_glimmer/cuda_q/model.zig
+index edf58f609f..8eda53f4a1 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/model.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/model.zig
+@@ -408,6 +408,7 @@ pub fn inverseFrequencies(theta: f64) [c.head_dim / 2]f32 {
+ }
+ 
+ pub const forward = @import("forward.zig").forward;
++pub const forwardEx = @import("forward.zig").forwardEx;
+ 
+ test "model sizes: 13 full layers (6.5 MiB bf16 / 3.35 MiB i8_wht page), 39 sliding layers (245.4 MB rings)" {
+     try std.testing.expectEqual(@as(usize, 13), full_layers);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/w4a4.zig b/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
+index 43e8311ed3..2bf8e9c6a3 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
+@@ -42,6 +42,11 @@ pub const W4a4 = struct {
+     gemm2_swiglu_d256: Function,
+     gemm2_d16: Function,
+     gemm2_d64: Function,
++    gemm2_d64w: Function,
++    gate_quant2_head128: Function,
++    gemm2_head128_s3: Function,
++    gemm2_head128_s4: Function,
++    gemm2_head128_n192: Function,
+     add_rms_quant2: Function,
+     rms_add_rms_quant2: Function,
+ 
+@@ -77,6 +82,9 @@ pub const W4a4 = struct {
+     pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
+     pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
+     pub const smem2_d64n: u32 = shared2BM(64, 4, 1, 1);
++    pub const smem2_h64s3: u32 = shared2BM(64, 3, 1, 2);
++    pub const smem2_h64s4: u32 = shared2BM(64, 4, 1, 2);
++    pub const smem2_h128n192: u32 = shared2BM(128, 3, 1, 3);
+     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
+     pub const smem_decode: u32 = shared(3, 2);
+ 
+@@ -108,6 +116,11 @@ pub const W4a4 = struct {
+             .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
+             .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
+             .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
++            .gemm2_d64w = try mod.function("tf_mg4_gemm2_d64w"),
++            .gate_quant2_head128 = try mod.function("tf_mg4_gate_quant2_head128"),
++            .gemm2_head128_s3 = try mod.function("tf_mg4_gemm2_head128_s3"),
++            .gemm2_head128_s4 = try mod.function("tf_mg4_gemm2_head128_s4"),
++            .gemm2_head128_n192 = try mod.function("tf_mg4_gemm2_head128_n192"),
+             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
+             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+         };
+@@ -127,6 +140,10 @@ pub const W4a4 = struct {
+         try q.gemm2_swiglu_d256.allowDynamicShared(smem2_d256);
+         try q.gemm2_d16.allowDynamicShared(smem2_d16n);
+         try q.gemm2_d64.allowDynamicShared(smem2_d64n);
++        try q.gemm2_d64w.allowDynamicShared(smem2_d64);
++        try q.gemm2_head128_s3.allowDynamicShared(smem2_h64s3);
++        try q.gemm2_head128_s4.allowDynamicShared(smem2_h64s4);
++        try q.gemm2_head128_n192.allowDynamicShared(smem2_h128n192);
+         return q;
+     }
+ 
+@@ -140,6 +157,35 @@ pub const W4a4 = struct {
+     /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
+     pub fn eligible2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0; }
+ 
++    /// Whether `w` takes per-head (128-col) two-term rows (o_proj): NVFP4, 128-input heads, 64-feature tiles.
++    pub fn eligibleHead2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 128 == 0 and w.n % 64 == 0; }
++
++    /// Fused output gate (when gate != 0) + per-head 128-col two-term W4A4 o_proj; bit-exact across row counts.
++    pub fn oHead2(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, rows: usize) !void {
++        if (rows == 0) return;
++        const pdl = rows <= 256;
++        var qa: Args = .{};
++        qa.add(att);
++        qa.add(gate);
++        qa.add(int(gate_ld));
++        qa.add(int(w.k));
++        for ([_]u64{ codes, sf, inv_head }) |v| qa.add(v);
++        const head_blocks = (w.k / 128 + 7) / 8;
++        try goDep(q.gate_quant2_head128, s, .{ rows, head_blocks, 1 }, 256, 0, &qa, pdl);
++        const use_n192 = rows > 64 and rows <= 128;
++        const bm_t: usize = if (use_n192) 128 else 64;
++        const bn_t: usize = if (use_n192) 192 else 128;
++        const rows_t = (rows + bm_t - 1) / bm_t;
++        var ga: Args = .{};
++        for ([_]u64{ codes, sf, inv_head, w.codes, w.scales }) |v| ga.add(v);
++        ga.add(w.scale);
++        ga.add(out);
++        for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| ga.add(int(v));
++        const f = if (rows <= 64) q.gemm2_head128_s3 else if (use_n192) q.gemm2_head128_n192 else q.gemm2_head128_s4;
++        const sm = if (rows <= 64) smem2_h64s3 else if (use_n192) smem2_h128n192 else smem2_h64s4;
++        try goDep(f, s, .{ rows_t * ((w.n + bn_t - 1) / bn_t), 1, 1 }, threads, sm, &ga, pdl);
++    }
++
+     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
+     pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+         var a: Args = .{};
+@@ -164,6 +210,8 @@ pub const W4a4 = struct {
+             try productTile(s, q.gemm2_d64, 64, 128, smem2_d64n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+         } else if (rows <= 128 and w.n <= 16384) {
+             try productTile(s, q.gemm2_narrow, bm, threads, smem2_narrow, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
++        } else if (rows <= 192 and w.n <= 16384) {
++            try productTile(s, q.gemm2_d64w, 64, threads, smem2_d64, 128, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+         } else {
+             const b: usize = if (w.k > 8192) 4 else band;
+             try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);

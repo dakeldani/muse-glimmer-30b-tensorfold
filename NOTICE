@@ -1,0 +1,34 @@
+muse-glimmer-1.5-30b-tensorfold
+Copyright 2026 Jay Leaton
+
+This repository's recipe manifests, scripts, tests, patches, and documentation
+are licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Model and Software Notices
+================================================================================
+
+1. Muse-Glimmer-1.5-30B-NVFP4 and Muse-Glimmer-1.5-30B-NVFP4-assistant
+   Source: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4
+           https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+   License: Apache License, Version 2.0, subject to the Muse Glimmer Usage
+   Policy (see MODEL_LICENSE.md).
+
+2. TensorFold Inference Engine
+   Source: https://github.com/ashhart/TensorFold
+   License: Apache License, Version 2.0
+   The release-v1 patch series builds on upstream TensorFold commit
+   c7c270d1652f30851310bdcef40ce1abda8afd3b and includes initial CUDA
+   muse_glimmer family scaffolding authored by Christopher Swenor (PR #10478,
+   Apache-2.0).
+
+3. tensorfold-recipe-kit
+   Source: https://github.com/jayleaton/tensorfold-recipe-kit
+   License: Apache License, Version 2.0
+   Pinned externally via [kit] rev in recipes/muse-glimmer-nvfp4/recipe.toml
+   (never vendored).
+
+4. xgrammar (Optional Constrained-Decoding Addon)
+   Source: https://github.com/mlc-ai/xgrammar
+   Pinned tag: v0.2.8 (commit 97787376faee5ed8466cfad57c99855e4ce2f6aa)
+   License: Apache License, Version 2.0

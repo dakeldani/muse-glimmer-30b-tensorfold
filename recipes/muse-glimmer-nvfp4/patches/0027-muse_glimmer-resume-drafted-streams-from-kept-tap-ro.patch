@@ -1,0 +1,194 @@
+From 8f2596a7f72a31ea9a7cb7172210546ab62866a4 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 08:45:45 +0700
+Subject: [PATCH 027/146] muse_glimmer: resume drafted streams from kept tap
+ rows, not a re-run
+
+A drafted resume re-ran the restored prompt rows the DFlash-2 drafter reads
+(its window plus a block) on the target, and those resumed replies no longer
+matched a cache-off server's, greedy or sampled. A prompt-cache state now
+also keeps those tapped rows, so a resume restores them and the drafter
+absorbs them as a fresh pass would; the target re-runs nothing. The disk
+key carries a tapped row's bytes, so states of the old layout miss.
+---
+ .../families/muse_glimmer/cuda_q/backend.zig  | 15 ++++-----
+ zig/src/families/muse_glimmer/cuda_q/disk.zig | 14 +++++---
+ .../families/muse_glimmer/cuda_q/native.zig   |  2 +-
+ zig/src/families/muse_glimmer/cuda_q/snap.zig | 33 ++++++++++++++++---
+ 4 files changed, 45 insertions(+), 19 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/backend.zig b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+index 95eb38dbc4..b9493e3a6f 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/backend.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+@@ -203,6 +203,7 @@ pub const Backend = struct {
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         try snap.restore(x.m, x.s, l.slot, k);
+         l.len = k.at;
++        l.hi = k.at;
+     }
+ 
+     pub fn dropState(x: *Backend, k: *snap.Saved) void {
+@@ -320,7 +321,7 @@ pub const Backend = struct {
+         l.spans = &.{};
+     }
+ 
+-    fn resumeAt(x: *Backend, s: *Stream, l: *const Lane, len: usize) usize {
++    fn resumeAt(x: *Backend, s: *Stream, l: *Lane, len: usize) usize {
+         const saved = s.reuse.saved orelse return 0;
+         const k: *const snap.Saved = @ptrCast(@alignCast(saved));
+         if (k.at != s.reuse.at or k.at == 0 or k.at >= len) {
+@@ -332,13 +333,11 @@ pub const Backend = struct {
+             return 0;
+         };
+         s.cached = k.at;
+-        // The drafter keeps no taps in the prompt cache: re-run the restored rows it reads (window plus a block).
+-        if (s.drafts) {
+-            const from = (len - 1) -| (c.sliding_window + 16);
+-            if (from < k.at) {
+-                s.rebuilt = @intCast(from);
+-                return from;
+-            }
++        l.hi = k.at;
++        // The state kept the tapped rows the DFlash-2 drafter reads (window plus a block); it absorbs them from there.
++        if (s.drafts and x.m.n_taps > 0) {
++            const from = @max((len - 1) -| (c.sliding_window + 16), k.at - snap.taps(k.at));
++            if (from < k.at) s.rebuilt = @intCast(from);
+         }
+         return k.at;
+     }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/disk.zig b/zig/src/families/muse_glimmer/cuda_q/disk.zig
+index 7f66053cb1..98d8178ea4 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/disk.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/disk.zig
+@@ -13,11 +13,13 @@ pub const Target = be.Backend;
+ pub const State = snap.Saved;
+ pub const probe_seed: u64 = 0x6d67;
+ 
+-/// As snap.each lays them: each sliding layer's ring tail K then V, then each full layer's rows from 0, K then V.
++/// As snap.each lays them: sliding ring tails K then V, full layers' rows from 0 K then V, then any tapped rows.
+ pub fn parts(t: *const Target, at: u32, out: anytype, a: Allocator) !void {
+     const row: u64 = t.m.w.kv_width * 2;
+     for (0..2 * mdl.sliding_layers) |_| try out.append(a, .{ .bytes = snap.tail(at) * row });
+     for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * row, .row = @intCast(row) });
++    const tb = t.m.tapRowBytes();
++    if (tb > 0) try out.append(a, .{ .bytes = snap.taps(at) * tb });
+ }
+ 
+ pub fn buffers(st: *const State) [2]?cuda.DeviceBuffer {
+@@ -44,9 +46,9 @@ pub fn drop(t: *Target, st: *State) void {
+     t.dropState(st);
+ }
+ 
+-/// The KV form past what the probe shows: the layer split, a row, the sliding window and the page.
+-pub fn facts(t: *const Target) [5]u64 {
+-    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page };
++/// The KV form past what the probe shows: the layer split, a row, the sliding window, the page and a tapped row.
++pub fn facts(t: *const Target) [6]u64 {
++    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page, t.m.tapRowBytes() };
+ }
+ 
+ const testing = std.testing;
+@@ -73,6 +75,8 @@ test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to
+     m.rings = 1 << 40;
+     m.ids = &ids;
+     m.caps = &caps;
++    m.n_taps = 0;
++    m.tap_buf = null;
+     var t: Target = undefined;
+     t.m = &m;
+     for ([_]u32{ 1, 511, 512, 2047, 2048, 3000, 4000 }) |at| {
+@@ -87,6 +91,6 @@ test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to
+             off += p.bytes;
+             try testing.expect(std.mem.indexOfScalar(u64, ends.items, off) != null); // a part ends where a run does
+         }
+-        try testing.expectEqual(snap.bytesFor(at, w.kv_width), off);
++        try testing.expectEqual(snap.bytesOf(&m, at), off);
+     }
+ }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/native.zig b/zig/src/families/muse_glimmer/cuda_q/native.zig
+index 59274ef2cb..9a86cc937b 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/native.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/native.zig
+@@ -118,7 +118,7 @@ pub fn ledgerPool(p: *anyopaque) ?*kv.Pool {
+ 
+ pub fn snap_bytes(p: *anyopaque, at: u32) u64 {
+     const t: *const be.Backend = @ptrCast(@alignCast(p));
+-    return snap.bytesFor(at, t.m.w.kv_width);
++    return snap.bytesOf(t.m, at);
+ }
+ 
+ pub fn snap_save(p: *anyopaque, owner: ?*anyopaque, at: u32) !*anyopaque {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/snap.zig b/zig/src/families/muse_glimmer/cuda_q/snap.zig
+index a81506b3aa..9366d16db1 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/snap.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/snap.zig
+@@ -1,4 +1,4 @@
+-//! Muse Glimmer 1.5 prompt-cache states: sliding-window rings + full-attention paged KV up to position `at`.
++//! Muse Glimmer 1.5 prompt-cache states: sliding-window rings, full-attention paged KV and tapped rows up to `at`.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const c = @import("config.zig");
+@@ -14,15 +14,25 @@ pub fn tail(at: usize) usize {
+     return @min(at, c.sliding_window - 1);
+ }
+ 
+-pub fn bytesFor(at: usize, kv_w: usize) u64 {
++/// Tapped rows a state keeps: those below `at` the drafter's window plus a block reads.
++pub fn taps(at: usize) usize {
++    return @min(at, c.sliding_window + 16);
++}
++
++/// A state's bytes; `tap_b` is a tapped row's (0 without a drafter).
++pub fn bytesFor(at: usize, kv_w: usize, tap_b: usize) u64 {
+     const rb: u64 = kv_w * 2;
+     const sliding_b: u64 = @as(u64, mdl.sliding_layers) * 2 * tail(at) * rb;
+     const full_b: u64 = @as(u64, mdl.full_layers) * 2 * at * rb;
+-    return sliding_b + full_b;
++    return sliding_b + full_b + @as(u64, taps(at)) * tap_b;
+ }
+ 
+ pub fn bytes(at: usize) u64 {
+-    return bytesFor(at, mdl.kv_width);
++    return bytesFor(at, mdl.kv_width, 0);
++}
++
++pub fn bytesOf(m: *const mdl.Model, at: usize) u64 {
++    return bytesFor(at, m.w.kv_width, m.tapRowBytes());
+ }
+ 
+ pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
+@@ -62,6 +72,18 @@ pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime
+             }
+         }
+     }
++    // 3. Tapped rows: the last taps(at) positions of the slot's tap ring
++    const tb = m.tapRowBytes();
++    if (tb == 0) return;
++    const base = m.tapRing(slot) orelse return error.NoTaps;
++    var p = at - taps(at);
++    while (p < at) {
++        const row = p % mdl.tap_rows;
++        const run = @min(at - p, mdl.tap_rows - row);
++        try f(ctx, base + row * tb, off, run * tb);
++        off += run * tb;
++        p += run;
++    }
+ }
+ 
+ const Copy = struct { d: *const cuda.Driver, s: cuda.Stream, buf: u64, out: bool };
+@@ -82,7 +104,7 @@ pub fn save(gpa: std.mem.Allocator, m: *const mdl.Model, s: cuda.Stream, slot: u
+ 
+ /// An empty state at `at`, for the disk store to fill before it restores.
+ pub fn blank(gpa: std.mem.Allocator, m: *const mdl.Model, at: u32) !*Saved {
+-    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(@as(usize, @intCast(bytesFor(at, m.w.kv_width))), 256));
++    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(@as(usize, @intCast(bytesOf(m, at))), 256));
+     errdefer buf.free();
+     const saved = try gpa.create(Saved);
+     saved.* = .{ .at = at, .buf = buf };
+@@ -103,4 +125,5 @@ pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
+ test "snapshot byte size matches run total" {
+     const at: usize = 2500;
+     try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2 * 2500 * 512), bytes(at));
++    try std.testing.expectEqual(bytes(at) + 2064 * 66560, bytesFor(at, mdl.kv_width, 66560));
+ }

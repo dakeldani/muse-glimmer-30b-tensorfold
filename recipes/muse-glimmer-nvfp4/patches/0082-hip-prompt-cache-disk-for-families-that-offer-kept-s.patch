@@ -1,0 +1,417 @@
+From b76acf44286f7d5ae37cd060655529f99685942e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:35:21 +0700
+Subject: [PATCH 082/146] hip: --prompt-cache-disk for families that offer kept
+ states; muse_glimmer does
+
+A HIP family offers its kept states' image, KV form, save and drop; the host then
+attaches the shared disk store under an identity of this binary, the checkpoint,
+its prompt files, the drafter, the chip, the form and a probe state's hash.
+Muse Glimmer's image is its position, then snap.zig's pages: a global layer's
+whole pages are rows of 64 positions, the sliding pages the state's own.
+---
+ zig/src/families/muse_glimmer/hip/disk.zig   |  78 +++++++++++++
+ zig/src/families/muse_glimmer/hip/hip.zig    |   2 +
+ zig/src/families/muse_glimmer/hip/lanes.zig  |  43 ++++++-
+ zig/src/families/muse_glimmer/hip/native.zig |   1 +
+ zig/src/families/muse_glimmer/hip/snap.zig   |   9 +-
+ zig/src/hip_serve/offer.zig                  |  16 ++-
+ zig/src/hip_serve/serve.zig                  |   1 +
+ zig/src/native/hip.zig                       |   2 +-
+ zig/src/native/hip_disk.zig                  | 116 +++++++++++++++++++
+ 9 files changed, 264 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/families/muse_glimmer/hip/disk.zig
+ create mode 100644 zig/src/native/hip_disk.zig
+
+diff --git a/zig/src/families/muse_glimmer/hip/disk.zig b/zig/src/families/muse_glimmer/hip/disk.zig
+new file mode 100644
+index 0000000000..c94bbe115e
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/disk.zig
+@@ -0,0 +1,78 @@
++//! Muse Glimmer's kept states as disk images (--prompt-cache-disk): its position, then snap.zig's pages in order.
++const std = @import("std");
++const hip = @import("hip");
++const api = @import("engine_api");
++const c = @import("muse_glimmer_config");
++const kv = @import("kv.zig");
++const snap = @import("snap.zig");
++
++const rows = api.prompt_cache.rows;
++const Part = rows.image.Part;
++const Range = rows.image.Range;
++const Saved = api.prompt_cache.Saved;
++const Allocator = std.mem.Allocator;
++
++/// The words before the pages: the state's position.
++pub const Words = extern struct { at: u64, pad: u64 = 0 };
++pub const words = @sizeOf(Words);
++
++/// As snap.each lays them out: each layer's four planes; a global plane's whole pages are rows of 64 positions.
++pub fn parts(at: u32, out: *std.ArrayList(Part), a: Allocator) !void {
++    try out.append(a, .{ .bytes = words });
++    for (0..c.layers) |li| {
++        const kind = kv.kindOf(li);
++        const n = snap.span(kind, at).n;
++        if (n == 0) continue;
++        const part: Part = if (kind == .full) .{ .bytes = n * snap.plane_page, .row = snap.plane_page, .per = hip.mg_attention.page } else .{ .bytes = n * snap.plane_page };
++        for (0..snap.planes) |_| try out.append(a, part);
++    }
++}
++
++/// What the disk image reads beyond its bytes: the layer split, a plane page, the sliding window and the page.
++pub fn facts() [5]u64 {
++    return .{ c.slidingLayers(), c.fullLayers(), snap.plane_page, c.sliding_window, hip.mg_attention.page };
++}
++
++/// Copies between the image's `ranges` and `host` (back to back): out of the state, or into it.
++pub fn copy(stream: hip.Stream, st: *snap.Saved, ranges: []const Range, host: []u8, out: bool) !void {
++    try stream.synchronize();
++    var w: Words = .{ .at = st.at };
++    var o: usize = 0;
++    for (ranges) |g| {
++        var off: usize = @intCast(g.off);
++        var len: usize = @intCast(g.len);
++        if (off + len > words + snap.bytes(st.at)) return error.BadKeptRange;
++        if (off < words) {
++            const n = @min(len, words - off);
++            const bytes = std.mem.asBytes(&w)[off..][0..n];
++            if (out) @memcpy(host[o..][0..n], bytes) else @memcpy(bytes, host[o..][0..n]);
++            o += n;
++            off += n;
++            len -= n;
++        }
++        if (len == 0) continue;
++        if (out) try st.buf.download(off - words, host[o..][0..len]) else try st.buf.upload(off - words, host[o..][0..len]);
++        o += len;
++    }
++    if (!out and w.at != st.at) return error.KeptWordsDiffer;
++}
++
++test "muse_glimmer hip disk: the parts sum to the state's bytes and only global pages are rows" {
++    const a = std.testing.allocator;
++    for ([_]u32{ 1, 63, 64, 2047, 2048, 2049, 5000, 32768 }) |at| {
++        var list: std.ArrayList(Part) = .empty;
++        defer list.deinit(a);
++        try parts(at, &list, a);
++        var sum: u64 = 0;
++        var row_bytes: u64 = 0;
++        for (list.items) |p| {
++            sum += p.bytes;
++            if (p.row != 0) {
++                try std.testing.expectEqual(@as(u64, 0), p.bytes % p.row);
++                row_bytes += p.bytes;
++            }
++        }
++        try std.testing.expectEqual(words + snap.bytes(at), sum);
++        try std.testing.expectEqual(@as(u64, c.fullLayers() * snap.planes) * snap.span(.full, at).n * snap.plane_page, row_bytes);
++    }
++}
+diff --git a/zig/src/families/muse_glimmer/hip/hip.zig b/zig/src/families/muse_glimmer/hip/hip.zig
+index 593f4abc1c..8f431bdb68 100644
+--- a/zig/src/families/muse_glimmer/hip/hip.zig
++++ b/zig/src/families/muse_glimmer/hip/hip.zig
+@@ -3,6 +3,7 @@ pub const config = @import("muse_glimmer_config");
+ pub const ops = @import("ops.zig");
+ pub const kv = @import("kv.zig");
+ pub const snap = @import("snap.zig");
++pub const disk = @import("disk.zig");
+ pub const weights = @import("weights.zig");
+ pub const engine = @import("engine.zig");
+ pub const lanes = @import("lanes.zig");
+@@ -12,6 +13,7 @@ test {
+     _ = ops;
+     _ = kv;
+     _ = snap;
++    _ = disk;
+     _ = weights;
+     _ = engine;
+     _ = native;
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index fe17961a4e..1891490a51 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -7,6 +7,7 @@ const vision = @import("muse_glimmer_hip_vision");
+ const hip = @import("hip");
+ const pc = @import("engine_api").prompt_cache;
+ const snap = @import("snap.zig");
++const disk = @import("disk.zig");
+ 
+ const Engine = eng.Engine;
+ const glue = serve.backend;
+@@ -68,7 +69,9 @@ pub const Hip = struct {
+     pub fn deinit(h: *Hip) void {
+         var it = h.streams.map.valueIterator();
+         while (it.next()) |lane| h.release(lane.*);
++        const rows = h.store.disk;
+         h.store.deinit();
++        if (rows) |r| r.deinit();
+         h.streams.deinit();
+         h.tp.deinit();
+         h.gpa.free(h.taken);
+@@ -248,7 +251,45 @@ pub const Hip = struct {
+         snap.drop(of(ptr).gpa, @ptrCast(@alignCast(saved)));
+     }
+ 
+-    const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop };
++    const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop, .rows = &image };
++
++    /// The states' disk image (disk.zig), copied on the engine's stream.
++    pub const image: pc.rows.Image = .{ .parts = imageParts, .gather = imageGather, .blank = imageBlank, .scatter = imageScatter };
++
++    fn imageParts(_: *anyopaque, at: u32, out: *std.ArrayList(pc.rows.image.Part), a: std.mem.Allocator) anyerror!void {
++        try disk.parts(at, out, a);
++    }
++
++    fn imageCopy(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, host: []u8, out: bool) !void {
++        const h = of(ptr);
++        glue.bind(&h.e.ctx);
++        try disk.copy(h.e.stream, @ptrCast(@alignCast(saved)), ranges, host, out);
++    }
++
++    fn imageGather(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, out: []u8) anyerror!void {
++        try imageCopy(ptr, saved, ranges, out, true);
++    }
++
++    fn imageScatter(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, in: []const u8) anyerror!void {
++        try imageCopy(ptr, saved, ranges, @constCast(in), false);
++    }
++
++    fn imageBlank(ptr: *anyopaque, at: u32) anyerror!pc.Saved {
++        const h = of(ptr);
++        glue.bind(&h.e.ctx);
++        return @ptrCast(try snap.blank(h.gpa, &h.e.driver, at));
++    }
++
++    const disk_facts = disk.facts();
++
++    /// The disk tier's view of the cache (--prompt-cache-disk).
++    pub fn kept(h: *Hip) serve.Kept {
++        return .{ .ctx = h, .image = &image, .facts = &disk_facts, .longest = @intCast(h.e.window), .save = keptSave, .drop = snapDrop };
++    }
++
++    fn keptSave(ptr: *anyopaque, s: *lanes.Stream, at: u32) anyerror!pc.Saved {
++        return snapSave(ptr, s, at);
++    }
+ 
+     pub fn keepRows(_: *Hip, lane: *Lane, rows: usize) !void {
+         const pending = lane.pending orelse return error.NoPendingRows;
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 137555bc18..3017a4e626 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -99,6 +99,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+     return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{
+         .vision = offered,
+         .cache = if (e.cache_bytes > 0) &h.store else null,
++        .kept = if (e.cache_bytes > 0) h.kept() else null,
+         .cache_capacity = .{ .budget_bytes = e.cache_bytes, .minimum_state_bytes = @import("snap.zig").bytes(1) },
+     } };
+ }
+diff --git a/zig/src/families/muse_glimmer/hip/snap.zig b/zig/src/families/muse_glimmer/hip/snap.zig
+index f29e1b025d..d1d7906d7b 100644
+--- a/zig/src/families/muse_glimmer/hip/snap.zig
++++ b/zig/src/families/muse_glimmer/hip/snap.zig
+@@ -95,9 +95,16 @@ fn copyOne(d: Device, cp: Copy) anyerror!void {
+ 
+ /// A new state holding slot `slot`'s pages at `at`, copied on `stream` (in order before the slot's next chunk).
+ pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k: *const kv.Kv, slot: usize, at: u32) !*Saved {
++    const saved = try blank(gpa, r, at);
++    errdefer drop(gpa, saved);
++    try each(k, slot, at, Device{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
++    return saved;
++}
++
++/// An empty state at `at`, for the disk tier to fill before it restores.
++pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32) !*Saved {
+     var buf = try hip.DeviceBuffer.alloc(r, @max(bytes(at), 256));
+     errdefer buf.free();
+-    try each(k, slot, at, Device{ .buf = buf, .way = .save, .stream = stream, .pools = k }, copyOne);
+     const saved = try gpa.create(Saved);
+     saved.* = .{ .at = at, .buf = buf };
+     return saved;
+diff --git a/zig/src/hip_serve/offer.zig b/zig/src/hip_serve/offer.zig
+index 1793c6eaa1..f988c5729c 100644
+--- a/zig/src/hip_serve/offer.zig
++++ b/zig/src/hip_serve/offer.zig
+@@ -23,6 +23,8 @@ pub const Offer = struct {
+     /// The family's own store; null whenever its cache is off (no budget or no slots).
+     cache: ?*api.prompt_cache.Store = null,
+     cache_capacity: ?api.PromptCacheCapacity = null,
++    /// --prompt-cache-disk: the cache's states as images on disk (null: the RAM tier alone).
++    kept: ?Kept = null,
+     warm_turns: bool = false,
+     /// The family's frame word for an image prompt, in its cache key (LaneHost.frame_key).
+     frame_key: ?*const fn (images: []const api.Image) u32 = null,
+@@ -34,11 +36,23 @@ pub const Offer = struct {
+     policy: ?[]const u8 = null,
+ };
+ 
++/// What the disk tier asks of a family: its states' image (also its store's `rows`), their form, a save and drop.
++pub const Kept = struct {
++    ctx: *anyopaque,
++    image: *const api.prompt_cache.rows.Image,
++    /// The KV form past what the probe shows, bound into the disk identity.
++    facts: []const u64,
++    /// The served window: a whole state at it is what the store's permit takes.
++    longest: u32,
++    save: *const fn (ctx: *anyopaque, s: *lanes.Stream, at: u32) anyerror!api.prompt_cache.Saved,
++    drop: *const fn (ctx: *anyopaque, saved: api.prompt_cache.Saved) void,
++};
++
+ test "an empty offer is text only with the host's defaults" {
+     const std = @import("std");
+     const o: Offer = .{};
+     try std.testing.expect(o.text_generation and o.embeddings == null and !o.decides and o.rerank == null and o.readouts == null and o.window == null);
+     try std.testing.expect(o.vision == null and o.cache == null and o.cache_capacity == null and !o.warm_turns);
+     try std.testing.expect(o.frame_key == null and o.thinking_budget == null and o.on_thread == null and o.policy == null);
+-    try std.testing.expect(o.ocr == null);
++    try std.testing.expect(o.ocr == null and o.kept == null);
+ }
+diff --git a/zig/src/hip_serve/serve.zig b/zig/src/hip_serve/serve.zig
+index 3456238881..479f5a9cc1 100644
+--- a/zig/src/hip_serve/serve.zig
++++ b/zig/src/hip_serve/serve.zig
+@@ -9,6 +9,7 @@ pub const backend = @import("backend.zig");
+ pub const costs = @import("costs.zig");
+ pub const Options = @import("options.zig").Options;
+ pub const Offer = @import("offer.zig").Offer;
++pub const Kept = @import("offer.zig").Kept;
+ pub const vision = @import("vision.zig");
+ pub const cancel = @import("cancel.zig");
+ pub const draft_config = @import("draft/config.zig");
+diff --git a/zig/src/native/hip.zig b/zig/src/native/hip.zig
+index 6cb8ae709b..3bf709fe71 100644
+--- a/zig/src/native/hip.zig
++++ b/zig/src/native/hip.zig
+@@ -343,7 +343,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+         .warm_turns = offer.warm_turns,
+         .thinking_budget = offer.thinking_budget orelse true,
+     });
+-    h.host.cache = offer.cache;
++    h.host.cache = try @import("hip_disk.zig").attached(a, io, o, offer, loaded.backend);
+     h.host.frame_key = offer.frame_key;
+     h.host.on_thread = offer.on_thread;
+     h.host.memory = .{ .read = readMemory };
+diff --git a/zig/src/native/hip_disk.zig b/zig/src/native/hip_disk.zig
+new file mode 100644
+index 0000000000..dea071c15c
+--- /dev/null
++++ b/zig/src/native/hip_disk.zig
+@@ -0,0 +1,116 @@
++//! --prompt-cache-disk on HIP: a family's kept states (its offer's `kept`) as images in the shared disk store.
++const std = @import("std");
++const hip = @import("hip");
++const api = @import("engine_api");
++const lanes = @import("lanes");
++const serve = @import("hip_serve");
++const core = @import("core");
++const probe_hash = @import("probe_hash.zig");
++const rows = api.prompt_cache.rows;
++const Allocator = std.mem.Allocator;
++
++/// The store the host serves: `offer.cache`, its disk tier attached when the flags ask for one and the family has it.
++pub fn attached(a: Allocator, io: std.Io, o: api.Open, offer: serve.Offer, backend: lanes.backend.Backend) !?*api.prompt_cache.Store {
++    const store = offer.cache orelse return null;
++    if (!o.learn_conversations) return store;
++    const root = o.learn orelse return store;
++    const k = offer.kept orelse {
++        std.log.warn("{s} on HIP keeps no prompt states on disk; --prompt-cache-disk is ignored", .{o.model_type});
++        return store;
++    };
++    const p = try probe(a, io, backend, k);
++    const id = try identity(a, io, o, k, p.hash);
++    const gib = struct {
++        fn bytes(g: f64) u64 {
++            return @intFromFloat(g * (1 << 30));
++        }
++    }.bytes;
++    const r = try rows.attach(store.gpa, store, .{
++        .root = root,
++        .identity = id,
++        .cap = gib(o.learn_gib),
++        .floor = gib(o.learn_min_free_gib),
++        .daily = gib(o.learn_daily_gib),
++        .max_age_s = o.learn_max_age_s,
++        .reclaim_others = o.learn_reclaim_others,
++        .lookahead = store.rules.lookahead,
++        .planned = store.rules.planned,
++        .grid = store.rules.grid,
++        .spill = o.spill,
++        .slots = @import("disk_spill.zig").slots(o),
++        .longest = k.longest,
++    });
++    r.prefill_rate = p.rate;
++    std.log.info("{s}: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB)", .{ o.model_type, r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20 });
++    return store;
++}
++
++/// What a state read back is valid under: this binary, the checkpoint, prompt files, drafter, chip and KV form.
++pub fn identity(a: Allocator, io: std.Io, o: api.Open, k: serve.Kept, probed: u64) !u64 {
++    var h = std.hash.Wyhash.init(0x6869);
++    @import("sys").file_identity.bind(&h, try @import("sys").file_identity.running(a, io));
++    try core.disk_checkpoint_identity.checkpoint(&h, a, io, o.dir);
++    try core.disk_checkpoint_identity.promptFiles(&h, a, io, o.dir);
++    if (o.drafter) |d| try core.disk_checkpoint_identity.checkpoint(&h, a, io, d);
++    h.update(hip.kernels.arch);
++    h.update(o.model_type);
++    h.update(std.mem.sliceAsBytes(k.facts));
++    h.update(std.mem.asBytes(&probed));
++    return h.final();
++}
++
++/// A fixed prompt's state at a mark in its last chunk, hashed (kernels or arithmetic move it), and its rate.
++fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, k: serve.Kept) !struct { hash: u64, rate: f64 } {
++    var toks: [4096 + 40 + 7]u32 = undefined;
++    for (&toks, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
++    const count = @min(toks.len, k.longest / 2);
++    if (count < 8) return .{ .hash = 0x6d67, .rate = 0 };
++    const Hook = struct {
++        k: serve.Kept,
++        saved: ?api.prompt_cache.Saved = null,
++        failed: ?anyerror = null,
++        fn at(p: *anyopaque, s: *lanes.Stream, mark: u32) void {
++            const hk: *@This() = @ptrCast(@alignCast(p));
++            hk.saved = hk.k.save(hk.k.ctx, s, mark) catch |e| {
++                hk.failed = e;
++                return;
++            };
++        }
++    };
++    var hook: Hook = .{ .k = k };
++    defer if (hook.saved) |saved| k.drop(k.ctx, saved);
++    const marks = [_]u32{@intCast(count - 7)};
++    var s = try lanes.Stream.init(a, .{
++        .id = "probe",
++        .prompt = toks[0..count],
++        .max_new = 1,
++        .drafts = false,
++        .reuse = .{ .marks = &marks, .hook = .{ .ptr = &hook, .at = Hook.at } },
++    });
++    defer s.deinit(a);
++    const ns = pass: {
++        defer backend.vtable.release(backend.ptr, &s);
++        const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++        try backend.vtable.prefill(backend.ptr, &s);
++        break :pass std.Io.Clock.awake.now(io).toNanoseconds() - t0;
++    };
++    const saved = hook.saved orelse return hook.failed orelse error.ProbeUnmarked;
++    var list: std.ArrayList(rows.image.Part) = .empty;
++    defer list.deinit(a);
++    try k.image.parts(k.ctx, marks[0], &list, a);
++    const sizes = try a.alloc(usize, list.items.len);
++    defer a.free(sizes);
++    for (list.items, sizes) |part, *n| n.* = @intCast(part.bytes);
++    const digest = try probe_hash.hash(a, 0x6d67, k.image, k.ctx, saved, sizes, null);
++    return .{ .hash = digest, .rate = @as(f64, @floatFromInt(count)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
++}
++
++test "HIP disk tier: a family without kept states serves its RAM store alone" {
++    var store: api.prompt_cache.Store = undefined;
++    const backend: lanes.backend.Backend = undefined;
++    const o: api.Open = .{ .dir = "d", .model_type = "m", .learn = "/nonexistent", .learn_conversations = true };
++    try std.testing.expectEqual(@as(?*api.prompt_cache.Store, &store), try attached(std.testing.allocator, std.testing.io, o, .{ .cache = &store }, backend));
++    try std.testing.expectEqual(@as(?*api.prompt_cache.Store, null), try attached(std.testing.allocator, std.testing.io, o, .{}, backend));
++    const off: api.Open = .{ .dir = "d", .model_type = "m" };
++    try std.testing.expectEqual(@as(?*api.prompt_cache.Store, &store), try attached(std.testing.allocator, std.testing.io, off, .{ .cache = &store }, backend));
++}

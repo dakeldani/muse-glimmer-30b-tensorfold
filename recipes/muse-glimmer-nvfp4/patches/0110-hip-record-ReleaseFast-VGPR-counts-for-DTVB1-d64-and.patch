@@ -1,0 +1,32 @@
+From ee230cd72c2f1487422ef50ae17d2c2810573299 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:28:04 +0700
+Subject: [PATCH 110/146] hip: record ReleaseFast VGPR counts for DTVB1 d64 and
+ d128
+
+---
+ zig/src/core/contract/hip_records_nvfp4.zig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/core/contract/hip_records_nvfp4.zig b/zig/src/core/contract/hip_records_nvfp4.zig
+index 010e3861d2..98cd8d11a6 100644
+--- a/zig/src/core/contract/hip_records_nvfp4.zig
++++ b/zig/src/core/contract/hip_records_nvfp4.zig
+@@ -111,7 +111,7 @@ pub const wmma_records = [_]Record{
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+-            .{ .vgprs = 102, .sgprs = 26, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 106, .sgprs = 26, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+         },
+     },
+     .{
+@@ -129,7 +129,7 @@ pub const wmma_records = [_]Record{
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+             .{ .vgprs = 0, .served = false },
+-            .{ .vgprs = 150, .sgprs = 29, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 154, .sgprs = 29, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+         },
+     },
+     .{

@@ -1,0 +1,215 @@
+From 979d4cb4449598a34a80c30673073078a8e300e5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:25:28 +0700
+Subject: [PATCH 033/146] muse_glimmer: exact SwiGLU in the W4A16 gate|up
+ prompt GEMM
+
+The W4A16 prompt path runs gate|up as one prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_SWIGLU_ROWS>
+launch (Prompt.swigluRows) whose epilogue applies tf_swiglu_rows to the bf16-rounded gate and up,
+so y is bit-equal to two LEAN_BF16 projections then act.swiglu. Pairs that do not match keep the
+unfused path. TF_MG_DOWN4 now also takes prompt down after W4A16 gate|up (TF_MG_MLP4=off).
+---
+ zig/kernels/cuda/prompt16.cu                  |  3 +++
+ zig/kernels/cuda/prompt16_lean.cuh            | 10 +++++----
+ zig/src/cuda/nvfp4.zig                        | 14 ++++++++++--
+ .../families/muse_glimmer/cuda_q/forward.zig  | 15 ++++++++++---
+ .../families/muse_glimmer/cuda_q/kernels.zig  | 22 +++++++++++--------
+ .../environment_muse_glimmer_valid.zig        |  3 +++
+ 6 files changed, 49 insertions(+), 18 deletions(-)
+
+diff --git a/zig/kernels/cuda/prompt16.cu b/zig/kernels/cuda/prompt16.cu
+index 38eea17722..47cbac4106 100644
+--- a/zig/kernels/cuda/prompt16.cu
++++ b/zig/kernels/cuda/prompt16.cu
+@@ -5,6 +5,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include "common/qmm_frag.cuh"
++#include "common/act.cuh"
+ #include "common/fp_pairs.cuh"
+ 
+ namespace tf_prompt16 {
+@@ -244,6 +245,8 @@ template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_BF16>(TF_LEAN_
+ template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_F32>(TF_LEAN_ARGS);
+ // The gate/up pair: two lean products then tf_q35_mlp_act's bytes in one launch (tf_prompt_lean_swiglu in nvfp4.zig).
+ template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_SWIGLU>(TF_LEAN_ARGS);
++// The same pair with tf_swiglu_rows' bits: the unfused gate/up/act chain's bytes (swigluRows in nvfp4.zig).
++template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_SWIGLU_ROWS>(TF_LEAN_ARGS);
+ // Qwen sm_121 opt-in: half the row accumulators, two stages, more persistent blocks.
+ template __global__ void prompt_lean<FP4, 64, 128, 1, 4, 2, LEAN_BF16>(TF_LEAN_ARGS);
+ template __global__ void prompt_lean<FP4, 64, 128, 1, 4, 2, LEAN_F32>(TF_LEAN_ARGS);
+diff --git a/zig/kernels/cuda/prompt16_lean.cuh b/zig/kernels/cuda/prompt16_lean.cuh
+index a56ae52673..da2c5712d8 100644
+--- a/zig/kernels/cuda/prompt16_lean.cuh
++++ b/zig/kernels/cuda/prompt16_lean.cuh
+@@ -7,8 +7,8 @@ struct LeanTile {
+     static constexpr int SMEM = T::SMEM + 2 * STAGES * 8;  // the stages, then their full and empty barriers
+ };
+ 
+-// prompt_lean's outputs: the bf16 or fp32 product, or bf16(silu(gate) * up) of a gate/up pair (the act kernel's bits)
+-enum LeanOut : int { LEAN_BF16 = 0, LEAN_F32 = 1, LEAN_SWIGLU = 2 };
++// prompt_lean's outputs: bf16 or fp32 product, or a gate/up pair's swiglu (tf_q35_mlp_act or tf_swiglu_rows bits)
++enum LeanOut : int { LEAN_BF16 = 0, LEAN_F32 = 1, LEAN_SWIGLU = 2, LEAN_SWIGLU_ROWS = 3 };
+ 
+ // prompt_kernel's bits on a 128 x 256 tile: same fragments and mma chain over (g, kt); persistent, mbarrier ring.
+ template <int MODE, int BM, int BN, int WM, int WN, int STAGES, int OUT>
+@@ -18,7 +18,7 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
+         const unsigned char* __restrict__ w2, const uint8_t* __restrict__ bs2, float scale2,
+         const int* __restrict__ P) {
+     using T = Tile<MODE, BM, BN, WM, WN, STAGES>;
+-    constexpr bool F32 = OUT == LEAN_F32, PAIR = OUT == LEAN_SWIGLU;
++    constexpr bool F32 = OUT == LEAN_F32, PAIR = OUT == LEAN_SWIGLU || OUT == LEAN_SWIGLU_ROWS;
+     constexpr bool V2 = MODE == FP4 && BM == 64 && WM == 1 && STAGES == 2;
+     constexpr int TN = PAIR ? BN / 2 : BN;  // output columns a tile: a pair's 128 features (gate's and up's blocks)
+     static_assert(!PAIR || (MODE == FP4 && BN == 256 && WN == 8), "the pair tile is FP4 with 256 columns and eight warps");
+@@ -212,7 +212,9 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
+                             const float g = acc[i][j][2 * h + e] * scale, u = acc[i][j + 2][2 * h + e] * scale2;
+                             const float gf = __bfloat162float(__float2bfloat16_rn(g));
+                             const float uf = __bfloat162float(__float2bfloat16_rn(u));
+-                            if (col + e < N) dst[e] = __float2bfloat16_rn(gf / (1.0f + expf(-gf)) * uf);
++                            if constexpr (OUT == LEAN_SWIGLU_ROWS) {
++                                if (col + e < N) dst[e] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(gf, tf_common::sigmoid_rn(gf)), uf));
++                            } else if (col + e < N) dst[e] = __float2bfloat16_rn(gf / (1.0f + expf(-gf)) * uf);
+                         }
+                     }
+                 }
+diff --git a/zig/src/cuda/nvfp4.zig b/zig/src/cuda/nvfp4.zig
+index 44c7e56aa9..f5729235b9 100644
+--- a/zig/src/cuda/nvfp4.zig
++++ b/zig/src/cuda/nvfp4.zig
+@@ -74,6 +74,7 @@ pub const Prompt = struct {
+     lean: Function, // prompt_lean FP4, bf16 out
+     lean_f32: Function, // and fp32 out
+     lean_swiglu: Function, // a gate/up pair on the lean tile, bf16(silu(gate) * up) out
++    lean_swiglu_rows: Function, // the pair with tf_swiglu_rows' bits
+     capability: u32, // SM architecture, paired with the physical count for the qualified mobile path
+     sms: usize, // the current device's multiprocessors: prompt_lean's blocks (one a multiprocessor, tiles in turn)
+     smallm_enabled: bool = false, // Enabled only when the flag is on and this image/device exposes the qualified kernel.
+@@ -105,10 +106,11 @@ pub const Prompt = struct {
+     const lean_name = "_ZN11tf_prompt1611prompt_leanILi0ELi128ELi256ELi1ELi8ELi3ELi{d}" ++
+         "EEEvPK13__nv_bfloat16PKhS5_fPviiiiiiS5_S5_fPKi";
+     /// prompt_lean's LeanOut instances: bf16, fp32, and the gate/up pair's SwiGLU (prompt16_lean.cuh).
+-    pub const lean_symbols = [3][:0]const u8{
++    pub const lean_symbols = [4][:0]const u8{
+         std.fmt.comptimePrint(lean_name, .{0}),
+         std.fmt.comptimePrint(lean_name, .{1}),
+         std.fmt.comptimePrint(lean_name, .{2}),
++        std.fmt.comptimePrint(lean_name, .{3}),
+     };
+ 
+     /// prompt16.cu LeanTile<FP4, 128, 256, 1, 8, 3>::SMEM: three stages, then a full and an empty barrier each.
+@@ -162,6 +164,8 @@ pub const Prompt = struct {
+         try lean_f32.allowDynamicShared(leanSharedBytes());
+         const lean_swiglu = try mod.function(lean_symbols[2]);
+         try lean_swiglu.allowDynamicShared(leanSharedBytes());
++        const lean_swiglu_rows = try mod.function(lean_symbols[3]);
++        try lean_swiglu_rows.allowDynamicShared(leanSharedBytes());
+         var dev: abi.Device = 0;
+         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
+         var sms: c_int = 0;
+@@ -175,7 +179,7 @@ pub const Prompt = struct {
+             try function.allowDynamicShared(smallmSharedBytes());
+             fp8_smallm = function;
+         }
+-        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp8_smallm = fp8_smallm, .fp4_f32 = fp4_f32, .bf16 = bf16, .bf16_f32 = bf16_f32, .lean = lean, .lean_f32 = lean_f32, .lean_swiglu = lean_swiglu, .capability = capability, .sms = physical_sms, .smallm_enabled = requested and fp8_smallm != null };
++        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp8_smallm = fp8_smallm, .fp4_f32 = fp4_f32, .bf16 = bf16, .bf16_f32 = bf16_f32, .lean = lean, .lean_f32 = lean_f32, .lean_swiglu = lean_swiglu, .lean_swiglu_rows = lean_swiglu_rows, .capability = capability, .sms = physical_sms, .smallm_enabled = requested and fp8_smallm != null };
+     }
+ 
+     /// TF_QMMF_PROMPT16_SMALLM from its text: off unless exactly 1, as no served model is qualified on the 16-row tile.
+@@ -225,6 +229,12 @@ pub const Prompt = struct {
+         return run(s, x, ldx, m, gate, y, p.lean_swiglu, p.leanShape(lean_bn / 2), .{ .w = up, .rows = rows });
+     }
+ 
++    /// swiglu() with tf_swiglu_rows' bits: two lean products, bf16 each, then g * sigmoid(g) * u rounded as there.
++    pub fn swigluRows(p: Prompt, s: Stream, x: u64, ldx: usize, m: usize, gate: qmmf.Weight, up: qmmf.Weight, y: u64) !void {
++        if (!pairs(gate, up)) return error.FormatMismatch;
++        return run(s, x, ldx, m, gate, y, p.lean_swiglu_rows, p.leanShape(lean_bn / 2), .{ .w = up, .rows = 0 });
++    }
++
+     /// Whether swiglu() takes this gate and up: both FP4 of one shape, whole 128-feature tiles.
+     pub fn pairs(gate: qmmf.Weight, up: qmmf.Weight) bool {
+         return gate.mode == .fp4 and up.mode == .fp4 and gate.n == up.n and gate.k == up.k and gate.npad == up.npad and
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index ddb49087ff..9aa643a3d8 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -49,9 +49,18 @@ const Pass = struct {
+     fn mlpW4a16(p: Pass, l: wts.Layer, mg: u64, mu: u64, rows: usize) !void {
+         const x = p.m.s;
+         const inter = p.m.w.inter;
+-        try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
+-        try p.k.act.swiglu(p.s, mg, inter, mu, inter, x.y, null, rows, inter);
+-        try p.project(l.mlp_down, x.y, x.o, rows);
++        // prompt rows: gate, up and tf_swiglu_rows in one lean launch, the separate chain's bits
++        if (p.prompt and l.mlp_gate == .nvfp4 and l.mlp_up == .nvfp4 and cuda.nvfp4.Prompt.pairs(l.mlp_gate.nvfp4, l.mlp_up.nvfp4)) {
++            try p.k.prompt16.swigluRows(p.s, x.x, c.hidden, rows, l.mlp_gate.nvfp4, l.mlp_up.nvfp4, x.y);
++        } else {
++            try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
++            try p.k.act.swiglu(p.s, mg, inter, mu, inter, x.y, null, rows, inter);
++        }
++        // TF_MG_DOWN4 takes prompt down after W4A16 gate|up too (TF_MG_MLP4=off)
++        const ws = if (p.prompt and p.k.down4 != .off and p.k.w4a4 != null) mlpW4a4(l) else null;
++        if (ws) |w| {
++            try p.k.w4a4.?.downRows(p.s, w[2], p.k.down4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
++        } else try p.project(l.mlp_down, x.y, x.o, rows);
+     }
+ 
+     fn slidingAttn(p: Pass, idx: usize) !void {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index b5fb78f729..5458202335 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -323,26 +323,30 @@ pub const W4a4 = struct {
+         const ag = if (tok) gate.scale else gate.scale * gate.act;
+         const au = if (tok) up.scale else up.scale * up.act;
+         try product(s, q.gemm_swiglu, smem, 128, codes, sf, row_inv, gate, ag, up, au, y, rows);
+-        const down = d orelse return;
++        try q.downRows(s, d orelse return, down4, y, codes, sf, inv, out, rows);
++    }
++
++    /// out = down(y) on one-term per-token or two-term W4A4 rows (`down4` not off); codes, sf: rows to 128.
++    pub fn downRows(q: *const W4a4, s: Stream, dw: cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+         if (down4 == .two) {
+             // two-term rows: hi + lo NVFP4 on one global scale, two mma a weight fragment; ~100x less row error
+             var a: Args = .{};
+             a.add(y);
+-            a.add(int(down.k));
+-            a.add(int(down.k));
++            a.add(int(dw.k));
++            a.add(int(dw.k));
+             for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+             try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
+             if ((rows + bm - 1) / bm <= narrow_rows_t) {
+-                try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, down, down.scale, null, 0, out, rows);
+-            } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, down, down.scale, null, 0, out, rows);
++                try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
++            } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
+             return;
+         }
+         // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
+-        try q.quantize(s, .token, y, rows, down.k, down.act, codes, sf, inv);
+-        const ad = down.scale;
++        try q.quantize(s, .token, y, rows, dw.k, dw.act, codes, sf, inv);
++        const ad = dw.scale;
+         if ((rows + bm - 1) / bm <= narrow_rows_t) {
+-            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, inv, down, ad, null, 0, out, rows);
+-        } else try product(s, q.gemm, smem, 256, codes, sf, inv, down, ad, null, 0, out, rows);
++            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, inv, dw, ad, null, 0, out, rows);
++        } else try product(s, q.gemm, smem, 256, codes, sf, inv, dw, ad, null, 0, out, rows);
+     }
+ };
+ 
+diff --git a/zig/src/platform/environment_muse_glimmer_valid.zig b/zig/src/platform/environment_muse_glimmer_valid.zig
+index 3e8a87c8d2..3e717fbc3d 100644
+--- a/zig/src/platform/environment_muse_glimmer_valid.zig
++++ b/zig/src/platform/environment_muse_glimmer_valid.zig
+@@ -9,6 +9,9 @@ fn Cases(comptime Case: type) type {
+             .{ .name = "TF_MG_DOWN4", .raw = "off", .n = 0 },
+             .{ .name = "TF_MG_DOWN4", .raw = "one", .n = 1 },
+             .{ .name = "TF_MG_DOWN4", .raw = "two", .n = 2 },
++            .{ .name = "TF_MG_MLP4", .raw = "prompt", .n = 0 },
++            .{ .name = "TF_MG_MLP4", .raw = "gate_up", .n = 1 },
++            .{ .name = "TF_MG_MLP4", .raw = "off", .n = 2 },
+         };
+     };
+ }

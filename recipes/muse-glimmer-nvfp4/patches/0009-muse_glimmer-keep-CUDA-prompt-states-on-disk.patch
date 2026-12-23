@@ -1,0 +1,191 @@
+From 7030ab034a06837c0b9603670904ffdd89139e39 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:18:44 +0700
+Subject: [PATCH 009/146] muse_glimmer: keep CUDA prompt states on disk
+
+A kept_view over snap.zig's states (sliding ring tails, then the full
+layers' rows) lets --prompt-cache-disk, --learn-conversations and
+--spill-gib serve Muse Glimmer through the shared kept image store;
+snap.blank gives the store an empty state to fill before a restore.
+---
+ zig/src/families/muse_glimmer/cuda_q/disk.zig | 92 +++++++++++++++++++
+ .../muse_glimmer/cuda_q/muse_glimmer.zig      |  2 +
+ .../families/muse_glimmer/cuda_q/native.zig   |  1 +
+ zig/src/families/muse_glimmer/cuda_q/snap.zig | 14 ++-
+ zig/src/native/cuda_kept_test.zig             |  9 ++
+ 5 files changed, 114 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/disk.zig
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/disk.zig b/zig/src/families/muse_glimmer/cuda_q/disk.zig
+new file mode 100644
+index 0000000000..7f66053cb1
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/disk.zig
+@@ -0,0 +1,92 @@
++//! Muse Glimmer 1.5's kept states for the disk store (native/cuda_kept.zig): layout, a blank one, their key.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const c = @import("config.zig");
++const kern = @import("kernels.zig");
++const mdl = @import("model.zig");
++const be = @import("backend.zig");
++const snap = @import("snap.zig");
++const Allocator = std.mem.Allocator;
++
++pub const Target = be.Backend;
++pub const State = snap.Saved;
++pub const probe_seed: u64 = 0x6d67;
++
++/// As snap.each lays them: each sliding layer's ring tail K then V, then each full layer's rows from 0, K then V.
++pub fn parts(t: *const Target, at: u32, out: anytype, a: Allocator) !void {
++    const row: u64 = t.m.w.kv_width * 2;
++    for (0..2 * mdl.sliding_layers) |_| try out.append(a, .{ .bytes = snap.tail(at) * row });
++    for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * row, .row = @intCast(row) });
++}
++
++pub fn buffers(st: *const State) [2]?cuda.DeviceBuffer {
++    return .{ st.buf, null };
++}
++
++pub fn blank(t: *Target, at: u32) !*State {
++    return snap.blank(t.gpa, t.m, at);
++}
++
++pub fn drafts(_: *const Target) bool {
++    return false; // the probe hashes the target's rows; a drafter's checkpoint is in the key (promptHash)
++}
++
++pub fn context(t: *const Target) usize {
++    return t.m.context;
++}
++
++pub fn save(t: *Target, s: *lanes.Stream, at: u32) !*State {
++    return t.saveState(s, at);
++}
++
++pub fn drop(t: *Target, st: *State) void {
++    t.dropState(st);
++}
++
++/// The KV form past what the probe shows: the layer split, a row, the sliding window and the page.
++pub fn facts(t: *const Target) [5]u64 {
++    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page };
++}
++
++const testing = std.testing;
++
++const Piece = struct { bytes: u64, row: u32 = 0 };
++
++const Ends = struct {
++    list: *std.ArrayList(u64),
++    fn add(e: Ends, _: u64, off: usize, len: usize) anyerror!void {
++        try e.list.append(testing.allocator, off + len);
++    }
++};
++
++test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to the state's bytes" {
++    var w: @import("weights.zig").Weights = undefined;
++    w.kv_width = mdl.kv_width;
++    var ids: [8]u32 = .{ 3, 1, 4, 0, 5, 2, 7, 6 };
++    var caps = [_]usize{8 * kern.page};
++    var m: mdl.Model = undefined;
++    m.w = &w;
++    m.context = 8 * kern.page;
++    m.slots = 1;
++    m.arena = 1 << 32;
++    m.rings = 1 << 40;
++    m.ids = &ids;
++    m.caps = &caps;
++    var t: Target = undefined;
++    t.m = &m;
++    for ([_]u32{ 1, 511, 512, 2047, 2048, 3000, 4000 }) |at| {
++        var list: std.ArrayList(Piece) = .empty;
++        defer list.deinit(testing.allocator);
++        try parts(&t, at, &list, testing.allocator);
++        var ends: std.ArrayList(u64) = .empty;
++        defer ends.deinit(testing.allocator);
++        try snap.each(&m, 0, at, Ends{ .list = &ends }, Ends.add);
++        var off: u64 = 0;
++        for (list.items) |p| {
++            off += p.bytes;
++            try testing.expect(std.mem.indexOfScalar(u64, ends.items, off) != null); // a part ends where a run does
++        }
++        try testing.expectEqual(snap.bytesFor(at, w.kv_width), off);
++    }
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig b/zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig
+index db023cecd7..5704e32374 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig
+@@ -5,6 +5,7 @@ pub const weights = @import("weights.zig");
+ pub const model = @import("model.zig");
+ pub const forward = @import("forward.zig");
+ pub const snap = @import("snap.zig");
++pub const disk = @import("disk.zig");
+ pub const backend = @import("backend.zig");
+ pub const dflash2_config = @import("dflash2_config.zig");
+ pub const dflash2 = @import("dflash2.zig");
+@@ -16,6 +17,7 @@ test {
+     _ = kernels;
+     _ = model;
+     _ = snap;
++    _ = disk;
+     _ = dflash2_config;
+     _ = dflash2;
+     _ = native;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/native.zig b/zig/src/families/muse_glimmer/cuda_q/native.zig
+index 69809c065c..59274ef2cb 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/native.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/native.zig
+@@ -21,6 +21,7 @@ pub const prompt_rows: u32 = be.prompt_rows;
+ pub const snap_lookahead: u32 = 0;
+ /// A raw prompt sent again keeps its state near the end, so a third send resumes (any-row cuts, as Flash Next).
+ pub const snap_repeat_min: u32 = 16;
++pub const kept_view = @import("disk.zig"); // the disk store's image (native/cuda_kept.zig)
+ pub const window_rows: u32 = be.max_window;
+ pub const explains_open = true;
+ pub const takes_drafter = true;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/snap.zig b/zig/src/families/muse_glimmer/cuda_q/snap.zig
+index 04188b7e01..a81506b3aa 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/snap.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/snap.zig
+@@ -73,11 +73,17 @@ fn copyRun(cp: Copy, dev: u64, off: usize, len: usize) anyerror!void {
+ }
+ 
+ pub fn save(gpa: std.mem.Allocator, m: *const mdl.Model, s: cuda.Stream, slot: usize, at: u32) !*Saved {
+-    const n: usize = @intCast(bytesFor(at, m.w.kv_width));
+-    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(n, 256));
+-    errdefer buf.free();
+-    if (n > 0) try each(m, slot, at, Copy{ .d = m.d, .s = s, .buf = buf.ptr, .out = true }, copyRun);
++    const saved = try blank(gpa, m, at);
++    errdefer drop(gpa, saved);
++    if (at > 0) try each(m, slot, at, Copy{ .d = m.d, .s = s, .buf = saved.buf.ptr, .out = true }, copyRun);
+     try s.synchronize();
++    return saved;
++}
++
++/// An empty state at `at`, for the disk store to fill before it restores.
++pub fn blank(gpa: std.mem.Allocator, m: *const mdl.Model, at: u32) !*Saved {
++    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(@as(usize, @intCast(bytesFor(at, m.w.kv_width))), 256));
++    errdefer buf.free();
+     const saved = try gpa.create(Saved);
+     saved.* = .{ .at = at, .buf = buf };
+     return saved;
+diff --git a/zig/src/native/cuda_kept_test.zig b/zig/src/native/cuda_kept_test.zig
+index fd5e813b92..f83ec98757 100644
+--- a/zig/src/native/cuda_kept_test.zig
++++ b/zig/src/native/cuda_kept_test.zig
+@@ -441,3 +441,12 @@ test "CUDA kept: Gemma 4, Dory and Spark2.5 take the store, a family without a v
+     try t.expect(@import("cuda_refusal.zig").family(dory.native, open) == null);
+     try t.expect(comptime disk.keptDisk(@import("kolibri1").native) == null);
+ }
++
++test "CUDA kept: Muse Glimmer takes the store, so --prompt-cache-disk and --spill-gib serve it" {
++    const F = @import("muse_glimmer_q").native;
++    try t.expect(comptime disk.keptDisk(F) != null);
++    const conversations: api.Open = .{ .dir = "d", .model_type = "muse_glimmer", .learn_conversations = true };
++    try t.expect(@import("cuda_refusal.zig").family(F, conversations) == null);
++    const spilled: api.Open = .{ .dir = "d", .model_type = "muse_glimmer", .spill = .evicted };
++    try t.expect(@import("cuda_refusal.zig").family(F, spilled) == null);
++}

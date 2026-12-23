@@ -1,0 +1,231 @@
+From e6299905b2a29f2e7d38f6be5b456d181cec181c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:40:10 +0700
+Subject: [PATCH 120/146] hip_serve: prompt steps honour the host's row cap;
+ Muse Glimmer steps drafted prompts and shares long fills
+
+With a drafter, a Muse Glimmer prompt ran as one uninterrupted pass: the drafted
+backend steps only over a target that reports its fill, and HIP reported none.
+A short chat waited 18 s behind two 19K prompts. Steps also ignored max_rows.
+
+A HIP family that declares chunk_invariant now cuts at the host's cap, reports
+its fill, and gets CUDA's default decode share of 0.25 on long fills. Muse
+Glimmer declares it. The other HIP families keep their own cuts, whole drafted
+prompts and no default share.
+---
+ zig/src/families/muse_glimmer/hip/lanes.zig |  2 +
+ zig/src/hip_serve/backend.zig               | 17 ++--
+ zig/src/hip_serve/serve.zig                 |  1 +
+ zig/src/hip_serve/steps_test.zig            | 87 +++++++++++++++++++++
+ zig/src/native/hip.zig                      |  6 +-
+ 5 files changed, 104 insertions(+), 9 deletions(-)
+ create mode 100644 zig/src/hip_serve/steps_test.zig
+
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index 311ab92db8..08a2dd4e28 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -62,6 +62,8 @@ pub const Hip = struct {
+     disk_facts: [7]u64 = @splat(0),
+     const Shared = glue.Backend(Hip);
+     pub const backend = Shared.backend;
++    /// Prompt products and attention give a row the same bits wherever its chunk was cut.
++    pub const chunk_invariant = true;
+ 
+     pub fn init(a: std.mem.Allocator, e: *Engine) !*Hip {
+         const h = try a.create(Hip);
+diff --git a/zig/src/hip_serve/backend.zig b/zig/src/hip_serve/backend.zig
+index b1294d135a..14023f56e1 100644
+--- a/zig/src/hip_serve/backend.zig
++++ b/zig/src/hip_serve/backend.zig
+@@ -201,8 +201,11 @@ pub fn keepFor(h: anytype, lane: anytype, r: be.DraftRequest) !void {
+ /// The lane core's backend over family `F`: its `streams`, `tp`, `e.ctx` and `F.Lane`, and the hooks `vtable` calls.
+ pub fn Backend(comptime F: type) type {
+     return struct {
++        /// Whether the family declares its prompt rows the same at any cut: its steps then take the host's row cap.
++        const cuts_anywhere = @hasDecl(F, "chunk_invariant") and F.chunk_invariant;
++
+         pub fn backend(h: *F) be.Backend {
+-            return .{ .ptr = h, .vtable = &vtable };
++            return .{ .ptr = h, .vtable = &vtable, .chunk_invariant = cuts_anywhere };
+         }
+ 
+         const vtable: be.Backend.VTable = .{
+@@ -222,6 +225,7 @@ pub fn Backend(comptime F: type) type {
+             .readout_finish = if (@hasDecl(F, "readoutFinish")) readoutFinishFn else null,
+             .prepare_features = if (@hasDecl(F, "prepareFeatures")) prepareFeaturesFn else null,
+             .features = if (@hasDecl(F, "features")) featuresFn else null,
++            .reports_fill = cuts_anywhere, // a drafted backend steps its prompts only over a target that reports them
+         };
+ 
+         /// The backend behind `ptr`, the calling thread bound to its GPU.
+@@ -244,14 +248,15 @@ pub fn Backend(comptime F: type) type {
+             try h.keepCut(lane, s.prompt(), f.at);
+         }
+ 
+-        /// One chunk of the prompt pass, ending on the next cut or the prompt's end; the last draws the first token.
+-        fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
++        /// One chunk of the prompt pass, to the next cut, `max_rows` or the end; the last draws the first token.
++        fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
+             const h = of(ptr);
+             if (s.isCancelled()) return error.Cancelled;
+             const lane = if (h.streams.map.get(s)) |l| (if (l.fill != null) l else try h.begin(s)) else try h.begin(s);
+             const prompt = s.prompt();
+             const f = &lane.fill.?;
+-            const to = try h.reach(lane, f.at, f.limit(prompt.len));
++            const end = f.limit(prompt.len);
++            const to = try h.reach(lane, f.at, if (cuts_anywhere and max_rows > 0) @min(end, f.at + max_rows) else end);
+             try h.tp.fill(lane.id, to);
+             // The hook reaches the engine, so a cancel arriving inside a long chunk stops between its layers.
+             const cancel = h.cancelOf(s);
+@@ -259,7 +264,7 @@ pub fn Backend(comptime F: type) type {
+             if (comptime @hasDecl(F, "readoutPiece")) if (s.readout != null) {
+                 try h.readoutPiece(lane, prompt, f.at, to, cancel);
+                 f.at = to;
+-                s.fill_at.store(@intCast(to), .monotonic); // a readout has no drafts, and HIP reports no fill: the trace's rows
++                s.fill_at.store(@intCast(to), .monotonic); // the trace's rows
+                 _ = f.cut(to); // a cut passed keeps no state: a readout writes no snapshot
+                 if (to < prompt.len) return false;
+                 lane.fill = null;
+@@ -280,10 +285,12 @@ pub fn Backend(comptime F: type) type {
+                     cancel,
+                 ));
+                 lane.fill = null;
++                s.fill_at.store(@intCast(to), .monotonic);
+                 return true;
+             }
+             try h.advance(lane, prompt, f.at, to, cancel);
+             f.at = to;
++            s.fill_at.store(@intCast(to), .monotonic);
+             if (f.cut(to)) h.keepCut(lane, prompt, to) catch |err| std.log.warn(
+                 "prefix not kept: {s}",
+                 .{@errorName(err)},
+diff --git a/zig/src/hip_serve/serve.zig b/zig/src/hip_serve/serve.zig
+index 479f5a9cc1..e708960183 100644
+--- a/zig/src/hip_serve/serve.zig
++++ b/zig/src/hip_serve/serve.zig
+@@ -27,6 +27,7 @@ test {
+     _ = protocol;
+     _ = prefix;
+     _ = backend;
++    _ = @import("steps_test.zig");
+     _ = costs;
+     _ = @import("options.zig");
+     _ = @import("offer.zig");
+diff --git a/zig/src/hip_serve/steps_test.zig b/zig/src/hip_serve/steps_test.zig
+new file mode 100644
+index 0000000000..91f6aabf12
+--- /dev/null
++++ b/zig/src/hip_serve/steps_test.zig
+@@ -0,0 +1,87 @@
++//! Prompt steps under the host's row cap: a family whose rows are the same at any cut takes it, no other sees it.
++const std = @import("std");
++const hip = @import("hip");
++const lanes = @import("lanes");
++const backend = @import("backend.zig");
++const draw = @import("draw.zig");
++const protocol = @import("protocol.zig");
++
++/// A family of 100-row chunks that records where each ends.
++fn Family(comptime invariant: bool) type {
++    return struct {
++        const Self = @This();
++        pub const Lane = struct { id: u32 = 0, fill: ?backend.Fill = null, first_row: ?[]u16 = null, pending: ?backend.Pending = null, held: [0]u32 = .{}, held_n: usize = 0 };
++        pub const chunk_invariant = invariant;
++
++        e: struct { ctx: hip.Context },
++        streams: backend.Streams(Lane),
++        tp: protocol.Sender,
++        gpa: std.mem.Allocator,
++        lane: Lane = .{},
++        ends: std.ArrayList(usize) = .empty,
++
++        pub fn begin(h: *Self, s: *lanes.Stream) !*Lane {
++            h.lane = .{ .fill = backend.Fill.init(0, s.reuse.marks) };
++            try h.streams.map.put(h.gpa, s, &h.lane);
++            return &h.lane;
++        }
++        pub fn reach(_: *Self, _: *Lane, at: usize, limit: usize) !usize {
++            return @min(limit, at + 100);
++        }
++        pub fn cancelOf(_: *Self, s: *lanes.Stream) *lanes.Stream {
++            return s;
++        }
++        pub fn drawer(_: *Self) *draw.Drawer {
++            unreachable;
++        }
++        pub fn advance(h: *Self, _: *Lane, _: []const u32, _: usize, to: usize, _: *lanes.Stream) !void {
++            try h.ends.append(h.gpa, to);
++        }
++        pub fn finish(h: *Self, _: *Lane, prompt: []const u32, _: usize, _: draw.Request, _: *lanes.Stream) !u32 {
++            try h.ends.append(h.gpa, prompt.len);
++            return 7;
++        }
++        pub fn keepCut(_: *Self, _: *Lane, _: []const u32, _: usize) !void {}
++        pub fn keepRows(_: *Self, _: *Lane, _: usize) !void {}
++        pub fn flush(_: *Self) !void {}
++        pub fn verify(_: *Self, _: []const lanes.backend.Window, _: []lanes.backend.Verified) !void {}
++        pub fn draft(_: *Self, _: []const lanes.backend.DraftRequest) !void {}
++        pub fn release(_: *Self, _: *Lane) void {}
++    };
++}
++
++fn setDevice(_: hip.abi.Device) callconv(.c) hip.abi.Result {
++    return 0;
++}
++
++fn check(comptime invariant: bool, cap: u32, ends: []const usize) !void {
++    const a = std.testing.allocator;
++    var r: hip.Runtime = undefined;
++    r.api.hipSetDevice = setDevice;
++    const F = Family(invariant);
++    var h: F = .{ .e = .{ .ctx = .{ .r = &r, .device = 0, .handle = null } }, .streams = .init(a), .tp = .{ .gpa = a }, .gpa = a };
++    defer h.streams.deinit();
++    defer h.ends.deinit(a);
++    const prompt: [250]u32 = @splat(3);
++    var s = try lanes.Stream.init(a, .{ .id = "s", .prompt = &prompt, .max_new = 4, .reuse = .{ .marks = &.{130} } });
++    defer s.deinit(a);
++    const b = backend.Backend(F).backend(&h);
++    try std.testing.expectEqual(invariant, b.chunk_invariant);
++    try std.testing.expectEqual(invariant, b.vtable.reports_fill); // lanes/drafted.zig steps only over such a target
++    while (true) {
++        const done = try b.vtable.prefill_step.?(b.ptr, &s, cap);
++        if (invariant) try std.testing.expectEqual(h.ends.getLast(), s.fill_at.load(.monotonic));
++        if (done) break;
++    }
++    try std.testing.expectEqualSlices(usize, ends, h.ends.items);
++}
++
++test "a prompt step ends at the host's row cap, the family's chunk or the cache's cut, whichever comes first" {
++    try check(true, 0, &.{ 100, 130, 230, 250 });
++    try check(true, 60, &.{ 60, 120, 130, 190, 250 });
++    try check(true, 512, &.{ 100, 130, 230, 250 });
++}
++
++test "a family that does not declare chunk_invariant keeps its own cuts under a cap and reports no fill" {
++    try check(false, 60, &.{ 100, 130, 230, 250 });
++}
+diff --git a/zig/src/native/hip.zig b/zig/src/native/hip.zig
+index e093c62398..6e1cd710f4 100644
+--- a/zig/src/native/hip.zig
++++ b/zig/src/native/hip.zig
+@@ -118,10 +118,7 @@ fn ready(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.Open
+     const plain = hip.Policy.resolve(o.policy, .current, &plain_notes) catch policy;
+     const own_default = o.tp == 1 and plain.prefill_step != policy.prefill_step;
+     const fallback_step: ?u32 = if (own_default) plain.prefill_step else null;
+-    if (fallback_step) |s| notes.add("prefill_step {d} is this GPU's default, {d} when it admits fewer streams; ", .{
+-        policy.prefill_step,
+-        s,
+-    });
++    if (fallback_step) |s| notes.add("prefill_step {d} is this GPU's default, {d} when it admits fewer streams; ", .{ policy.prefill_step, s });
+     if (o.mtp_drafts) |n| policy.mtp.drafts = @intCast(n);
+     policy.mtp.confidence = fam.confidenceFloor(F, o, rdna3_5Alone(caps, o.tp), policy.mtp.confidence);
+     if (o.keep) |n| policy.slots = @intCast(@min(n, 1 << 16));
+@@ -324,6 +321,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+         .context_window = @intCast(offer.window orelse r.options.window),
+         .prefill_step = F.prefill_step,
+         .decode_share = o.decode_share,
++        .default_decode_share = if (loaded.backend.chunk_invariant) 0.25 else null, // as CUDA's: long fills only
+         .policy = offer.policy orelse h.policy_line,
+         .startup = loaded.startup,
+         .draft_sources = hip_drafter.draftSources(o, wrapped.drafted),

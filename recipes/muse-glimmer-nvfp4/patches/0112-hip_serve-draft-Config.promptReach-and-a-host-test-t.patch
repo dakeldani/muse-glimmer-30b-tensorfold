@@ -1,0 +1,68 @@
+From 2d1d16ddb79e2361848223fe036e78f6717b3c80 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:55:00 +0700
+Subject: [PATCH 112/146] hip_serve draft: Config.promptReach, and a host test
+ that long prompts' absorbs (5,744 to 128K tokens) are held
+
+---
+ zig/src/families/muse_glimmer/hip/draft.zig | 19 +++++++++++++++++++
+ zig/src/hip_serve/draft/config.zig          |  4 ++++
+ zig/src/hip_serve/draft/draft.zig           |  3 +--
+ 3 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index 5408c519e3..206372f95c 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -300,3 +300,22 @@ test "muse_glimmer hip draft: shared cost anchors span 2..256 rows across 16 str
+     try measureShared(Fake{}, 16, 4, &narrow);
+     try std.testing.expectEqual(@as(u32, 64), narrow.shared[narrow.shareds - 1].width);
+ }
++
++test "muse_glimmer hip draft: a long prompt's absorb asks only the drafter's reach, which the ring holds" {
++    var t: Taps = undefined;
++    t.spec = .{ .n = 2, .rows = ringRows(1024) };
++    t.spec.layers[0..2].* = .{ 1, 13 };
++    var ring: [1]hip.DeviceBuffer = undefined;
++    ring[0] = .{ .r = undefined, .ptr = @ptrFromInt(0x4000), .len = 1 };
++    t.rings = &ring;
++    var cfg: dcfg.Config = undefined;
++    cfg.window = dcfg.tap_window; // the assistant's sliding_window, the most a config takes
++    const reach = cfg.promptReach();
++    // lanes' absorbPrompt asks rows [len - 1 - reach, len - 1): lane E's 5,744-token repro, OpenCode's 10K, 128K
++    for ([_]u64{ 3073, 5744, 10240, 131072 }) |len| {
++        const from = (len - 1) - reach;
++        const f = try t.features(0, &.{ 1, 13 }, from, reach, len);
++        try std.testing.expectEqual(from, f.offset);
++        try std.testing.expectEqual(reach, f.rows);
++    }
++}
+diff --git a/zig/src/hip_serve/draft/config.zig b/zig/src/hip_serve/draft/config.zig
+index 4a19e52d88..d6975957a1 100644
+--- a/zig/src/hip_serve/draft/config.zig
++++ b/zig/src/hip_serve/draft/config.zig
+@@ -73,6 +73,10 @@ pub const Config = struct {
+     pub fn tapLayers(c: *const Config) []const u32 {
+         return c.taps[0..c.n_taps];
+     }
++    /// Prompt rows before the last a drafter reads: block rows attend |dpos| < window and convolve in the block.
++    pub fn promptReach(c: Config) u32 {
++        return @intCast(c.window);
++    }
+     /// The drafter's own key/value ring rows: the window and a padded block more.
+     pub fn ringRows(c: Config) usize {
+         return c.window + 16;
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 0f0f6550a5..abb894d1c4 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -480,8 +480,7 @@ pub const Draft = struct {
+             .lane_costs = costs,
+             .tree_nodes = @intCast(d.tree_nodes),
+             .hold_costs = d.holds[0..d.n_holds],
+-            // block rows attend |dpos| < window and convolve within the block: older prompt rows go unread
+-            .prompt_reach = @intCast(d.c.window),
++            .prompt_reach = d.c.promptReach(),
+         };
+     }
+ 

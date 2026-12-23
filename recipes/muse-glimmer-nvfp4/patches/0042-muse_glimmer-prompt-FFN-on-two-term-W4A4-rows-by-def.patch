@@ -1,0 +1,88 @@
+From 980171c70350b488d54aa7ba449d02c1d278623c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:02:46 +0700
+Subject: [PATCH 042/146] muse_glimmer: prompt FFN on two-term W4A4 rows by
+ default (ffn2)
+
+TF_MG_MLP4 now defaults to two, and an unset TF_MG_DOWN4 follows it: two-term
+down with two-term gate|up, W4A16 down with every other TF_MG_MLP4 value, so
+TF_MG_MLP4=prompt is the old one-term arm and TF_MG_MLP4=off is all W4A16.
+
+Against the BF16 checkpoint on 60 prompts, two-term gate|up and down are
+0.0848 KL vs 0.0845 for W4A16 (paired spread about 0.002), while one-term
+gate|up is 0.1055 and lowers drafter acceptance.
+---
+ zig/src/families/muse_glimmer/cuda_q/forward.zig |  2 +-
+ zig/src/families/muse_glimmer/cuda_q/kernels.zig | 16 +++++++++-------
+ .../platform/environment_muse_glimmer_rules.zig  |  4 ++--
+ 3 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index e46ac83ae0..fb5bc02fa9 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -292,7 +292,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+     const mg = x.wide;
+     const mu = x.wide + rows * inter * 2;
+ 
+-    // W4A4 gate|up, static input_scale (last-row KL 0.011 / 0.0065 vs W4A16): prompt rows by default; TF_MG_MLP4 picks.
++    // One-term W4A4 gate|up, static input_scale (TF_MG_MLP4=prompt or gate_up); the default is two-term (ffn2).
+     const mlp4 = k.w4a4 != null and (k.mlp4 == .gate_up or (prompt and k.mlp4 == .prompt));
+     var full_at: usize = 0;
+     var sliding_at: usize = 0;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 4a7299e25d..dd20713959 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -65,8 +65,8 @@ pub const Kernels = struct {
+     merge: Function,
+     embed_nvfp4: Function,
+     w4a4: ?W4a4 = null,
+-    down4: Down4 = .off, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
+-    mlp4: Mlp4 = .prompt, // TF_MG_MLP4 at load: which MLP rows take W4A4
++    down4: Down4 = .two, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
++    mlp4: Mlp4 = .two, // TF_MG_MLP4 at load: which MLP rows take W4A4
+     attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
+ 
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+@@ -111,9 +111,11 @@ pub const Kernels = struct {
+         k.qk.pdl = true;
+         errdefer k.win.unload();
+         k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
+-        k.down4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_DOWN4", 0)));
+-        k.mlp4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_MLP4", 0)));
+-        k.attn4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_ATTN4", 0)));
++        const env = @import("sys").environment;
++        k.mlp4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_MLP4", @backingInt(Mlp4.two))));
++        // unset TF_MG_DOWN4 follows TF_MG_MLP4: two-term down with two-term gate|up (ffn2), else W4A16
++        k.down4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_DOWN4", @backingInt(if (k.mlp4 == .two) Down4.two else Down4.off))));
++        k.attn4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_ATTN4", 0)));
+         return k;
+     }
+ 
+@@ -189,9 +191,9 @@ pub const Kernels = struct {
+     }
+ };
+ 
+-/// TF_MG_DOWN4: prompt down on W4A16 (default), one-term per-token W4A4 rows, or two-term (hi + lo) W4A4 rows.
++/// TF_MG_DOWN4: prompt down on W4A16, one-term per-token or two-term (hi + lo) W4A4 rows (default with MLP4 two).
+ pub const Down4 = enum(u32) { off, one, two };
+-/// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up.
++/// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
+ pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
+ /// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default), both on two-term W4A4 rows, or only qkvg or o.
+ pub const Attn4 = enum(u32) {
+diff --git a/zig/src/platform/environment_muse_glimmer_rules.zig b/zig/src/platform/environment_muse_glimmer_rules.zig
+index 007ec31468..58558de401 100644
+--- a/zig/src/platform/environment_muse_glimmer_rules.zig
++++ b/zig/src/platform/environment_muse_glimmer_rules.zig
+@@ -2,7 +2,7 @@
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
+-    .{ .name = "TF_MG_DOWN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "one", "two" }, .forms = "off (prompt MLP down on W4A16, the default), one (one-term per-token W4A4 rows) or two (two-term hi + lo W4A4 rows)" },
+-    .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off", "two" }, .forms = "prompt (W4A4 gate|up on prompt rows, the default), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down), off (W4A16) or two (two-term W4A4 gate|up on prompt rows)" },
++    .{ .name = "TF_MG_DOWN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "one", "two" }, .forms = "off (prompt MLP down on W4A16; the default unless TF_MG_MLP4 is two), one (one-term per-token W4A4 rows) or two (two-term hi + lo W4A4 rows; the default with TF_MG_MLP4 two)" },
++    .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off", "two" }, .forms = "prompt (one-term W4A4 gate|up on prompt rows), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down), off (W4A16) or two (two-term W4A4 gate|up on prompt rows, the default)" },
+     .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two", "qkvg", "o" }, .forms = "off (prompt attention projections on W4A16, the default), two (qkvg and o on two-term W4A4 rows), qkvg or o (that one only)" },
+ };

@@ -1,0 +1,54 @@
+From a159ae333f9ea2f2fd505550d500e358d26d04cd Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:00:45 +0700
+Subject: [PATCH 014/146] qmmf fix: lean comment and table forms
+
+---
+ zig/kernels/cuda/qmmf_body.cuh | 3 +--
+ zig/src/cuda/qmmf_fix.zig      | 8 ++++----
+ 2 files changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/zig/kernels/cuda/qmmf_body.cuh b/zig/kernels/cuda/qmmf_body.cuh
+index 4263652de6..8af310dcf3 100644
+--- a/zig/kernels/cuda/qmmf_body.cuh
++++ b/zig/kernels/cuda/qmmf_body.cuh
+@@ -289,8 +289,7 @@
+         }
+     }
+ #ifdef TF_QMMF_FIXUP
+-    // Every K slice parks its sums; the tile's last block to arrive adds them in slice order,
+-    // the cluster path's order, so the bits match it without a cluster or a reduce launch.
++    // Slices park their sums; the tile's last block adds them in slice order, the cluster path's bits.
+     if (SK > 1) {
+ #pragma unroll
+         for (int i = 0; i < T::MT; ++i)
+diff --git a/zig/src/cuda/qmmf_fix.zig b/zig/src/cuda/qmmf_fix.zig
+index 7ae01de5cf..34d902fccb 100644
+--- a/zig/src/cuda/qmmf_fix.zig
++++ b/zig/src/cuda/qmmf_fix.zig
+@@ -1,4 +1,4 @@
+-//! Split NVFP4 decode tiles without a cluster: K slices park fp32 sums in lane-owned scratch, the tile's last block adds them in slice order.
++//! Split NVFP4 decode tiles without a cluster: slices park fp32 sums, the tile's last block adds them in order.
+ const std = @import("std");
+ const q = @import("qmmf.zig");
+ const many = @import("qmmf_many.zig");
+@@ -13,7 +13,7 @@ pub const counts: usize = 16384;
+ pub const part_bytes: usize = 16 << 20;
+ const scratch_bytes = counts * 4 + part_bytes;
+ 
+-/// One lane's scratch and entries. The scratch is shared by every call, so the lane's calls must run in one stream order.
++/// One lane's scratch and entries; every call shares the scratch, so the lane's calls keep one stream order.
+ pub const Fix = struct {
+     scratch: u64,
+     tiles: [2][2]Function, // row tile 16 then 32; Out
+@@ -24,8 +24,8 @@ pub const Fix = struct {
+     }
+ };
+ 
+-const tile_symbols = [2][2][:0]const u8{ .{ "tf_qmmf_fix16", "tf_qmmf_fix16_f32" }, .{ "tf_qmmf_fix32", "tf_qmmf_fix32_f32" } };
+-const many_symbols = [2][:0]const u8{ "tf_qmmf_many16f", "tf_qmmf_many32f" };
++const tile_symbols = [_][2][:0]const u8{ .{ "tf_qmmf_fix16", "tf_qmmf_fix16_f32" }, .{ "tf_qmmf_fix32", "tf_qmmf_fix32_f32" } };
++const many_symbols = [_][:0]const u8{ "tf_qmmf_many16f", "tf_qmmf_many32f" };
+ 
+ /// Split FP4 decode calls on `l` take the fixup tiles from here on; release() frees the scratch.
+ pub fn enable(l: *q.Lane, d: *const Driver) !void {

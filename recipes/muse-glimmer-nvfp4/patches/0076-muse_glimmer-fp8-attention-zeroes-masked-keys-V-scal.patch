@@ -1,0 +1,39 @@
+From f4dcdba2336d2dcb82fd929f4c81131733066a4a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:41:24 +0700
+Subject: [PATCH 076/146] muse_glimmer: fp8 attention zeroes masked keys'
+ V-scaled probabilities
+
+A key past the row or below its window can have an unwritten scale; zero
+its P * vscale on partial tiles so a NaN scale cannot reach the product.
+BF16 entries unchanged (identical ISA).
+---
+ zig/kernels/hip/muse_glimmer/attention.hpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/hip/muse_glimmer/attention.hpp b/zig/kernels/hip/muse_glimmer/attention.hpp
+index b00735053e..5a3cb2fa9d 100644
+--- a/zig/kernels/hip/muse_glimmer/attention.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention.hpp
+@@ -124,8 +124,19 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8],
+ #pragma unroll
+     for (int b = 0; b < 4; ++b) {
+         bf16x8 pf;
+-        if constexpr (SF::on) pf = pack8(s[b] * sf.v(b));
+-        else pf = pack8(s[b]);
++        if constexpr (SF::on) {
++            f32x8 pv = s[b] * sf.v(b);
++            if constexpr (PART) {
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    const int key = k0 + 16 * b + 8 * hi + i;
++                    if (key < lo || key > P) pv[i] = 0.f;  // an unwritten key's scale may be NaN
++                }
++            }
++            pf = pack8(pv);
++        } else {
++            pf = pack8(s[b]);
++        }
+ #pragma unroll
+         for (int j = 0; j < 8; ++j) {
+             bf16x8 v = vf(b, j);

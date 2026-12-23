@@ -1,0 +1,4056 @@
+From 163ea997f48dfd2a3928ee1d6f4766c451d27c94 Mon Sep 17 00:00:00 2001
+From: Christopher Swenor <647451+cswenor@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:58:07 -0400
+Subject: [PATCH 001/146] muse_glimmer: add native CUDA family (BF16, ModelOpt
+ NVFP4, DFlash-2, CUDA graphs)
+
+Port of #10478 (9bde6a5878) onto main. Main now owns
+zig/src/families/muse_glimmer/ for the Metal family and the BF16 CUDA
+family, so the family files move unchanged into
+zig/src/families/muse_glimmer/cuda_q/ and the build module becomes
+muse_glimmer_q (zig/build/muse_glimmer_q.zig, test-muse-glimmer-q-host).
+Registration in the CUDA family registry follows separately.
+---
+ zig/build/cuda_engines.zig                    |   1 +
+ zig/build/cuda_kernels.zig                    |   1 +
+ zig/build/cuda_small_hosts.zig                |   1 +
+ zig/build/muse_glimmer_q.zig                  |  22 +
+ zig/kernels/cuda/contract_controls_set.cu     |   1 +
+ .../cuda/contract_muse_glimmer_controls.cuh   |  47 ++
+ zig/kernels/cuda/muse_glimmer.cu              |  58 +++
+ .../core/contract/muse_glimmer_records.zig    |  21 +
+ zig/src/core/contract/registry_joins.zig      |   3 +-
+ zig/src/cuda/kernels.zig                      |   1 +
+ .../families/muse_glimmer/cuda_q/backend.zig  | 447 ++++++++++++++++++
+ .../families/muse_glimmer/cuda_q/config.zig   | 291 ++++++++++++
+ .../families/muse_glimmer/cuda_q/dflash2.zig  | 419 ++++++++++++++++
+ .../muse_glimmer/cuda_q/dflash2_config.zig    | 305 ++++++++++++
+ .../muse_glimmer/cuda_q/dflash2_run.zig       | 423 +++++++++++++++++
+ .../families/muse_glimmer/cuda_q/forward.zig  | 342 ++++++++++++++
+ .../families/muse_glimmer/cuda_q/kernels.zig  | 175 +++++++
+ .../families/muse_glimmer/cuda_q/model.zig    | 373 +++++++++++++++
+ .../muse_glimmer/cuda_q/muse_glimmer.zig      |  33 ++
+ .../families/muse_glimmer/cuda_q/native.zig   | 243 ++++++++++
+ zig/src/families/muse_glimmer/cuda_q/snap.zig | 100 ++++
+ .../families/muse_glimmer/cuda_q/weights.zig  | 285 +++++++++++
+ zig/tests/cuda/contract_elementwise.zig       |   4 +
+ zig/tests/cuda/contract_limits.zig            |   2 +-
+ zig/tests/cuda/contract_muse_glimmer.zig      | 180 +++++++
+ .../fixtures/pocket-serving-approved.tsv      |   2 +-
+ 26 files changed, 3777 insertions(+), 3 deletions(-)
+ create mode 100644 zig/build/muse_glimmer_q.zig
+ create mode 100644 zig/kernels/cuda/contract_muse_glimmer_controls.cuh
+ create mode 100644 zig/kernels/cuda/muse_glimmer.cu
+ create mode 100644 zig/src/core/contract/muse_glimmer_records.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/backend.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/config.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/forward.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/kernels.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/model.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/native.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/snap.zig
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/weights.zig
+ create mode 100644 zig/tests/cuda/contract_muse_glimmer.zig
+
+diff --git a/zig/build/cuda_engines.zig b/zig/build/cuda_engines.zig
+index 879275d70f..227b7df60d 100644
+--- a/zig/build/cuda_engines.zig
++++ b/zig/build/cuda_engines.zig
+@@ -114,6 +114,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+             .{ .name = "nanbeige43_cuda", .module = @import("nanbeige43_cuda.zig").module(b, target, optimize, cuda, core, lanes, dense) },
+             .{ .name = "dots_mocr_cuda", .module = @import("dots_mocr_cuda.zig").module(b, target, optimize, cuda, core, lanes, dense) },
+             .{ .name = "muse_spark", .module = @import("muse.zig").moduleOver(b, target, optimize, cuda, core, lanes, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)) },
++            .{ .name = "muse_glimmer_q", .module = @import("muse_glimmer_q.zig").module(b, target, optimize, cuda, core, lanes) },
+             .{ .name = "hy4_flash_fp8", .module = @import("hy4_flash_fp8.zig").moduleShared(b, target, optimize, cuda, core, lanes, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs), api) },
+             .{ .name = "ricursive_cuda", .module = @import("ricursive_cuda.zig").module(b, target, optimize, cuda, core, lanes) },
+             .{ .name = "ernie5_5_cuda", .module = @import("ernie5_5_cuda.zig").served(b, target, optimize, cuda, core, lanes, api, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs)) },
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 2a30e1d25f..ef3fbb4069 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -289,6 +289,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "muse_dflash2", .src = "muse_spark/dflash2", .flags = glue }, // Muse Spark: DFlash2 convs, top-k, selector walk
+     .{ .name = "muse_experts2", .src = "muse_spark/experts2", .flags = &.{"-O3"}, .min_sm = 80 }, // Muse Spark: 32-member expert tiles
+     .{ .name = "muse_linear", .src = "muse_spark/linear_multi", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 }, // Muse Spark: q/k/v/gate in one launch
++    .{ .name = "muse_glimmer", .flags = glue }, // Muse Glimmer 1.5: W4A16 NVFP4 embedding lookup
+     .{ .name = "drama3_staged_gemv", .flags = glue, .min_sm = 80 },
+     .{ .name = "drama3", .flags = &.{"-O3"} },
+     .{ .name = "drama3_fp8", .flags = &.{"-O3"}, .min_sm = 80 },
+diff --git a/zig/build/cuda_small_hosts.zig b/zig/build/cuda_small_hosts.zig
+index 8e185cdc0b..cd1e85a4ce 100644
+--- a/zig/build/cuda_small_hosts.zig
++++ b/zig/build/cuda_small_hosts.zig
+@@ -5,6 +5,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
+     @import("spark25.zig").host(b, @import("spark25.zig").module(b, host, .debug, cuda, core, lanes), all);
+     @import("lfm2_moe_cuda.zig").host(b, @import("lfm2_moe_cuda.zig").module(b, host, .debug, cuda, core, lanes), all);
+     @import("lfm3_cuda.zig").host(b, @import("lfm3_cuda.zig").module(b, host, .debug, cuda, core, lanes), all);
++    @import("muse_glimmer_q.zig").host(b, @import("muse_glimmer_q.zig").module(b, host, .debug, cuda, core, lanes), all);
+     @import("liquid_cuda.zig").host(b, @import("liquid_cuda.zig").module(b, host, .debug, cuda, core, lanes), all);
+     const dense = @import("cuda_dense.zig").module(b, host, .debug, cuda, core, lanes, @import("cuda_dense.zig").dflashShared(b, host, .debug, core));
+     @import("cuda_dense.zig").host(b, dense, all);
+diff --git a/zig/build/muse_glimmer_q.zig b/zig/build/muse_glimmer_q.zig
+new file mode 100644
+index 0000000000..820ff33222
+--- /dev/null
++++ b/zig/build/muse_glimmer_q.zig
+@@ -0,0 +1,22 @@
++//! Muse Glimmer 1.5 paged NVFP4/BF16 CUDA family module and GPU-free host tests.
++const std = @import("std");
++
++pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module) *std.Build.Module {
++    return b.createModule(.{
++        .root_source_file = b.path("zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .imports = &.{
++            .{ .name = "cuda", .module = cuda },
++            .{ .name = "core", .module = core },
++            .{ .name = "lanes", .module = lanes },
++        },
++    });
++}
++
++pub fn host(b: *std.Build, m: *std.Build.Module, all: *std.Build.Step) void {
++    const run = b.addRunArtifact(b.addTest(.{ .root_module = m }));
++    b.step("test-muse-glimmer-q-host", "Muse Glimmer 1.5 config admission, schedule, cache sizes, snapshots and refusals (no GPU)").dependOn(&run.step);
++    all.dependOn(&run.step);
++}
+diff --git a/zig/kernels/cuda/contract_controls_set.cu b/zig/kernels/cuda/contract_controls_set.cu
+index 375c249f4d..55000394c1 100644
+--- a/zig/kernels/cuda/contract_controls_set.cu
++++ b/zig/kernels/cuda/contract_controls_set.cu
+@@ -30,3 +30,4 @@
+ #include "contract_inkling2_controls.cuh"
+ #include "contract_wrows_controls.cuh"
+ #include "contract_inkling2_conv_old.cuh"
++#include "contract_muse_glimmer_controls.cuh"
+diff --git a/zig/kernels/cuda/contract_muse_glimmer_controls.cuh b/zig/kernels/cuda/contract_muse_glimmer_controls.cuh
+new file mode 100644
+index 0000000000..647acd6d9d
+--- /dev/null
++++ b/zig/kernels/cuda/contract_muse_glimmer_controls.cuh
+@@ -0,0 +1,47 @@
++// Planted control for muse_glimmer.cu: tf_mg_embed_nvfp4 omitting scale2 (drops global FP32 tensor scale).
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <stdint.h>
++#include "common/fp_pairs.cuh"
++
++extern "C" __global__ void __launch_bounds__(256) tf_ctl_mg_embed_nvfp4(
++    const int* __restrict__ ids,
++    const uint8_t* __restrict__ codes,
++    const uint8_t* __restrict__ scales,
++    float scale2,
++    __nv_bfloat16* __restrict__ out,
++    int d) {
++    (void)scale2;
++    const int64_t r = blockIdx.x;
++    const int g = blockIdx.y * 256 + threadIdx.x;
++    const int ng = d >> 4;
++    if (g >= ng) return;
++    static constexpr float lut[16] = {
++        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
++       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
++    };
++    const int64_t tok = ids[r];
++    const float sc = tf_common::e4m3f(scales[tok * ng + g]);
++    const uint2 packed = *reinterpret_cast<const uint2*>(codes + (tok * ng + g) * 8);
++    const uint32_t words[2] = { packed.x, packed.y };
++    uint4 o0, o1;
++    __nv_bfloat162* dst[2] = {
++        reinterpret_cast<__nv_bfloat162*>(&o0),
++        reinterpret_cast<__nv_bfloat162*>(&o1),
++    };
++#pragma unroll
++    for (int w = 0; w < 2; ++w) {
++        const uint32_t v = words[w];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float a = __fmul_rn(lut[(v >> (8 * i)) & 0xFu], sc);
++            const float b = __fmul_rn(lut[(v >> (8 * i + 4)) & 0xFu], sc);
++            dst[w][i] = __floats2bfloat162_rn(a, b);
++        }
++    }
++    __nv_bfloat16* row = out + r * d + g * 16;
++    *reinterpret_cast<uint4*>(row) = o0;
++    *reinterpret_cast<uint4*>(row + 8) = o1;
++}
+diff --git a/zig/kernels/cuda/muse_glimmer.cu b/zig/kernels/cuda/muse_glimmer.cu
+new file mode 100644
+index 0000000000..cb213365a4
+--- /dev/null
++++ b/zig/kernels/cuda/muse_glimmer.cu
+@@ -0,0 +1,58 @@
++// Muse Glimmer 1.5 CUDA W4A16 NVFP4 embedding lookup (group 16, E2M1 + E4M3FN + FP32 scale2).
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <stdint.h>
++#include "common/fp_pairs.cuh"
++
++namespace tf_muse_glimmer {
++
++constexpr int NT = 256;
++
++__device__ __forceinline__ float e2m1(uint32_t nib) {
++    static constexpr float lut[16] = {
++        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
++       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
++    };
++    return lut[nib & 0xFu];
++}
++
++}  // namespace tf_muse_glimmer
++
++using namespace tf_muse_glimmer;
++
++// out[r, 16*g + i] = bf16(e2m1(nibble) * e4m3(scales[tok, g]) * scale2), tok = ids[r], d % 16 == 0.
++extern "C" __global__ void __launch_bounds__(NT) tf_mg_embed_nvfp4(
++    const int* __restrict__ ids,
++    const uint8_t* __restrict__ codes,
++    const uint8_t* __restrict__ scales,
++    float scale2,
++    __nv_bfloat16* __restrict__ out,
++    int d) {
++    const int64_t r = blockIdx.x;
++    const int g = blockIdx.y * NT + threadIdx.x;
++    const int ng = d >> 4;
++    if (g >= ng) return;
++    const int64_t tok = ids[r];
++    const float sc = __fmul_rn(tf_common::e4m3f(scales[tok * ng + g]), scale2);
++    const uint2 packed = *reinterpret_cast<const uint2*>(codes + (tok * ng + g) * 8);
++    const uint32_t words[2] = { packed.x, packed.y };
++    uint4 o0, o1;
++    __nv_bfloat162* dst[2] = {
++        reinterpret_cast<__nv_bfloat162*>(&o0),
++        reinterpret_cast<__nv_bfloat162*>(&o1),
++    };
++#pragma unroll
++    for (int w = 0; w < 2; ++w) {
++        const uint32_t v = words[w];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float a = __fmul_rn(e2m1(v >> (8 * i)), sc);
++            const float b = __fmul_rn(e2m1(v >> (8 * i + 4)), sc);
++            dst[w][i] = __floats2bfloat162_rn(a, b);
++        }
++    }
++    __nv_bfloat16* row = out + r * d + g * 16;
++    *reinterpret_cast<uint4*>(row) = o0;
++    *reinterpret_cast<uint4*>(row + 8) = o1;
++}
+diff --git a/zig/src/core/contract/muse_glimmer_records.zig b/zig/src/core/contract/muse_glimmer_records.zig
+new file mode 100644
+index 0000000000..661ab037eb
+--- /dev/null
++++ b/zig/src/core/contract/muse_glimmer_records.zig
+@@ -0,0 +1,21 @@
++//! Muse Glimmer 1.5 CUDA kernel records: W4A16 NVFP4 embedding lookup (nvcc 13.0, sm_80..sm_121).
++const std = @import("std");
++const registry = @import("registry.zig");
++const R = registry.CudaRecord;
++
++pub const cuda = [_]R{
++    .{
++        .launch = .{ .name = "muse_glimmer tf_mg_embed_nvfp4", .image = "muse_glimmer", .symbol = "tf_mg_embed_nvfp4", .threads = 256 },
++        .usage = .{
++            .{ .regs = 31, .static = 0, .bound = 256 },
++            .{ .regs = 32, .static = 0, .bound = 256 },
++            .{ .regs = 32, .static = 0, .bound = 256 },
++            .{ .regs = 39, .static = 0, .bound = 256 },
++            .{ .regs = 39, .static = 0, .bound = 256 },
++        },
++    },
++};
++
++test "Muse Glimmer records: tf_mg_embed_nvfp4 fits every SM by its measured record" {
++    for (cuda) |r| try std.testing.expectEqual(@as(usize, 0), try registry.checkCuda(std.testing.allocator, &.{r}, true));
++}
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index 8e78e59b60..29e860792b 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -55,7 +55,8 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
+     @import("hy4_ihc_hc_records.zig").cuda ++
+     @import("hy4_route_rows_records.zig").cuda ++
+     @import("hy4_mla_paged_records.zig").cuda ++
+-    @import("fitq_cuda_records.zig").cuda;
++    @import("fitq_cuda_records.zig").cuda ++
++    @import("muse_glimmer_records.zig").cuda;
+ pub const nvcc_132_after = @import("registry_learning.zig").cuda_132 ++
+     @import("paging_pending.zig").cuda_132 ++
+     @import("lfm2_moe_cuda_records.zig").cuda_132 ++
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index b627cdff98..57b1d2b673 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -284,6 +284,7 @@ pub const train_attn: []const u8 = if (available) &Blob("fatbin_train_attn").byt
+ pub const flashnext_train: []const u8 = if (available) &Blob("fatbin_flashnext_train").bytes else &.{};
+ pub const attn_train: []const u8 = if (available) &Blob("fatbin_attn_train").bytes else &.{};
+ pub const qwen27_train: []const u8 = if (available) &Blob("fatbin_qwen27_train").bytes else &.{};
++pub const muse_glimmer: []const u8 = if (available) &Blob("fatbin_muse_glimmer").bytes else &.{};
+ 
+ test "covers restricts minor fallback to sm_8x and keeps sm_70 exact-match only" {
+     try std.testing.expect(covers(&.{70}, 70));
+diff --git a/zig/src/families/muse_glimmer/cuda_q/backend.zig b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+new file mode 100644
+index 0000000000..2f1e0aaf90
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+@@ -0,0 +1,447 @@
++//! Muse Glimmer 1.5 lanes.Backend: chunked prefill, paged KV pool, exact verify, prompt snapshots.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const kv = @import("core").kv_pool;
++const c = @import("config.zig");
++const kern = @import("kernels.zig");
++const mdl = @import("model.zig");
++const snap = @import("snap.zig");
++
++const be = lanes.backend;
++const Stream = lanes.Stream;
++const Pick = cuda.tree_round.Pick;
++
++pub const prompt_rows: usize = mdl.prompt_rows;
++pub const round_rows: usize = mdl.round_rows;
++pub const max_window: usize = 16;
++const ring: usize = 1024;
++
++pub fn pagesFor(prompt: usize, max_new: usize) usize {
++    return (prompt + max_new + max_window + kern.page - 1) / kern.page;
++}
++
++const Lane = struct {
++    slot: usize,
++    len: u64 = 0,
++    hi: u64 = 0,
++    base: u64 = 0,
++    rows: std.ArrayList(u32) = .empty,
++    last: u64,
++    rule: u64,
++    sampled: bool = false,
++    fill: ?usize = null,
++    lease: kv.Lease = .{},
++};
++
++pub const Backend = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    m: *mdl.Model,
++    k: *const kern.Kernels,
++    s: cuda.Stream,
++    lanes: std.AutoHashMapUnmanaged(*const Stream, Lane) = .empty,
++    free: []bool,
++    tok: cuda.DeviceBuffer,
++    picks: cuda.DeviceBuffer,
++    greedy: []bool,
++    meta: cuda.DeviceBuffer,
++    slot_bufs: []cuda.DeviceBuffer,
++    next: u64 = 0,
++    pool: ?kv.Pool = null,
++
++    pub fn openBytes(slots: usize) usize {
++        return (ring + round_rows) * (4 + @sizeOf(Pick)) + round_rows * 16 + slots * (c.vocab * 2 + @sizeOf(cuda.sample.Rule));
++    }
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, m: *mdl.Model, k: *const kern.Kernels, s: cuda.Stream) !Backend {
++        const free = try gpa.alloc(bool, m.slotCap());
++        errdefer gpa.free(free);
++        @memset(free, true);
++        const greedy = try gpa.alloc(bool, ring + round_rows);
++        errdefer gpa.free(greedy);
++        @memset(greedy, true);
++        var tok = try cuda.DeviceBuffer.alloc(d, (ring + round_rows) * 4);
++        errdefer tok.free();
++        var picks = try cuda.DeviceBuffer.alloc(d, (ring + round_rows) * @sizeOf(Pick));
++        errdefer picks.free();
++        var meta = try cuda.DeviceBuffer.alloc(d, round_rows * 16);
++        errdefer meta.free();
++        const bufs = try gpa.alloc(cuda.DeviceBuffer, 2 * m.slotCap());
++        errdefer gpa.free(bufs);
++        var made: usize = 0;
++        errdefer for (bufs[0..made]) |*b| b.free();
++        for (bufs, 0..) |*b, i| {
++            b.* = try cuda.DeviceBuffer.alloc(d, if (i % 2 == 0) c.vocab * 2 else @sizeOf(cuda.sample.Rule));
++            made += 1;
++        }
++        return .{
++            .gpa = gpa,
++            .d = d,
++            .m = m,
++            .k = k,
++            .s = s,
++            .free = free,
++            .tok = tok,
++            .picks = picks,
++            .greedy = greedy,
++            .meta = meta,
++            .slot_bufs = bufs,
++        };
++    }
++
++    pub fn attach(x: *Backend, extra: u32, pages: usize) !void {
++        if (x.pool != null) return error.BadAttach;
++        var pool = try kv.Pool.init(x.gpa, @intCast(pages), x.m.pageElems() * 2);
++        errdefer pool.deinit();
++        try x.m.attach(x.s, extra, pages);
++        x.pool = pool;
++    }
++
++    pub fn admits(x: *const Backend, prompt: u32, max_new: u32) bool {
++        if (!x.fitsContext(prompt, max_new)) return true;
++        if (x.freeSlot() == null) return false;
++        if (x.pool) |*p| return p.fits(pagesFor(prompt, max_new));
++        return true;
++    }
++
++    pub fn deinit(x: *Backend) void {
++        var it = x.lanes.valueIterator();
++        while (it.next()) |l| {
++            if (x.pool) |*p| p.finish(&l.lease);
++            l.rows.deinit(x.gpa);
++        }
++        x.lanes.deinit(x.gpa);
++        if (x.pool) |*p| p.deinit();
++        for (x.slot_bufs) |*b| b.free();
++        x.gpa.free(x.slot_bufs);
++        x.meta.free();
++        x.picks.free();
++        x.tok.free();
++        x.gpa.free(x.greedy);
++        x.gpa.free(x.free);
++    }
++
++    pub fn backend(x: *Backend) be.Backend {
++        return .{ .ptr = x, .vtable = &vtable };
++    }
++
++    const vtable: be.Backend.VTable = .{
++        .prefill = prefill,
++        .prefill_step = prefillStep,
++        .first = first,
++        .queue = queue,
++        .read = read,
++        .verify = verify,
++        .keep = keep,
++        .draft = draft,
++        .release = release,
++        .prepare_features = prepareFeatures,
++        .features = features,
++        .reports_fill = true,
++    };
++
++    pub fn facts(x: *const Backend) lanes.Model {
++        return .{
++            .exact_width = max_window,
++            .gpu_tokens = false,
++            .mtp = false,
++            .speculate = false,
++            .hidden_rows = true,
++            .batch_rows = round_rows,
++            .max_streams = @intCast(@min(x.m.slotCap(), round_rows)),
++        };
++    }
++
++    fn self(ptr: *anyopaque) *Backend {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    fn upload(x: *Backend, dst: u64, bytes: []const u8) !void {
++        try cuda.copy_source.enqueue(x.d, dst, bytes, x.s);
++    }
++
++    fn drawRows(x: *Backend, l: *const Lane, logits: u64, row0: usize, rows: usize, position0: u64, at: usize, meta_at: usize) !void {
++        const v = c.vocab;
++        const src = logits + row0 * v * 2;
++        @memset(x.greedy[at..][0..rows], !l.sampled);
++        if (!l.sampled) return x.k.round.argmax(x.s, src, x.picks.ptr + at * @sizeOf(Pick), rows, v, v);
++        const meta = [4]i32{ @intCast(position0 - 1), 0, 0, 0 };
++        const mp = x.meta.ptr + meta_at * 16;
++        try x.upload(mp, std.mem.asBytes(&meta));
++        try x.k.draws.draw(x.s, src, v, l.rule, mp, 0, x.tok.ptr + at * 4, rows, null, null);
++    }
++
++    fn tokens(x: *Backend, at: usize, out: []u32) !void {
++        try x.s.synchronize();
++        var picks: [round_rows]Pick = undefined;
++        try x.tok.download(at * 4, std.mem.sliceAsBytes(out));
++        try x.picks.download(at * @sizeOf(Pick), std.mem.sliceAsBytes(picks[0..out.len]));
++        for (out, picks[0..out.len], x.greedy[at..][0..out.len]) |*t, p, g| if (g) {
++            if (p.nonfinite != 0) return error.NonFiniteLogits;
++            t.* = p.token;
++        };
++    }
++
++    pub fn saveState(x: *Backend, owner: ?*anyopaque, at: u32) !*snap.Saved {
++        const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
++        const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++        if ((l.fill orelse l.len) != at) return error.NotAtMark;
++        const saved = try snap.save(x.gpa, x.m, x.s, l.slot, at);
++        return saved;
++    }
++
++    pub fn restoreState(x: *Backend, owner: ?*anyopaque, k: *const snap.Saved) !void {
++        const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
++        const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++        try snap.restore(x.m, x.s, l.slot, k);
++        l.len = k.at;
++    }
++
++    pub fn dropState(x: *Backend, k: *snap.Saved) void {
++        snap.drop(x.gpa, k);
++    }
++
++    fn freeSlot(x: *const Backend) ?usize {
++        return std.mem.indexOfScalar(bool, x.free[0..x.m.slots], true);
++    }
++
++    fn fitsContext(x: *const Backend, prompt: usize, max_new: usize) bool {
++        return prompt + max_new + max_window <= x.m.context;
++    }
++
++    const Map = struct {
++        x: *Backend,
++        slot: usize,
++        fn write(ctx: *anyopaque, ids: []const u32, from: usize) anyerror!void {
++            const m: *const Map = @ptrCast(@alignCast(ctx));
++            try m.x.m.mapPages(m.x.s, m.slot, ids[from..], from);
++        }
++    };
++
++    fn takeSlot(x: *Backend, lease: *kv.Lease, prompt: usize, max_new: usize) !usize {
++        const slot = x.freeSlot() orelse return error.NoFreeSlot;
++        const p = if (x.pool) |*p| p else return slot;
++        const n = pagesFor(prompt, max_new);
++        try p.promise(lease, n);
++        errdefer p.finish(lease);
++        var map: Map = .{ .x = x, .slot = slot };
++        try p.cover(lease, n, .{ .ctx = &map, .write = Map.write });
++        return slot;
++    }
++
++    fn dropLane(x: *Backend, s: *const Stream) void {
++        if (x.lanes.fetchRemove(s)) |kv_entry| {
++            var l = kv_entry.value;
++            if (x.pool) |*p| {
++                x.m.unmapPages(x.s, l.slot);
++                p.finish(&l.lease);
++            }
++            l.rows.deinit(x.gpa);
++            x.free[l.slot] = true;
++        }
++    }
++
++    fn opening(x: *Backend, s: *Stream) !*Lane {
++        const p = s.prompt();
++        if (p.len == 0) return error.EmptyPrompt;
++        if (s.images.len > 0) return error.MuseGlimmerTextOnly;
++        if (!x.fitsContext(p.len, s.max_new)) return error.PastContext;
++        const got = try x.lanes.getOrPut(x.gpa, s);
++        if (!got.found_existing) {
++            var lease: kv.Lease = .{};
++            const slot = x.takeSlot(&lease, p.len, s.max_new) catch |e| {
++                x.lanes.removeByPtr(got.key_ptr);
++                return e;
++            };
++            x.free[slot] = false;
++            got.value_ptr.* = .{
++                .slot = slot,
++                .last = x.slot_bufs[2 * slot].ptr,
++                .rule = x.slot_bufs[2 * slot + 1].ptr,
++                .lease = lease,
++            };
++        }
++        const l = got.value_ptr;
++        l.sampled = false;
++        if (cuda.sample.ruleFor(s.sampling)) |r| {
++            try x.upload(l.rule, std.mem.asBytes(&r));
++            l.sampled = true;
++        }
++        s.cached = 0;
++        l.fill = x.resumeAt(s, l, p.len);
++        s.fill_at.store(@intCast(l.fill.?), .monotonic);
++        return l;
++    }
++
++    fn resumeAt(x: *Backend, s: *Stream, l: *const Lane, len: usize) usize {
++        const saved = s.reuse.saved orelse return 0;
++        const k: *const snap.Saved = @ptrCast(@alignCast(saved));
++        if (k.at != s.reuse.at or k.at == 0 or k.at >= len) {
++            s.reuse_failed = true;
++            return 0;
++        }
++        snap.restore(x.m, x.s, l.slot, k) catch {
++            s.reuse_failed = true;
++            return 0;
++        };
++        s.cached = k.at;
++        return k.at;
++    }
++
++    fn chunk(x: *Backend, s: *Stream, l: *Lane) !bool {
++        const p = s.prompt();
++        const at = l.fill.?;
++        if (s.isCancelled()) return error.Cancelled;
++        var end = @min(p.len, (at / prompt_rows + 1) * prompt_rows);
++        for (s.reuse.marks) |mk| if (mk > at and mk < end) {
++            end = mk;
++        };
++        const done = end == p.len;
++        const ch: mdl.Chain = .{ .slot = l.slot, .p0 = at, .tokens = p[at..end] };
++        try mdl.forward(x.m, x.k, x.s, &.{ch}, true, end - at - 1, @intFromBool(done));
++        if (done) try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits, c.vocab * 2, x.s.handle), "cuMemcpyDtoDAsync");
++        s.fill_at.store(@intCast(end), .monotonic);
++        l.fill = if (done) null else end;
++        l.hi = @max(l.hi, @as(u64, end));
++        if (done) l.len = p.len;
++        if (s.reuse.hook) |hk| {
++            const end_at: u32 = @intCast(end);
++            if (std.mem.indexOfScalar(u32, s.reuse.marks, end_at) != null) hk.at(hk.ptr, s, end_at);
++        }
++        return done;
++    }
++
++    fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
++        const x = self(ptr);
++        const l = try x.opening(s);
++        errdefer x.dropLane(s);
++        while (!try x.chunk(s, l)) {}
++    }
++
++    fn prefillStep(ptr: *anyopaque, s: *Stream, _: u32) anyerror!bool {
++        const x = self(ptr);
++        const going = if (x.lanes.getPtr(s)) |l| l.fill != null else false;
++        const l = if (going) x.lanes.getPtr(s).? else try x.opening(s);
++        errdefer x.dropLane(s);
++        return x.chunk(s, l);
++    }
++
++    fn handle(x: *Backend) usize {
++        const h = x.next;
++        x.next += 1;
++        return @intCast(h % ring);
++    }
++
++    fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
++        const x = self(ptr);
++        const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++        if (position != l.len or l.fill != null) return error.PositionMismatch;
++        const h = x.next;
++        try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0);
++        return h;
++    }
++
++    fn value(x: *Backend, feed: be.Feed) !u32 {
++        return switch (feed) {
++            .value => |v| v,
++            .handle => |h| read(x, h),
++        };
++    }
++
++    fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
++        const x = self(ptr);
++        const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++        const t = try x.value(feed);
++        if (position != l.len + 1) return error.PositionMismatch;
++        try mdl.forward(x.m, x.k, x.s, &.{.{ .slot = l.slot, .p0 = l.len, .tokens = &.{t} }}, false, 0, 1);
++        l.len += 1;
++        l.hi = @max(l.hi, l.len);
++        const h = x.next;
++        try x.drawRows(l, x.m.s.logits, 0, 1, position, x.handle(), 0);
++        return h;
++    }
++
++    fn read(ptr: *anyopaque, h: u64) anyerror!u32 {
++        const x = self(ptr);
++        if (h >= x.next or x.next - h > ring) return error.NoSuchToken;
++        var out: [1]u32 = undefined;
++        try x.tokens(@intCast(h % ring), &out);
++        return out[0];
++    }
++
++    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
++        const x = self(ptr);
++        const chains = try x.gpa.alloc(mdl.Chain, windows.len);
++        defer x.gpa.free(chains);
++        var total: usize = 0;
++        for (windows, chains) |w, *ch| {
++            if (w.held != 0) return error.NoHeldDrafts;
++            if (w.parents != null) return error.ChainsOnly;
++            if (w.masks.len != 0) return error.StructuresUnsupported;
++            const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
++            if (w.rows() > max_window) return error.WindowTooWide;
++            l.base = l.len;
++            l.rows.clearRetainingCapacity();
++            try l.rows.append(x.gpa, w.pending);
++            try l.rows.appendSlice(x.gpa, w.tokens);
++            for (w.positions, 0..) |pos, r| if (pos != l.base + r + 1) return error.PositionMismatch;
++            ch.* = .{ .slot = l.slot, .p0 = l.base, .tokens = l.rows.items };
++            total += l.rows.items.len;
++        }
++        if (total > round_rows) return error.RoundTooWide;
++        try mdl.forward(x.m, x.k, x.s, chains, false, 0, total);
++        var at: usize = 0;
++        for (windows, 0..) |w, i| {
++            const l = x.lanes.getPtr(w.stream).?;
++            try x.drawRows(l, x.m.s.logits, at, l.rows.items.len, w.positions[0], ring + at, i);
++            at += l.rows.items.len;
++        }
++        var got: [round_rows]u32 = undefined;
++        try x.tokens(ring, got[0..total]);
++        at = 0;
++        for (windows, out) |w, o| {
++            const l = x.lanes.getPtr(w.stream).?;
++            const n = l.rows.items.len;
++            @memcpy(o.sampled[0..n], got[at..][0..n]);
++            @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
++            l.len = l.base + n;
++            l.hi = @max(l.hi, l.len);
++            at += n;
++        }
++    }
++
++    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
++        const x = self(ptr);
++        for (windows, paths) |w, path| {
++            const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
++            if (path.len == 0 or path.len > l.rows.items.len) return error.BadKeepPath;
++            for (path, 0..) |idx, i| if (idx != i) return error.ChainsOnly;
++            l.len = l.base + path.len;
++        }
++    }
++
++    fn draft(_: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
++        for (requests) |r| if (r.depth != 0 or r.lanes != null) return error.NoDraftHead;
++    }
++
++    fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
++        const x = self(ptr);
++        if (x.lanes.count() != 0) return error.TapsAfterStreams;
++        try x.m.setTaps(x.s, taps);
++    }
++
++    fn features(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
++        const x = self(ptr);
++        if (taps.len != x.m.n_taps or !std.mem.eql(u32, taps, x.m.taps[0..x.m.n_taps])) return error.TapsMismatch;
++        const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++        const at = x.m.tapRing(l.slot) orelse return error.NoTaps;
++        const held_from = l.hi -| mdl.tap_rows;
++        if (count == 0 or start + count > l.hi or start + count <= held_from) return error.RowsNotHeld;
++        return .{ .buffer = at, .offset = start, .rows = count, .row_bytes = @intCast(x.m.tapRowBytes()), .space = .device, .dtype = .bf16 };
++    }
++
++    fn release(ptr: *anyopaque, s: *Stream) void {
++        self(ptr).dropLane(s);
++    }
++};
+diff --git a/zig/src/families/muse_glimmer/cuda_q/config.zig b/zig/src/families/muse_glimmer/cuda_q/config.zig
+new file mode 100644
+index 0000000000..351b4f0b57
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/config.zig
+@@ -0,0 +1,291 @@
++//! Muse Glimmer 1.5 admission: strict config.json validation, BF16/NVFP4 schemes, 52-layer schedule.
++const std = @import("std");
++
++pub const vocab: usize = 202048;
++pub const hidden: usize = 6656;
++pub const intermediate: usize = 19968;
++pub const layers: usize = 52;
++pub const query_heads: usize = 32;
++pub const kv_heads: usize = 2;
++pub const head_dim: usize = 128;
++pub const q_width: usize = query_heads * head_dim; // 4096
++pub const kv_width: usize = kv_heads * head_dim; // 256
++pub const sliding_window: usize = 2048;
++pub const rope_theta: f64 = 500000.0;
++pub const default_rms_eps: f32 = 1e-5;
++pub const default_post_eps: f32 = 1e-8;
++pub const default_qk_scale: f32 = 3.87;
++pub const default_softcap: f32 = 20.0;
++pub const default_output_multiplier: f32 = 0.19611613513818404;
++
++pub const Scheme = enum { bf16, nvfp4 };
++
++pub const Error = error{
++    BadMuseGlimmerConfig,
++    BadMuseGlimmerContext,
++    BadMuseGlimmerEos,
++    UnsupportedMuseGlimmerGeometry,
++    UnsupportedMuseGlimmerSchedule,
++    UnsupportedMuseGlimmerRotary,
++    UnsupportedMuseGlimmerQuantization,
++} || std.json.ParseError(std.json.Scanner);
++
++pub const Config = struct {
++    scheme: Scheme,
++    context: usize,
++    has_vision: bool = false,
++    text_prefix: bool = true, // true: model.language_model.*, false: model.*
++    rms_norm_eps: f32 = default_rms_eps,
++    post_norm_eps: f32 = default_post_eps,
++    qk_scale_factor: f32 = default_qk_scale,
++    output_multiplier: f32 = default_output_multiplier,
++    final_logit_softcapping: f32 = default_softcap,
++    rope_theta: f64 = rope_theta,
++    eos: [4]u32 = .{ 200001, 200008, 0, 0 },
++    eos_count: usize = 2,
++
++    pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
++        const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++        defer gpa.free(path);
++        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
++        defer gpa.free(bytes);
++        var cfg = try parse(gpa, bytes);
++        // Prefer generation_config.json EOS list when present (adds <|eot|> 200008 alongside <|end_of_text|> 200001).
++        const gen_path = try std.fs.path.join(gpa, &.{ dir, "generation_config.json" });
++        defer gpa.free(gen_path);
++        if (std.Io.Dir.cwd().readFileAlloc(io, gen_path, gpa, .limited(1 << 20))) |gbytes| {
++            defer gpa.free(gbytes);
++            parseGenEos(gpa, gbytes, &cfg) catch {};
++        } else |_| {}
++        return cfg;
++    }
++
++    pub fn eosSlice(self: *const Config) []const u32 {
++        return self.eos[0..self.eos_count];
++    }
++};
++
++/// Whether layer `index` is a global NoPE full-attention layer: every fourth (3, 7, ..., 51).
++pub fn isFull(index: usize) bool {
++    return index % 4 == 3;
++}
++
++pub fn fullLayers() usize {
++    return layers / 4; // 13
++}
++
++pub fn slidingLayers() usize {
++    return layers - fullLayers(); // 39
++}
++
++fn asObject(v: std.json.Value) Error!std.json.ObjectMap {
++    return if (v == .object) v.object else error.BadMuseGlimmerConfig;
++}
++
++fn reqField(o: std.json.ObjectMap, key: []const u8) Error!std.json.Value {
++    return o.get(key) orelse error.BadMuseGlimmerConfig;
++}
++
++fn asInt(v: std.json.Value) Error!i64 {
++    return if (v == .integer) v.integer else error.BadMuseGlimmerConfig;
++}
++
++fn asNum(v: std.json.Value) Error!f64 {
++    return switch (v) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => error.BadMuseGlimmerConfig,
++    };
++}
++
++fn isStr(v: ?std.json.Value, expected: []const u8) bool {
++    const s = v orelse return false;
++    return s == .string and std.mem.eql(u8, s.string, expected);
++}
++
++fn parseEosVal(v: std.json.Value, cfg: *Config) Error!void {
++    switch (v) {
++        .integer => |i| {
++            if (i < 0 or i >= vocab) return error.BadMuseGlimmerEos;
++            cfg.eos = .{ @intCast(i), 0, 0, 0 };
++            cfg.eos_count = 1;
++        },
++        .array => |arr| {
++            if (arr.items.len == 0 or arr.items.len > cfg.eos.len) return error.BadMuseGlimmerEos;
++            cfg.eos = .{ 0, 0, 0, 0 };
++            for (arr.items, 0..) |item, idx| {
++                const id = try asInt(item);
++                if (id < 0 or id >= vocab) return error.BadMuseGlimmerEos;
++                cfg.eos[idx] = @intCast(id);
++            }
++            cfg.eos_count = arr.items.len;
++        },
++        else => return error.BadMuseGlimmerEos,
++    }
++}
++
++fn parseGenEos(gpa: std.mem.Allocator, bytes: []const u8, cfg: *Config) !void {
++    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
++    defer parsed.deinit();
++    const o = try asObject(parsed.value);
++    if (o.get("eos_token_id")) |v| try parseEosVal(v, cfg);
++}
++
++fn parseScheme(root: std.json.ObjectMap) Error!Scheme {
++    const qv = root.get("quantization_config") orelse {
++        if (root.get("dtype")) |dt| {
++            if (!isStr(dt, "bfloat16")) return error.UnsupportedMuseGlimmerQuantization;
++        }
++        return .bf16;
++    };
++    if (qv == .null) return .bf16;
++    const qo = try asObject(qv);
++    if (!isStr(qo.get("quant_method"), "modelopt")) return error.UnsupportedMuseGlimmerQuantization;
++    if (!isStr(qo.get("quant_algo"), "MIXED_PRECISION")) return error.UnsupportedMuseGlimmerQuantization;
++    if (qo.get("kv_cache_quant_algo")) |kvq| {
++        if (kvq != .null) return error.UnsupportedMuseGlimmerQuantization;
++    }
++    const qlv = qo.get("quantized_layers") orelse return error.UnsupportedMuseGlimmerQuantization;
++    const qlo = try asObject(qlv);
++    var text_entries: usize = 0;
++    var it = qlo.iterator();
++    while (it.next()) |entry| {
++        const k = entry.key_ptr.*;
++        if (std.mem.startsWith(u8, k, "model.vision")) continue;
++        const lo = try asObject(entry.value_ptr.*);
++        const algo_ok = isStr(lo.get("quant_algo"), "NVFP4") or isStr(lo.get("quant_algo"), "W4A16_NVFP4");
++        if (!algo_ok) return error.UnsupportedMuseGlimmerQuantization;
++        const gs = try asInt(try reqField(lo, "group_size"));
++        if (gs != 16) return error.UnsupportedMuseGlimmerQuantization;
++        text_entries += 1;
++    }
++    if (text_entries == 0) return error.UnsupportedMuseGlimmerQuantization;
++    return .nvfp4;
++}
++
++pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) Error!Config {
++    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
++    defer parsed.deinit();
++    const root = try asObject(parsed.value);
++    const mt = root.get("model_type") orelse return error.BadMuseGlimmerConfig;
++    const is_mm = isStr(mt, "muse_glimmer");
++    const is_text = isStr(mt, "muse_glimmer_text");
++    if (!is_mm and !is_text) return error.BadMuseGlimmerConfig;
++
++    const text = if (is_mm) try asObject(try reqField(root, "text_config")) else root;
++    const scheme = try parseScheme(root);
++
++    if ((try asInt(try reqField(text, "hidden_size"))) != hidden) return error.UnsupportedMuseGlimmerGeometry;
++    if ((try asInt(try reqField(text, "intermediate_size"))) != intermediate) return error.UnsupportedMuseGlimmerGeometry;
++    if ((try asInt(try reqField(text, "num_hidden_layers"))) != layers) return error.UnsupportedMuseGlimmerGeometry;
++    if ((try asInt(try reqField(text, "num_attention_heads"))) != query_heads) return error.UnsupportedMuseGlimmerGeometry;
++    if ((try asInt(try reqField(text, "num_key_value_heads"))) != kv_heads) return error.UnsupportedMuseGlimmerGeometry;
++    if ((try asInt(try reqField(text, "head_dim"))) != head_dim) return error.UnsupportedMuseGlimmerGeometry;
++    if ((try asInt(try reqField(text, "vocab_size"))) != vocab) return error.UnsupportedMuseGlimmerGeometry;
++    if ((try asInt(try reqField(text, "sliding_window"))) != sliding_window) return error.UnsupportedMuseGlimmerGeometry;
++    if (text.get("attention_bias")) |b| if (b != .bool or b.bool) return error.UnsupportedMuseGlimmerGeometry;
++    if (text.get("tie_word_embeddings")) |b| if (b != .bool or b.bool) return error.UnsupportedMuseGlimmerGeometry;
++    if (text.get("hidden_activation")) |a| if (!isStr(a, "silu")) return error.UnsupportedMuseGlimmerGeometry;
++
++    const max_pos = try asInt(try reqField(text, "max_position_embeddings"));
++    if (max_pos < 4096 or max_pos > 1 << 24) return error.BadMuseGlimmerContext;
++
++    const lt = try reqField(text, "layer_types");
++    if (lt != .array or lt.array.items.len != layers) return error.UnsupportedMuseGlimmerSchedule;
++    for (lt.array.items, 0..) |item, i| {
++        const want = if (isFull(i)) "full_attention" else "sliding_attention";
++        if (!isStr(item, want)) return error.UnsupportedMuseGlimmerSchedule;
++    }
++
++    const theta_arr = try reqField(text, "layer_rope_theta");
++    if (theta_arr != .array or theta_arr.array.items.len != layers) return error.UnsupportedMuseGlimmerRotary;
++    for (theta_arr.array.items, 0..) |item, i| {
++        const v = try asNum(item);
++        if (isFull(i)) {
++            if (v != 0.0) return error.UnsupportedMuseGlimmerRotary;
++        } else {
++            if (@abs(v - rope_theta) > 1e-3) return error.UnsupportedMuseGlimmerRotary;
++        }
++    }
++
++    if (text.get("rope_parameters")) |rpv| {
++        const rp = try asObject(rpv);
++        if (!isStr(rp.get("rope_type"), "default")) return error.UnsupportedMuseGlimmerRotary;
++        const rt = try asNum(try reqField(rp, "rope_theta"));
++        if (@abs(rt - rope_theta) > 1e-3) return error.UnsupportedMuseGlimmerRotary;
++    }
++
++    const rms_eps: f32 = if (text.get("rms_norm_eps")) |v| @floatCast(try asNum(v)) else default_rms_eps;
++    const post_eps: f32 = if (text.get("post_norm_eps")) |v| @floatCast(try asNum(v)) else default_post_eps;
++    const qk_scale: f32 = if (text.get("qk_scale_factor")) |v| @floatCast(try asNum(v)) else default_qk_scale;
++    const out_mult: f32 = if (text.get("output_multiplier")) |v| @floatCast(try asNum(v)) else default_output_multiplier;
++    const softcap: f32 = if (text.get("final_logit_softcapping")) |v| @floatCast(try asNum(v)) else default_softcap;
++    if (!(rms_eps > 0 and post_eps > 0 and qk_scale > 0 and out_mult > 0 and softcap > 0)) return error.BadMuseGlimmerConfig;
++
++    var cfg: Config = .{
++        .scheme = scheme,
++        .context = @intCast(max_pos),
++        .has_vision = root.get("vision_config") != null,
++        .text_prefix = is_mm,
++        .rms_norm_eps = rms_eps,
++        .post_norm_eps = post_eps,
++        .qk_scale_factor = qk_scale,
++        .output_multiplier = out_mult,
++        .final_logit_softcapping = softcap,
++    };
++    if (text.get("eos_token_id")) |v| try parseEosVal(v, &cfg);
++    return cfg;
++}
++
++test "schedule counts 39 sliding and 13 full layers" {
++    var f: usize = 0;
++    var s: usize = 0;
++    for (0..layers) |i| {
++        if (isFull(i)) f += 1 else s += 1;
++    }
++    try std.testing.expectEqual(@as(usize, 13), f);
++    try std.testing.expectEqual(@as(usize, 39), s);
++    try std.testing.expectEqual(fullLayers(), f);
++    try std.testing.expectEqual(slidingLayers(), s);
++}
++
++fn makeTestConfig(a: std.mem.Allocator, quant_json: []const u8) ![]u8 {
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(a);
++    try out.appendSlice(a, "{\"model_type\":\"muse_glimmer\",\"dtype\":\"bfloat16\",");
++    if (quant_json.len > 0) {
++        try out.appendSlice(a, quant_json);
++        try out.append(a, ',');
++    }
++    try out.appendSlice(a, "\"vision_config\":{\"model_type\":\"muse_glimmer_vision\"},\"text_config\":{\"model_type\":\"muse_glimmer_text\",\"hidden_size\":6656,\"intermediate_size\":19968,\"num_hidden_layers\":52,\"num_attention_heads\":32,\"num_key_value_heads\":2,\"head_dim\":128,\"vocab_size\":202048,\"sliding_window\":2048,\"max_position_embeddings\":1048576,\"attention_bias\":false,\"tie_word_embeddings\":false,\"hidden_activation\":\"silu\",\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-8,\"qk_scale_factor\":3.87,\"output_multiplier\":0.19611613513818404,\"final_logit_softcapping\":20.0,\"eos_token_id\":200001,\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":500000.0},\"layer_types\":[");
++    for (0..layers) |i| {
++        if (i > 0) try out.append(a, ',');
++        try out.appendSlice(a, if (isFull(i)) "\"full_attention\"" else "\"sliding_attention\"");
++    }
++    try out.appendSlice(a, "],\"layer_rope_theta\":[");
++    for (0..layers) |i| {
++        if (i > 0) try out.append(a, ',');
++        try out.appendSlice(a, if (isFull(i)) "0" else "500000.0");
++    }
++    try out.appendSlice(a, "]}}");
++    return out.toOwnedSlice(a);
++}
++
++test "parse admits BF16 and ModelOpt NVFP4 Muse Glimmer 1.5 configs and refuses bad quant" {
++    const a = std.testing.allocator;
++    const bf16_json = try makeTestConfig(a, "");
++    defer a.free(bf16_json);
++    const c_bf16 = try parse(a, bf16_json);
++    try std.testing.expectEqual(Scheme.bf16, c_bf16.scheme);
++    try std.testing.expect(c_bf16.has_vision);
++    try std.testing.expectEqual(@as(usize, 1048576), c_bf16.context);
++
++    const nvfp4_json = try makeTestConfig(a, "\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"MIXED_PRECISION\",\"kv_cache_quant_algo\":null,\"quantized_layers\":{\"model.language_model.layers.0.mlp.gate_proj\":{\"quant_algo\":\"NVFP4\",\"group_size\":16},\"model.language_model.layers.0.self_attn.q_proj\":{\"quant_algo\":\"W4A16_NVFP4\",\"group_size\":16},\"model.vision_tower.layers.0.attn.q_proj\":{\"quant_algo\":\"MXFP8\",\"group_size\":32}}}");
++    defer a.free(nvfp4_json);
++    const c_fp4 = try parse(a, nvfp4_json);
++    try std.testing.expectEqual(Scheme.nvfp4, c_fp4.scheme);
++
++    const bad_q = try makeTestConfig(a, "\"quantization_config\":{\"quant_method\":\"gptq\",\"bits\":4}");
++    defer a.free(bad_q);
++    try std.testing.expectError(error.UnsupportedMuseGlimmerQuantization, parse(a, bad_q));
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+new file mode 100644
+index 0000000000..6d683a1bd2
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+@@ -0,0 +1,419 @@
++//! Muse Glimmer 1.5 DFlash-2 drafter lifecycle, weight sharding, and lanes.Drafter vtable.
++const std = @import("std");
++const core = @import("core");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const c = @import("config.zig");
++const wts = @import("weights.zig");
++const kern = @import("kernels.zig");
++const mdl = @import("model.zig");
++const dc = @import("dflash2_config.zig");
++const run = @import("dflash2_run.zig");
++
++const dr = lanes.drafter;
++const Stream = lanes.Stream;
++const DeviceBuffer = cuda.DeviceBuffer;
++const bfr = core.bf16_round;
++
++pub const DConfig = dc.DConfig;
++pub const block = dc.block;
++pub const draft_depth = dc.draft_depth;
++pub const head_dim = dc.head_dim;
++pub const num_layers = dc.num_layers;
++pub const num_taps = dc.num_taps;
++pub const max_batch = dc.max_batch;
++pub const absorb_rows = dc.absorb_rows;
++pub const max_pieces = dc.max_pieces;
++pub const laneBytesFor = dc.laneBytesFor;
++pub const laneBytes = dc.laneBytes;
++pub const streamBytesFor = dc.streamBytesFor;
++pub const streamBytes = dc.streamBytes;
++pub const selWalk = dc.selWalk;
++
++const windows = dc.windows;
++const PrepSeg = dc.PrepSeg;
++const AttnSeg = dc.AttnSeg;
++const DLayer = dc.DLayer;
++const DKernels = dc.DKernels;
++const Lane = dc.Lane;
++const Piece = dc.Piece;
++
++pub const Drafter = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    m: *mdl.Model,
++    tk: *const kern.Kernels,
++    s: cuda.Stream,
++    cfg: DConfig,
++    heads: usize = 32,
++    kv_heads: usize = 8,
++    inter: usize = c.intermediate,
++    dk: DKernels,
++
++    // Weights
++    fc: wts.Proj,
++    hidden_norm: u64, // bf16 [hidden]
++    norm_bf16: u64, // bf16 [hidden] (for candidate_selector)
++    norm_head_f32: u64, // f32 [hidden] = norm * output_multiplier (for lm_head)
++    sel_proj: wts.Proj, // bf16 [256, 6656]
++    layers: [num_layers]DLayer,
++    w_bufs: std.ArrayList(DeviceBuffer) = .empty,
++    w_bytes: usize = 0,
++    pred_cb: []u16, // host bf16 [vocab, 256]
++    succ_cb: []u16, // host bf16 [vocab, 256]
++
++    // Scratch buffers (fixed for max_batch streams and absorb_rows)
++    inv: u64 = 0, // f32 [64]
++    ids: u64 = 0, // i32 [max_batch * block]
++    resid: u64 = 0, // bf16 [max_batch * block, hidden]
++    x: u64 = 0, // bf16 [max_batch * block, hidden]
++    xc: u64 = 0, // bf16 [max_batch * block, hidden]
++    y: u64 = 0, // bf16 [max_batch * block, hidden]
++    yc: u64 = 0, // bf16 [max_batch * block, hidden]
++    dyn: u64 = 0, // bf16 [max_batch * block, 1664]
++    q_raw: u64 = 0, // bf16 [max_batch * block, 4096]
++    k_raw: u64 = 0, // bf16 [max_batch * block, 1024]
++    v_raw: u64 = 0, // bf16 [max_batch * block, 1024]
++    kv_pack: u64 = 0, // bf16 [absorb_rows, 2048] (shared for absorb and block k|v pack)
++    q_rot: u64 = 0, // bf16 [max_batch * block, 4096]
++    att: u64 = 0, // bf16 [max_batch * block, 4096]
++    pm: u64 = 0, // f32 [max_batch * 32 * 16 * 18]
++    pl: u64 = 0, // f32 [max_batch * 32 * 16 * 18]
++    po: u64 = 0, // f32 [max_batch * 32 * 16 * 18 * 128]
++    mg: u64 = 0, // bf16 [max_batch * block, inter]
++    mu: u64 = 0, // bf16 [max_batch * block, inter]
++    act: u64 = 0, // bf16 [max_batch * block, inter]
++    tk_head: u64 = 0, // bf16 [max_batch * draft_depth, hidden]
++    tk_sel: u64 = 0, // bf16 [max_batch * draft_depth, hidden]
++    logits: u64 = 0, // bf16 [max_batch * draft_depth, vocab]
++    vals: u64 = 0, // f32 [max_batch * draft_depth, 16]
++    top_ids: u64 = 0, // u32 [max_batch * draft_depth, 16]
++    hid: u64 = 0, // bf16 [max_batch * draft_depth, 256]
++    fcx: u64 = 0, // bf16 [absorb_rows, hidden]
++    hctx: u64 = 0, // bf16 [absorb_rows, hidden]
++    k_abs: u64 = 0, // bf16 [absorb_rows, 1024]
++    v_abs: u64 = 0, // bf16 [absorb_rows, 1024]
++    psegs: u64 = 0, // PrepSeg [layers * max_batch]
++    asegs: u64 = 0, // AttnSeg [layers * max_batch]
++    csegs: u64 = 0, // PrepSeg [layers * max_pieces]
++    part: u64 = 0, // qmmf slice partials
++    s_bufs: std.ArrayList(DeviceBuffer) = .empty,
++
++    // Runtime state
++    lanes: std.AutoHashMapUnmanaged(*const Stream, *Lane) = .empty,
++    pool: std.ArrayList(*Lane) = .empty,
++    by_id: std.ArrayList(*Lane) = .empty,
++    pieces: std.ArrayList(Piece) = .empty,
++    abs_rows: usize = 0,
++    made: usize = 0,
++    step_ms: f64 = 0,
++    costs: [windows]lanes.config.Cost = undefined,
++    n_costs: usize = 0,
++    graphs: [max_batch + 1]?cuda.graph.Exec = @splat(null),
++
++    fn allocS(dr_: *Drafter, bytes: usize) !u64 {
++        const b = try DeviceBuffer.alloc(dr_.d, @max(bytes, 256));
++        errdefer {
++            var x_ = b;
++            x_.free();
++        }
++        try dr_.s_bufs.append(dr_.gpa, b);
++        return b.ptr;
++    }
++
++    fn uploadW(dr_: *Drafter, bytes: []const u8) !u64 {
++        const b = try DeviceBuffer.fromHost(dr_.d, bytes);
++        errdefer {
++            var x_ = b;
++            x_.free();
++        }
++        try dr_.w_bufs.append(dr_.gpa, b);
++        dr_.w_bytes += bytes.len;
++        return b.ptr;
++    }
++
++    pub fn open(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, m: *mdl.Model, tk: *const kern.Kernels, s: cuda.Stream, dir: []const u8) !*Drafter {
++        const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++        defer gpa.free(cfg_path);
++        const cfg_txt = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20));
++        defer gpa.free(cfg_txt);
++        const cfg = try DConfig.parse(gpa, cfg_txt);
++
++        const heads_loc = cfg.heads;
++        const kv_heads_loc = cfg.kv_heads;
++        const inter_loc = cfg.inter;
++
++        const self = try gpa.create(Drafter);
++        errdefer gpa.destroy(self);
++        self.* = .{
++            .gpa = gpa,
++            .io = io,
++            .d = d,
++            .m = m,
++            .tk = tk,
++            .s = s,
++            .cfg = cfg,
++            .heads = heads_loc,
++            .kv_heads = kv_heads_loc,
++            .inter = inter_loc,
++            .dk = try DKernels.load(d),
++            .fc = undefined,
++            .hidden_norm = 0,
++            .norm_bf16 = 0,
++            .norm_head_f32 = 0,
++            .sel_proj = undefined,
++            .layers = undefined,
++            .pred_cb = &.{},
++            .succ_cb = &.{},
++        };
++        errdefer self.deinit();
++
++        var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
++        defer ck.close();
++
++        var stage = try DeviceBuffer.alloc(d, @max(cfg.hidden * num_taps * cfg.hidden / 2, cfg.inter * cfg.hidden * 2) + 4096);
++        defer stage.free();
++
++        self.fc = try wts.loadProj(gpa, d, s, tk, &ck, &stage, "fc", cfg.hidden, num_taps * cfg.hidden, &self.w_bufs, &self.w_bytes);
++        self.hidden_norm = try self.uploadW((try ck.expect("hidden_norm.weight", .bf16, &.{cfg.hidden})).bytes);
++        const nt = try ck.expect("norm.weight", .bf16, &.{cfg.hidden});
++        self.norm_bf16 = try self.uploadW(nt.bytes);
++        {
++            const f = try gpa.alloc(f32, cfg.hidden);
++            defer gpa.free(f);
++            const mult = m.w.config.output_multiplier;
++            for (f, 0..) |*o, i| o.* = bfr.value(std.mem.readInt(u16, nt.bytes[2 * i ..][0..2], .little)) * mult;
++            self.norm_head_f32 = try self.uploadW(std.mem.sliceAsBytes(f));
++        }
++        self.sel_proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, "candidate_selector.hidden_projection", cfg.sel_rank, cfg.hidden, &self.w_bufs, &self.w_bytes);
++
++        const pc = try ck.expect("candidate_selector.predecessor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
++        const sc = try ck.expect("candidate_selector.successor_codebook", .bf16, &.{ cfg.vocab, cfg.sel_rank });
++        self.pred_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
++        self.succ_cb = try gpa.alloc(u16, cfg.vocab * cfg.sel_rank);
++        @memcpy(std.mem.sliceAsBytes(self.pred_cb), pc.bytes);
++        @memcpy(std.mem.sliceAsBytes(self.succ_cb), sc.bytes);
++
++        const q_w_full = cfg.heads * cfg.head_dim;
++        const kv_w_full = cfg.kv_heads * cfg.head_dim;
++        const q_w = heads_loc * cfg.head_dim;
++        const kv_w = kv_heads_loc * cfg.head_dim;
++        const dyn_w = 2 * cfg.conv_k * (cfg.hidden / cfg.conv_g);
++        var nb: [160]u8 = undefined;
++        for (0..cfg.layers) |i| {
++            var L: DLayer = undefined;
++            L.in_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.input_layernorm.weight", .{i}), .bf16, &.{cfg.hidden})).bytes);
++            L.post_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{i}), .bf16, &.{cfg.hidden})).bytes);
++            L.q_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
++            L.k_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
++            L.q = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.k = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.v = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.o = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj", .{i}), cfg.hidden, q_w_full, &self.w_bufs, &self.w_bytes);
++            L.gate = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.up = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.down = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj", .{i}), cfg.hidden, cfg.inter, &self.w_bufs, &self.w_bytes);
++            L.aconv.proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection", .{i}), dyn_w, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.aconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
++            L.mconv.proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection", .{i}), dyn_w, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.mconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
++            self.layers[i] = L;
++        }
++
++        // Allocate scratch buffers
++        const max_r = max_batch * block;
++        const max_n1 = max_batch * draft_depth;
++        const parts = max_batch * heads_loc * block * cfg.attnChunks();
++        self.inv = try self.allocS(head_dim / 2 * 4);
++        const inv = mdl.inverseFrequencies(cfg.theta);
++        try (DeviceBuffer{ .d = d, .ptr = self.inv, .len = inv.len * 4, .borrowed = true }).upload(0, std.mem.sliceAsBytes(&inv));
++
++        self.ids = try self.allocS(max_r * 4);
++        self.resid = try self.allocS(max_r * cfg.hidden * 2);
++        self.x = try self.allocS(max_r * cfg.hidden * 2);
++        self.xc = try self.allocS(max_r * cfg.hidden * 2);
++        self.y = try self.allocS(max_r * cfg.hidden * 2);
++        self.yc = try self.allocS(max_r * cfg.hidden * 2);
++        self.dyn = try self.allocS(max_r * dyn_w * 2);
++        self.q_raw = try self.allocS(max_r * q_w * 2);
++        self.k_raw = try self.allocS(max_r * kv_w * 2);
++        self.v_raw = try self.allocS(max_r * kv_w * 2);
++        self.kv_pack = try self.allocS(@as(usize, @max(absorb_rows, max_r)) * 2 * kv_w * 2);
++        self.q_rot = try self.allocS(max_r * q_w * 2);
++        self.att = try self.allocS(max_r * q_w * 2);
++        self.pm = try self.allocS(parts * 4);
++        self.pl = try self.allocS(parts * 4);
++        self.po = try self.allocS(parts * head_dim * 4);
++        self.mg = try self.allocS(max_r * inter_loc * 2);
++        self.mu = try self.allocS(max_r * inter_loc * 2);
++        self.act = try self.allocS(max_r * inter_loc * 2);
++        self.tk_head = try self.allocS(max_n1 * cfg.hidden * 2);
++        self.tk_sel = try self.allocS(max_n1 * cfg.hidden * 2);
++        self.logits = try self.allocS(max_n1 * cfg.vocab * 2);
++        self.vals = try self.allocS(max_n1 * cfg.sel_top_k * 4);
++        self.top_ids = try self.allocS(max_n1 * cfg.sel_top_k * 4);
++        self.hid = try self.allocS(max_n1 * cfg.sel_rank * 2);
++        self.fcx = try self.allocS(absorb_rows * cfg.hidden * 2);
++        self.hctx = try self.allocS(absorb_rows * cfg.hidden * 2);
++        self.k_abs = try self.allocS(absorb_rows * kv_w * 2);
++        self.v_abs = try self.allocS(absorb_rows * kv_w * 2);
++        self.psegs = try self.allocS(cfg.layers * max_batch * @sizeOf(PrepSeg));
++        self.asegs = try self.allocS(cfg.layers * max_batch * @sizeOf(AttnSeg));
++        self.csegs = try self.allocS(cfg.layers * max_pieces * @sizeOf(PrepSeg));
++
++        var max_part: usize = 0;
++        for (1..@as(usize, @max(max_r, absorb_rows)) + 1) |rows| {
++            if (rows <= max_r) {
++                max_part = @max(max_part, partOf(tk, rows, m.w.head));
++                max_part = @max(max_part, partOf(tk, rows, self.sel_proj));
++                for (self.layers) |L| {
++                    for ([_]wts.Proj{ L.q, L.k, L.v, L.o, L.gate, L.up, L.down, L.aconv.proj, L.mconv.proj }) |p| {
++                        max_part = @max(max_part, partOf(tk, rows, p));
++                    }
++                }
++            }
++            if (rows <= 128) {
++                max_part = @max(max_part, partOf(tk, rows, self.fc));
++            }
++        }
++        self.part = try self.allocS(max_part);
++        try self.pieces.ensureTotalCapacity(gpa, max_pieces);
++        try s.synchronize();
++        std.log.info("Muse Glimmer 1.5 DFlash-2 drafter loaded ({d:.2} GiB weights, 5 layers, block 16, window {d})", .{
++            @as(f64, @floatFromInt(self.w_bytes)) / (1 << 30), cfg.window,
++        });
++        return self;
++    }
++
++    pub fn deinit(self: *Drafter) void {
++        for (&self.graphs) |*g| {
++            if (g.*) |*ex| ex.deinit();
++            g.* = null;
++        }
++        var it = self.lanes.valueIterator();
++        while (it.next()) |lp| {
++            lp.*.ring.free();
++            self.gpa.destroy(lp.*);
++        }
++        self.lanes.deinit(self.gpa);
++        for (self.pool.items) |l| {
++            l.ring.free();
++            self.gpa.destroy(l);
++        }
++        self.pool.deinit(self.gpa);
++        self.by_id.deinit(self.gpa);
++        self.pieces.deinit(self.gpa);
++        for (self.s_bufs.items) |*b| b.free();
++        self.s_bufs.deinit(self.gpa);
++        for (self.w_bufs.items) |*b| b.free();
++        self.w_bufs.deinit(self.gpa);
++        if (self.pred_cb.len > 0) self.gpa.free(self.pred_cb);
++        if (self.succ_cb.len > 0) self.gpa.free(self.succ_cb);
++        self.dk.unload();
++        self.gpa.destroy(self);
++    }
++
++    pub fn reserve(self: *Drafter, asked: u32) !void {
++        const want = @min(@as(usize, asked), self.m.slots);
++        try self.pool.ensureTotalCapacity(self.gpa, want);
++        try self.by_id.ensureTotalCapacity(self.gpa, want);
++        while (self.made < want) {
++            var ring = try DeviceBuffer.alloc(self.d, laneBytesFor(self.cfg, self.kv_heads));
++            errdefer ring.free();
++            try ring.fill8(0, self.s.handle);
++            const l = try self.gpa.create(Lane);
++            l.* = .{ .id = @intCast(self.made), .ring = ring };
++            self.pool.appendAssumeCapacity(l);
++            self.by_id.appendAssumeCapacity(l);
++            self.made += 1;
++        }
++        try self.s.synchronize();
++    }
++
++    pub fn ringK(self: *const Drafter, l: *const Lane, layer: usize) u64 {
++        const layer_bytes = 2 * self.cfg.ringRows() * self.kv_heads * head_dim * 2;
++        return l.ring.ptr + layer * layer_bytes;
++    }
++
++    pub fn ringV(self: *const Drafter, l: *const Lane, layer: usize) u64 {
++        return self.ringK(l, layer) + self.cfg.ringRows() * self.kv_heads * head_dim * 2;
++    }
++
++    pub fn drafter(self: *Drafter) dr.Drafter {
++        return .{
++            .kind = "DFlash2",
++            .ptr = self,
++            .vtable = &.{
++                .taps = tapsFn,
++                .facts = factsFn,
++                .open = openFn,
++                .absorb = run.absorbFn,
++                .hold = run.holdFn,
++                .held = heldFn,
++                .release = releaseFn,
++            },
++        };
++    }
++
++    pub fn cast(ptr: *anyopaque) *Drafter {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    fn tapsFn(ptr: *anyopaque) []const u32 {
++        return &cast(ptr).cfg.taps;
++    }
++
++    pub fn facts(self: *const Drafter) dr.Facts {
++        const cs = self.costs[0..self.n_costs];
++        return .{
++            .depth = draft_depth,
++            .step_ms = self.step_ms,
++            .fixed_block = true,
++            .plain_guard = true,
++            .batched = true,
++            .stream_bytes = streamBytesFor(self.cfg, self.kv_heads),
++            .window_costs = cs,
++            .lane_costs = cs,
++        };
++    }
++
++    fn factsFn(ptr: *anyopaque) dr.Facts {
++        return cast(ptr).facts();
++    }
++
++    fn openFn(ptr: *anyopaque, st: *Stream) anyerror!void {
++        const self = cast(ptr);
++        if (self.lanes.contains(st)) return error.DraftStreamOpen;
++        if (self.pool.items.len == 0) try self.reserve(@intCast(self.made + 1));
++        const l = self.pool.pop() orelse return error.DraftStreamsPastReserve;
++        errdefer self.pool.appendAssumeCapacity(l);
++        l.* = .{ .id = l.id, .ring = l.ring };
++        try self.lanes.put(self.gpa, st, l);
++    }
++
++    fn releaseFn(ptr: *anyopaque, st: *Stream) void {
++        const self = cast(ptr);
++        if (self.lanes.fetchRemove(st)) |e| self.pool.appendAssumeCapacity(e.value);
++    }
++
++    fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
++        const self = cast(ptr);
++        for (streams, out) |st, o| {
++            const l = self.lanes.get(st) orelse return error.DraftStreamUnknown;
++            if (o.len > l.held_len) return error.DraftHeldFewer;
++            @memcpy(o, l.held[0..o.len]);
++        }
++    }
++
++    pub fn calibrate(self: *Drafter) !dr.Facts {
++        return run.calibrate(self);
++    }
++};
++
++fn partOf(k: *const kern.Kernels, rows: usize, p: wts.Proj) usize {
++    return switch (p) {
++        .nvfp4, .bf16, .fp8g, .fp8, .mxfp8 => |q| k.lane.partBytes(rows, q),
++        else => 0,
++    };
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+new file mode 100644
+index 0000000000..092505fd3f
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+@@ -0,0 +1,305 @@
++//! Muse Glimmer 1.5 DFlash-2 config, kernel loader, lane types, and host selector walk.
++const std = @import("std");
++const core = @import("core");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const c = @import("config.zig");
++const wts = @import("weights.zig");
++const kern = @import("kernels.zig");
++const mdl = @import("model.zig");
++
++const DeviceBuffer = cuda.DeviceBuffer;
++const Function = cuda.Function;
++const bfr = core.bf16_round;
++
++pub const block: usize = 16;
++pub const draft_depth: usize = block - 1; // 15
++pub const head_dim: usize = 128;
++pub const num_layers: usize = 5;
++pub const num_taps: usize = 5;
++pub const attn_chunk: usize = 128;
++pub const attn_shared: u32 = 2 * attn_chunk * head_dim * 2; // 65536
++pub const max_batch: usize = 8; // streams drafted in one GPU batch (8 * 16 = 128 rows)
++pub const absorb_rows: usize = 512;
++pub const max_pieces: usize = 64;
++pub const windows: usize = 16;
++
++/// DFlash-2 draft config parsed from the assistant checkpoint config.json.
++pub const DConfig = struct {
++    hidden: usize = c.hidden,
++    inter: usize = c.intermediate,
++    layers: usize = num_layers,
++    heads: usize = 32,
++    kv_heads: usize = 8,
++    head_dim: usize = head_dim,
++    vocab: usize = c.vocab,
++    block_size: usize = block,
++    window: usize = c.sliding_window,
++    mask_id: u32 = 201818,
++    conv_k: usize = 2,
++    conv_g: usize = 16,
++    sel_rank: usize = 256,
++    sel_top_k: usize = 16,
++    eps: f32 = 1e-5,
++    theta: f64 = 500000.0,
++    taps: [num_taps]u32 = .{ 1, 13, 25, 37, 49 },
++
++    pub fn ringRows(self: DConfig) usize {
++        return std.mem.alignForward(usize, self.window + self.block_size, attn_chunk); // 2176
++    }
++
++    pub fn attnChunks(self: DConfig) usize {
++        return (self.window + self.block_size - 1 + attn_chunk - 1) / attn_chunk + 1; // 18
++    }
++
++    pub fn parse(gpa: std.mem.Allocator, text: []const u8) !DConfig {
++        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
++        defer parsed.deinit();
++        const root = parsed.value;
++        if (root != .object) return error.BadDFlash2Config;
++        const obj = root.object;
++        const df = if (obj.get("dflash_config")) |v| if (v == .object) v.object else return error.BadDFlash2Config else return error.BadDFlash2Config;
++
++        var cfg: DConfig = .{};
++        cfg.hidden = try reqUsize(obj, "hidden_size");
++        cfg.inter = try reqUsize(obj, "intermediate_size");
++        cfg.layers = try reqUsize(obj, "num_hidden_layers");
++        cfg.heads = try reqUsize(obj, "num_attention_heads");
++        cfg.kv_heads = try reqUsize(obj, "num_key_value_heads");
++        cfg.head_dim = optUsize(obj, "head_dim") orelse head_dim;
++        cfg.vocab = try reqUsize(obj, "vocab_size");
++        cfg.window = optUsize(obj, "sliding_window") orelse c.sliding_window;
++        cfg.eps = @floatCast(optF64(obj, "rms_norm_eps") orelse 1e-5);
++        if (obj.get("rope_parameters")) |rp| if (rp == .object) {
++            cfg.theta = optF64(rp.object, "rope_theta") orelse cfg.theta;
++        };
++        cfg.block_size = try reqUsize(df, "block_size");
++        cfg.mask_id = @intCast(try reqUsize(df, "mask_token_id"));
++        cfg.conv_k = optUsize(df, "conv_kernel_size") orelse 2;
++        cfg.conv_g = optUsize(df, "conv_group_size") orelse 16;
++        cfg.sel_rank = optUsize(df, "selector_rank") orelse 256;
++        cfg.sel_top_k = optUsize(df, "selector_top_k") orelse 16;
++
++        const tids = df.get("target_layer_ids") orelse return error.BadDFlash2Config;
++        if (tids != .array or tids.array.items.len != num_taps) return error.UnsupportedDFlash2Geometry;
++        for (tids.array.items, 0..) |v, i| {
++            if (v != .integer or v.integer < 0 or v.integer + 1 >= c.layers) return error.UnsupportedDFlash2Geometry;
++            cfg.taps[i] = @intCast(v.integer);
++        }
++
++        if (cfg.hidden != c.hidden or cfg.inter != c.intermediate or cfg.layers != num_layers or
++            cfg.heads != 32 or cfg.kv_heads != 8 or cfg.head_dim != head_dim or cfg.vocab != c.vocab or
++            cfg.block_size != block or cfg.conv_k != 2 or cfg.conv_g != 16 or cfg.sel_rank != 256 or cfg.sel_top_k != 16)
++            return error.UnsupportedDFlash2Geometry;
++        if (cfg.mask_id >= cfg.vocab) return error.BadDFlash2Config;
++        return cfg;
++    }
++};
++
++fn reqUsize(o: std.json.ObjectMap, k: []const u8) !usize {
++    const v = o.get(k) orelse return error.BadDFlash2Config;
++    return if (v == .integer and v.integer >= 0) @intCast(v.integer) else error.BadDFlash2Config;
++}
++
++fn optUsize(o: std.json.ObjectMap, k: []const u8) ?usize {
++    const v = o.get(k) orelse return null;
++    return if (v == .integer and v.integer >= 0) @intCast(v.integer) else null;
++}
++
++fn optF64(o: std.json.ObjectMap, k: []const u8) ?f64 {
++    const v = o.get(k) orelse return null;
++    return switch (v) {
++        .float => |x| x,
++        .integer => |x| @floatFromInt(x),
++        else => null,
++    };
++}
++
++/// Segment for tf_rcd_prep: K and V ring pointers, first row in batch, starting token position.
++pub const PrepSeg = extern struct { k: u64, v: u64, begin: i64, pos: i64 };
++
++/// Segment for tf_rcd_attn_part: ring K/V base, anchor, lowest absorbed pos, span, ring rows.
++pub const AttnSeg = extern struct { ring: u64, anchor: i32, from: i32, span: i32, rows: i32 };
++
++/// Args passed by value to tf_fn_df2_topk16.
++pub const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
++
++pub const DConv = struct {
++    proj: wts.Proj,
++    base: u64, // bf16 [2, 2, hidden]
++};
++
++pub const DLayer = struct {
++    in_norm: u64, // bf16 [hidden]
++    post_norm: u64, // bf16 [hidden]
++    q_norm: u64, // bf16 [128]
++    k_norm: u64, // bf16 [128]
++    q: wts.Proj,
++    k: wts.Proj,
++    v: wts.Proj,
++    o: wts.Proj,
++    gate: wts.Proj,
++    up: wts.Proj,
++    down: wts.Proj,
++    aconv: DConv,
++    mconv: DConv,
++};
++
++pub const DKernels = struct {
++    mod_d: cuda.Module, // ricursive_dflash2
++    mod_a: cuda.Module, // ricursive_dflash2_attn
++    mod_t: cuda.Module, // flashnext_dflash2
++    add_norm: Function,
++    prep: Function,
++    conv: Function,
++    attn_part: Function,
++    attn_merge: Function,
++    topk16: Function,
++
++    pub fn load(d: *const cuda.Driver) !DKernels {
++        if (!cuda.kernels.available) return error.BuiltWithoutKernels;
++        var mod_d = try cuda.Module.load(d, cuda.kernels.ricursive_dflash2);
++        errdefer mod_d.unload();
++        var mod_a = try cuda.Module.load(d, cuda.kernels.ricursive_dflash2_attn);
++        errdefer mod_a.unload();
++        var mod_t = try cuda.Module.load(d, cuda.kernels.flashnext_dflash2);
++        errdefer mod_t.unload();
++        const attn_part = try mod_a.function("tf_rcd_attn_part");
++        try attn_part.allowDynamicShared(attn_shared);
++        return .{
++            .mod_d = mod_d,
++            .mod_a = mod_a,
++            .mod_t = mod_t,
++            .add_norm = try mod_d.function("tf_rcd_add_norm"),
++            .prep = try mod_d.function("tf_rcd_prep"),
++            .conv = try mod_d.function("tf_rcd_conv"),
++            .attn_part = attn_part,
++            .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
++            .topk16 = try mod_t.function("tf_fn_df2_topk16"),
++        };
++    }
++
++    pub fn unload(k: *DKernels) void {
++        k.mod_t.unload();
++        k.mod_a.unload();
++        k.mod_d.unload();
++    }
++};
++
++pub const Lane = struct {
++    id: u32 = 0,
++    ring: DeviceBuffer, // [layers][2 (K,V)][ring_rows][kv_heads_loc * head_dim] bf16
++    from: u64 = 0,
++    end: u64 = 0,
++    held: [draft_depth]u32 = @splat(0),
++    held_len: usize = 0,
++};
++
++pub const Piece = struct {
++    lane: *Lane,
++    begin: usize,
++    pos: u64,
++};
++
++pub fn int(x: usize) c_int {
++    return @intCast(x);
++}
++
++pub fn ceil(n: usize, d: usize) u32 {
++    return @intCast((n + d - 1) / d);
++}
++
++pub fn laneBytesFor(cfg: DConfig, kv_heads_loc: usize) usize {
++    return cfg.layers * 2 * cfg.ringRows() * kv_heads_loc * cfg.head_dim * 2;
++}
++
++pub fn laneBytes(cfg: DConfig) usize {
++    return laneBytesFor(cfg, cfg.kv_heads);
++}
++
++/// Device bytes per opened stream (drafter KV rings + target tap ring).
++pub fn streamBytesFor(cfg: DConfig, kv_heads_loc: usize) usize {
++    return laneBytesFor(cfg, kv_heads_loc) + mdl.tap_rows * num_taps * cfg.hidden * 2;
++}
++
++pub fn streamBytes(cfg: DConfig) usize {
++    return streamBytesFor(cfg, cfg.kv_heads);
++}
++
++/// Host selector walk: greedy chain over each slot top-k candidates scoring logit + <pred[prev]*hid[e], succ[cand]>.
++pub fn selWalk(
++    top: usize,
++    rank: usize,
++    vocab: usize,
++    values: []const f32,
++    ids: []const u32,
++    hidden: []const u16,
++    pred: []const u16,
++    succ: []const u16,
++    anchor: u32,
++    out: []u32,
++) usize {
++    var ah: [512]f32 = undefined;
++    var prev: usize = anchor;
++    for (out, 0..) |*o, e| {
++        const a = pred[prev * rank ..][0..rank];
++        const h = hidden[e * rank ..][0..rank];
++        for (ah[0..rank], a, h) |*x, p, q| x.* = bfr.round32(bfr.value(p) * bfr.value(q));
++        var best: f32 = -std.math.inf(f32);
++        var pick: usize = 0;
++        for (0..top) |cand_i| {
++            const id = ids[e * top + cand_i];
++            if (id >= vocab) continue;
++            const b = succ[@as(usize, id) * rank ..][0..rank];
++            var pair: f32 = 0;
++            var g: usize = 0;
++            while (g < rank) : (g += 32) {
++                var part: f32 = 0;
++                for (ah[g..][0..32], b[g..][0..32]) |x, y| part += x * bfr.value(y);
++                pair += part;
++            }
++            const s = values[e * top + cand_i] + pair;
++            if (s > best) {
++                best = s;
++                pick = cand_i;
++            }
++        }
++        const id = ids[e * top + pick];
++        if (id >= vocab) return e;
++        o.* = id;
++        prev = id;
++    }
++    return out.len;
++}
++
++test "DConfig.parse accepts Muse Glimmer 1.5 DFlash-2 assistant config" {
++    const json =
++        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,
++        \\"intermediate_size":19968,"num_hidden_layers":5,"num_attention_heads":32,
++        \\"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-05,
++        \\"rope_parameters":{"rope_theta":500000.0},"vocab_size":202048,"sliding_window":2048,
++        \\"dflash_config":{"block_size":16,"mask_token_id":201818,"target_layer_ids":[1,13,25,37,49],
++        \\"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}
++    ;
++    const cfg = try DConfig.parse(std.testing.allocator, json);
++    try std.testing.expectEqual(@as(usize, 2176), cfg.ringRows());
++    try std.testing.expectEqual(@as(usize, 18), cfg.attnChunks());
++    try std.testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, &cfg.taps);
++}
++
++test "selWalk picks highest logit + bilinear codebook score" {
++    const rank = 32;
++    const vocab = 4;
++    const top = 2;
++    var pred: [vocab * rank]u16 = @splat(0);
++    var succ: [vocab * rank]u16 = @splat(0);
++    var hid: [rank]u16 = @splat(0);
++    pred[0 * rank + 0] = bfr.bits(2.0);
++    hid[0] = bfr.bits(2.0);
++    succ[2 * rank + 0] = bfr.bits(1.0); // score boost = +4.0 for cand id=2
++    const vals = [_]f32{ 3.0, 1.0 };
++    const ids = [_]u32{ 1, 2 };
++    var out: [1]u32 = undefined;
++    try std.testing.expectEqual(@as(usize, 1), selWalk(top, rank, vocab, &vals, &ids, &hid, &pred, &succ, 0, &out));
++    try std.testing.expectEqual(@as(u32, 2), out[0]);
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+new file mode 100644
+index 0000000000..dde6a7fdb0
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+@@ -0,0 +1,423 @@
++//! Muse Glimmer 1.5 DFlash-2 execution: tap absorb, batched draft block, CUDA graphs, calibration.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const wts = @import("weights.zig");
++const mdl = @import("model.zig");
++const dc = @import("dflash2_config.zig");
++const df = @import("dflash2.zig");
++
++const dr = lanes.drafter;
++const Drafter = df.Drafter;
++const Lane = dc.Lane;
++const PrepSeg = dc.PrepSeg;
++const AttnSeg = dc.AttnSeg;
++const TopkArgs = dc.TopkArgs;
++const block = dc.block;
++const draft_depth = dc.draft_depth;
++const head_dim = dc.head_dim;
++const num_layers = dc.num_layers;
++const num_taps = dc.num_taps;
++const attn_shared = dc.attn_shared;
++const max_batch = dc.max_batch;
++const absorb_rows = dc.absorb_rows;
++const max_pieces = dc.max_pieces;
++const windows = dc.windows;
++const int = dc.int;
++const ceil = dc.ceil;
++const selWalk = dc.selWalk;
++
++fn project(self: *const Drafter, w: wts.Proj, x_in: u64, out: u64, rows: usize, prompt_mode: bool) !void {
++    const lin = self.tk.linear();
++    if (prompt_mode and w == .nvfp4 and rows > 16) {
++        return lin.prompt(self.s, w, .{ .x = x_in, .part = self.part }, out, rows);
++    }
++    var at: usize = 0;
++    while (at < rows) : (at += 128) {
++        const n = @min(128, rows - at);
++        try lin.decode(self.s, w, .{ .x = x_in + at * w.inputs() * 2, .part = self.part }, out + at * w.outputs() * 2, n);
++    }
++}
++
++fn projectMany(self: *const Drafter, ws: []const wts.Proj, x_in: u64, outs: []const u64, rows: usize) !void {
++    const lin = self.tk.linear();
++    try lin.decodeMany(self.s, ws, .{ .x = x_in, .part = self.part }, outs, rows);
++}
++
++fn launchAddNorm(self: *const Drafter, resid: u64, branch: u64, w: u64, out: u64, rows: usize) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ resid, branch, w, out }) |v| a.add(v);
++    a.add(int(rows));
++    a.add(int(self.cfg.hidden));
++    a.add(self.cfg.eps);
++    try cuda.launch.launch(self.dk.add_norm, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, self.s, &a);
++}
++
++fn launchConv(self: *const Drafter, x_in: u64, base: u64, out: u64, rows: usize, side: usize) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ x_in, self.dyn, base, out }) |v| a.add(v);
++    a.add(int(rows));
++    a.add(int(self.cfg.hidden));
++    a.add(int(self.cfg.block_size));
++    a.add(int(self.cfg.hidden / self.cfg.conv_g));
++    a.add(int(side));
++    a.add(int(self.cfg.conv_k));
++    try cuda.launch.launch(self.dk.conv, .{ .grid = .{ .x = ceil(self.cfg.hidden, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, self.s, &a);
++}
++
++fn packKv(self: *const Drafter, k_src: u64, v_src: u64, rows: usize) !void {
++    const kvw_bytes: usize = self.kv_heads * head_dim * 2;
++    const cp_k: cuda.abi.Memcpy2D = .{
++        .src = k_src,
++        .src_pitch = kvw_bytes,
++        .dst = self.kv_pack,
++        .dst_pitch = 2 * kvw_bytes,
++        .width = kvw_bytes,
++        .height = rows,
++    };
++    const cp_v: cuda.abi.Memcpy2D = .{
++        .src = v_src,
++        .src_pitch = kvw_bytes,
++        .dst = self.kv_pack + kvw_bytes,
++        .dst_pitch = 2 * kvw_bytes,
++        .width = kvw_bytes,
++        .height = rows,
++    };
++    try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_k, self.s.handle), "cuMemcpy2DAsync");
++    try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_v, self.s.handle), "cuMemcpy2DAsync");
++}
++
++fn launchPrep(self: *const Drafter, src: u64, qw: u64, kw: u64, segs: u64, nsegs: usize, q_out: u64, rows: usize, heads: usize, kv_heads: usize, stride: usize, q_off: usize, k_off: usize, v_off: usize) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ src, qw, kw, self.inv, segs }) |v| a.add(v);
++    a.add(int(nsegs));
++    a.add(q_out);
++    a.add(int(rows));
++    a.add(int(heads));
++    a.add(int(kv_heads));
++    a.add(int(stride));
++    a.add(int(q_off));
++    a.add(int(k_off));
++    a.add(int(v_off));
++    a.add(int(self.cfg.ringRows()));
++    a.add(@as(c_int, 1)); // rope on
++    a.add(self.cfg.eps);
++    try cuda.launch.launch(self.dk.prep, .{ .grid = .{ .x = ceil(heads + kv_heads, 8), .y = @intCast(rows) }, .block = .{ .x = 256 } }, self.s, &a);
++}
++
++pub fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
++    const self = Drafter.cast(ptr);
++    const width: usize = num_taps * self.cfg.hidden * 2;
++    const tap_base = if (self.m.tap_buf) |b| b.ptr else return error.NoTaps;
++    const ring_stride = mdl.tap_rows * width;
++    for (items) |it| {
++        const l = self.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
++        if (it.rows != null) return error.DraftTreesUnsupported;
++        const f = it.features;
++        if (f.space != .device or f.dtype != .bf16 or f.row_bytes != width) return error.DraftFeaturesUnsupported;
++        if (it.start > l.end or l.end == 0) l.from = it.start;
++        const end = it.start + f.rows;
++        var keep_from = if (it.prompt) @max(it.start, it.stream.prompt_len -| (self.cfg.window + self.cfg.block_size)) else it.start;
++        if (f.rows > mdl.tap_rows) keep_from = @max(keep_from, end - mdl.tap_rows);
++        if (keep_from > it.start) l.from = @max(l.from, keep_from);
++        const slot: u32 = @intCast((f.buffer - tap_base) / ring_stride);
++        const ring_base = self.m.tapRing(slot) orelse return error.NoTaps;
++        var at: u64 = keep_from;
++        while (at < end) {
++            const row: usize = @intCast((f.offset + (at - it.start)) % mdl.tap_rows);
++            const n: usize = @intCast(@min(end - at, @min(mdl.tap_rows - row, absorb_rows)));
++            if (self.abs_rows + n > absorb_rows or self.pieces.items.len == max_pieces) try flushAbsorb(self);
++            try project(self, self.fc, ring_base + row * width, self.fcx + self.abs_rows * self.cfg.hidden * 2, n, true);
++            self.pieces.appendAssumeCapacity(.{ .lane = l, .begin = self.abs_rows, .pos = at });
++            self.abs_rows += n;
++            at += n;
++        }
++        l.end = end;
++        l.held_len = 0;
++    }
++    try flushAbsorb(self);
++}
++
++fn flushAbsorb(self: *Drafter) !void {
++    const rows = self.abs_rows;
++    if (rows == 0) return;
++    const ps = self.pieces.items;
++    try launchAddNorm(self, self.fcx, 0, self.hidden_norm, self.hctx, rows);
++    var h_csegs: [num_layers * max_pieces]PrepSeg = undefined;
++    for (0..self.cfg.layers) |i| {
++        for (ps, 0..) |p, j| {
++            h_csegs[i * ps.len + j] = .{ .k = self.ringK(p.lane, i), .v = self.ringV(p.lane, i), .begin = @intCast(p.begin), .pos = @intCast(p.pos) };
++        }
++    }
++    try cuda.copy_source.enqueue(self.d, self.csegs, std.mem.sliceAsBytes(h_csegs[0 .. self.cfg.layers * ps.len]), self.s);
++    const kvw = self.kv_heads * head_dim;
++    for (0..self.cfg.layers) |i| {
++        const L = &self.layers[i];
++        if (rows <= 128) {
++            try projectMany(self, &.{ L.k, L.v }, self.hctx, &.{ self.k_abs, self.v_abs }, rows);
++        } else {
++            try project(self, L.k, self.hctx, self.k_abs, rows, true);
++            try project(self, L.v, self.hctx, self.v_abs, rows, true);
++        }
++        try packKv(self, self.k_abs, self.v_abs, rows);
++        const seg_ptr = self.csegs + i * ps.len * @sizeOf(PrepSeg);
++        try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, seg_ptr, ps.len, 0, rows, 0, self.kv_heads, 2 * kvw, 0, 0, kvw);
++    }
++    self.pieces.clearRetainingCapacity();
++    self.abs_rows = 0;
++}
++
++pub fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
++    const self = Drafter.cast(ptr);
++    var at: usize = 0;
++    while (at < items.len) {
++        const batch = items[at..@min(items.len, at + max_batch)];
++        try holdBatch(self, batch);
++        at += batch.len;
++    }
++}
++
++fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
++    var ls: [max_batch]*Lane = undefined;
++    var pending: [max_batch]u32 = undefined;
++    var anchors: [max_batch]u64 = undefined;
++    for (items, 0..) |it, j| {
++        if (it.lanes != null) return error.DraftTreesUnsupported;
++        if (it.depth > draft_depth) return error.DraftDepthTooLarge;
++        if (it.position == 0) return error.DraftDepthTooLarge;
++        ls[j] = self.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
++        pending[j] = it.pending;
++        anchors[j] = it.position - 1;
++    }
++    const S = items.len;
++    const n1 = S * draft_depth;
++    try runBlock(self, ls[0..S], pending[0..S], anchors[0..S]);
++
++    var vals: [max_batch * draft_depth * 16]f32 = undefined;
++    var ids: [max_batch * draft_depth * 16]u32 = undefined;
++    var hid: [max_batch * draft_depth * 256]u16 = undefined;
++    try self.s.synchronize();
++    try self.d.check(self.d.api.cuMemcpyDtoH_v2(vals[0 .. n1 * 16].ptr, self.vals, n1 * 16 * 4), "cuMemcpyDtoH");
++    try self.d.check(self.d.api.cuMemcpyDtoH_v2(ids[0 .. n1 * 16].ptr, self.top_ids, n1 * 16 * 4), "cuMemcpyDtoH");
++    try self.d.check(self.d.api.cuMemcpyDtoH_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2), "cuMemcpyDtoH");
++
++    for (items, ls[0..S], 0..) |it, l, j| {
++        const off = j * draft_depth;
++        const got = selWalk(
++            self.cfg.sel_top_k,
++            self.cfg.sel_rank,
++            self.cfg.vocab,
++            vals[off * 16 ..][0 .. draft_depth * 16],
++            ids[off * 16 ..][0 .. draft_depth * 16],
++            hid[off * 256 ..][0 .. draft_depth * 256],
++            self.pred_cb,
++            self.succ_cb,
++            it.pending,
++            l.held[0..it.depth],
++        );
++        if (got < it.depth) return error.DraftNonfinite;
++        l.held_len = it.depth;
++    }
++}
++
++fn runBlock(self: *Drafter, ls: []const *Lane, pending: []const u32, anchors: []const u64) !void {
++    const S = ls.len;
++    var froms: [max_batch]u64 = undefined;
++    for (ls, 0..) |l, j| froms[j] = l.from;
++    try runBlockImpl(self, ls, pending, anchors, froms[0..S]);
++}
++
++fn runBlockImpl(self: *Drafter, ls: []const *Lane, pending: []const u32, anchors: []const u64, froms: []const u64) !void {
++    const cfg = self.cfg;
++    const S = ls.len;
++    const rows = S * block;
++
++    var h_ids: [max_batch * block]i32 = undefined;
++    var h_psegs: [num_layers * max_batch]PrepSeg = undefined;
++    var h_asegs: [num_layers * max_batch]AttnSeg = undefined;
++    for (ls, pending, anchors, froms, 0..) |l, p, a, fr, j| {
++        h_ids[j * block] = @intCast(p);
++        for (1..block) |r| h_ids[j * block + r] = @intCast(cfg.mask_id);
++        for (0..cfg.layers) |i| {
++            h_psegs[i * S + j] = .{ .k = self.ringK(l, i), .v = self.ringV(l, i), .begin = @intCast(j * block), .pos = @intCast(a) };
++            h_asegs[i * S + j] = .{ .ring = self.ringK(l, i), .anchor = @intCast(a), .from = @intCast(fr), .span = @intCast(cfg.window), .rows = @intCast(cfg.ringRows()) };
++        }
++    }
++    try cuda.copy_source.enqueue(self.d, self.ids, std.mem.sliceAsBytes(h_ids[0..rows]), self.s);
++    try cuda.copy_source.enqueue(self.d, self.psegs, std.mem.sliceAsBytes(h_psegs[0 .. cfg.layers * S]), self.s);
++    try cuda.copy_source.enqueue(self.d, self.asegs, std.mem.sliceAsBytes(h_asegs[0 .. cfg.layers * S]), self.s);
++
++    const use_graph = true;
++    if (use_graph) {
++        if (self.graphs[S]) |ex| {
++            try ex.launchOn(self.s);
++            return;
++        }
++        // Warm up once, then capture graph for stream count S
++        try runBlockBody(self, S);
++        try self.s.synchronize();
++        try cuda.graph.beginCapture(self.s, .thread_local);
++        runBlockBody(self, S) catch |err| {
++            if (cuda.graph.endCapture(self.s)) |g| {
++                var gg = g;
++                gg.deinit();
++            } else |_| {}
++            return err;
++        };
++        var g = try cuda.graph.endCapture(self.s);
++        defer g.deinit();
++        self.graphs[S] = try g.instantiate();
++        return;
++    }
++    try runBlockBody(self, S);
++}
++
++fn runBlockBody(self: *Drafter, S: usize) !void {
++    const cfg = self.cfg;
++    const rows = S * block;
++    const n1 = S * draft_depth;
++
++    // Raw un-normed target embeddings
++    if (self.m.w.embed_nvfp4) |e| {
++        try self.tk.embedNvfp4(self.s, self.ids, e.codes, e.scales, e.scale2, self.resid, rows, cfg.hidden);
++    } else {
++        try self.tk.embed.bf16(self.s, self.ids, self.m.w.embed_bf16, self.resid, rows, cfg.hidden);
++    }
++
++    const q_w = self.heads * head_dim;
++    const kv_w = self.kv_heads * head_dim;
++    const chunks = cfg.attnChunks();
++    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
++    const grp = self.heads / self.kv_heads;
++
++    for (0..cfg.layers) |i| {
++        const L = &self.layers[i];
++        try launchAddNorm(self, self.resid, if (i > 0) self.yc else 0, L.in_norm, self.x, rows);
++        try project(self, L.aconv.proj, self.x, self.dyn, rows, false);
++        try launchConv(self, self.x, L.aconv.base, self.xc, rows, 0);
++
++        try project(self, L.q, self.xc, self.q_raw, rows, false);
++        try projectMany(self, &.{ L.k, L.v }, self.xc, &.{ self.k_raw, self.v_raw }, rows);
++        const pseg = self.psegs + i * S * @sizeOf(PrepSeg);
++        try launchPrep(self, self.q_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, 0, q_w, 0, 0, 0);
++        try packKv(self, self.k_raw, self.v_raw, rows);
++        try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, pseg, S, 0, rows, 0, self.kv_heads, 2 * kv_w, 0, 0, kv_w);
++
++        // Bidirectional block + sliding context attention
++        const aseg = self.asegs + i * S * @sizeOf(AttnSeg);
++        {
++            var a: cuda.Args = .{};
++            for ([_]u64{ self.q_rot, aseg, self.pm, self.pl, self.po }) |v| a.add(v);
++            a.add(int(self.kv_heads));
++            a.add(int(grp));
++            a.add(int(chunks));
++            a.add(attn_scale);
++            try cuda.launch.launch(self.dk.attn_part, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = @intCast(chunks) }, .block = .{ .x = 256 }, .shared = attn_shared }, self.s, &a);
++        }
++        {
++            var b: cuda.Args = .{};
++            for ([_]u64{ self.pm, self.pl, self.po, self.att }) |v| b.add(v);
++            b.add(int(rows));
++            b.add(int(self.heads));
++            b.add(int(chunks));
++            try cuda.launch.launch(self.dk.attn_merge, .{ .grid = .{ .x = ceil(rows * self.heads, 8) }, .block = .{ .x = 256 } }, self.s, &b);
++        }
++
++        try project(self, L.o, self.att, self.y, rows, false);
++        try launchConv(self, self.y, L.aconv.base, self.yc, rows, 1);
++
++        try launchAddNorm(self, self.resid, self.yc, L.post_norm, self.x, rows);
++        try project(self, L.mconv.proj, self.x, self.dyn, rows, false);
++        try launchConv(self, self.x, L.mconv.base, self.xc, rows, 0);
++
++        try projectMany(self, &.{ L.gate, L.up }, self.xc, &.{ self.mg, self.mu }, rows);
++        try self.tk.act.swiglu(self.s, self.mg, self.inter, self.mu, self.inter, self.act, null, rows, self.inter);
++        try project(self, L.down, self.act, self.y, rows, false);
++        try launchConv(self, self.y, L.mconv.base, self.yc, rows, 1);
++    }
++
++    // Final residual add + unscaled norm (for selector) and output_multiplier-scaled norm (for target lm_head)
++    try launchAddNorm(self, self.resid, self.yc, self.norm_bf16, self.x, rows);
++    try self.tk.norms.rms(self.s, self.resid, .bf16, self.norm_head_f32, self.y, .bf16, rows, cfg.hidden, cfg.eps);
++
++    // Pack the 15 draft rows (indices 1..15) of each 16-row stream block
++    const h_bytes = cfg.hidden * 2;
++    for (0..S) |j| {
++        try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
++            self.tk_sel + j * draft_depth * h_bytes,
++            self.x + (j * block + 1) * h_bytes,
++            draft_depth * h_bytes,
++            self.s.handle,
++        ), "cuMemcpyDtoDAsync");
++        try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
++            self.tk_head + j * draft_depth * h_bytes,
++            self.y + (j * block + 1) * h_bytes,
++            draft_depth * h_bytes,
++            self.s.handle,
++        ), "cuMemcpyDtoDAsync");
++    }
++
++    // Target lm_head + softcap(20.0) -> top-16 + selector hidden projection
++    try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
++    {
++        try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, self.m.w.config.final_logit_softcapping);
++        {
++            var a: cuda.Args = .{};
++            a.add(self.logits);
++            a.add(TopkArgs{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) });
++            a.add(self.vals);
++            a.add(self.top_ids);
++            try cuda.launch.launch(self.dk.topk16, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &a);
++        }
++        try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
++    }
++}
++
++/// Warm drafter kernels and time draft block + target verify windows 1..16 on slot 0.
++pub fn calibrate(self: *Drafter) !dr.Facts {
++    if (self.pool.items.len == 0) try self.reserve(1);
++    const l = self.pool.items[0];
++    const one = [_]*Lane{l};
++    const p = [_]u32{0};
++    const a = [_]u64{0};
++    var block_ms: f64 = 0;
++    for (0..3) |run| {
++        const t0 = nowNs(self.io);
++        try runBlock(self, &one, &p, &a);
++        try self.s.synchronize();
++        if (run == 2) block_ms = msSince(self.io, t0);
++    }
++    try l.ring.fill8(0, self.s.handle);
++    self.step_ms = block_ms / @as(f64, @floatFromInt(draft_depth));
++
++    // Time target verify windows 1..16 on slot 0 (temporarily mapping page 0 if paged)
++    const mapped = self.m.paged and self.m.caps[0] == 0;
++    if (mapped) try self.m.mapPages(self.s, 0, &.{0}, 0);
++    defer if (mapped) self.m.unmapPages(self.s, 0);
++
++    const ids: [windows]u32 = @splat(0);
++    for (1..windows + 1) |w| {
++        var ms: [3]f64 = undefined;
++        for (0..4) |run| {
++            const t0 = nowNs(self.io);
++            try mdl.forward(self.m, self.tk, self.s, &.{.{ .slot = 0, .p0 = 0, .tokens = ids[0..w] }}, false, 0, w);
++            try self.s.synchronize();
++            if (run > 0) ms[run - 1] = msSince(self.io, t0);
++        }
++        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
++        self.costs[w - 1] = .{ .width = @intCast(w), .ms = ms[1] };
++    }
++    self.n_costs = windows;
++    std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
++        self.costs[0].ms, self.costs[windows - 1].ms, block_ms, self.step_ms,
++    });
++    return self.facts();
++}
++
++fn nowNs(io: std.Io) i96 {
++    return std.Io.Clock.awake.now(io).toNanoseconds();
++}
++
++fn msSince(io: std.Io, t0: i96) f64 {
++    return @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+new file mode 100644
+index 0000000000..7890282941
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -0,0 +1,342 @@
++//! Muse Glimmer 1.5 forward pass: prompt prefill, decode/verify, and slot-independent CUDA graphs.
++const std = @import("std");
++const cuda = @import("cuda");
++const c = @import("config.zig");
++const wts = @import("weights.zig");
++const kern = @import("kernels.zig");
++const mdl = @import("model.zig");
++
++const Stream = cuda.Stream;
++const Model = mdl.Model;
++const Chain = mdl.Chain;
++const prompt_rows = mdl.prompt_rows;
++const round_rows = mdl.round_rows;
++const ring = mdl.ring;
++const tap_rows = mdl.tap_rows;
++
++const Pass = struct {
++    m: *const Model,
++    k: *const kern.Kernels,
++    s: Stream,
++    chains: []const Chain,
++    rows: usize,
++    prompt: bool,
++    graphed: bool = false,
++
++    fn project(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
++        const lin = p.k.linear();
++        const in: cuda.qlinear.Rows = .{ .x = x, .part = p.m.s.part };
++        if (p.prompt and w == .nvfp4) return lin.prompt(p.s, w, in, out, rows);
++        var at: usize = 0;
++        while (at < rows) : (at += round_rows) {
++            const n = @min(round_rows, rows - at);
++            const slice: cuda.qlinear.Rows = .{ .x = x + at * w.inputs() * 2, .part = in.part };
++            try lin.decode(p.s, w, slice, out + at * w.outputs() * 2, n);
++        }
++    }
++
++    fn projectMany(p: Pass, ws: []const wts.Proj, x: u64, outs: []const u64, rows: usize) !void {
++        if (p.prompt) {
++            for (ws, outs) |w, out| try p.project(w, x, out, rows);
++            return;
++        }
++        const lin = p.k.linear();
++        const in: cuda.qlinear.Rows = .{ .x = x, .part = p.m.s.part };
++        try lin.decodeMany(p.s, ws, in, outs, rows);
++    }
++
++    fn slidingAttn(p: Pass, idx: usize) !void {
++        const x = p.m.s;
++        const m = p.m;
++        const w: cuda.window_attention.Window = .{
++            .h = m.w.q_heads,
++            .hk = m.w.kv_heads,
++            .d = c.head_dim,
++            .win = c.sliding_window,
++            .ring = ring,
++            .scale = kern.scale,
++        };
++        if (p.prompt) {
++            const off = p.chains[0].slot * ring * m.w.kv_width * 2;
++            return p.k.win.prompt(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, x.att, p.chains[0].p0, p.rows, w);
++        }
++        try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
++    }
++
++    fn fullAttn(p: Pass, idx: usize) !void {
++        const x = p.m.s;
++        const m = p.m;
++        const pe = m.pageElems();
++        const kvw = m.w.kv_width;
++        const qw = m.w.q_width;
++        const kc = m.cache(idx, false);
++        const vc = m.cache(idx, true);
++        var row0: usize = 0;
++        var at: usize = 0;
++        while (at < p.chains.len) : (at += kern.max_segs) {
++            const group = p.chains[at..@min(p.chains.len, at + kern.max_segs)];
++            var sg = std.mem.zeroes(kern.AttnSegs);
++            var rows: usize = 0;
++            for (group, 0..) |ch, j| {
++                sg.kc[j] = kc;
++                sg.vc[j] = vc;
++                sg.meta[j] = x.meta + (at + j) * 4;
++                sg.pt[j] = if (p.graphed) x.cur_pt else m.tableOf(ch.slot);
++                sg.row0[j] = @intCast(rows);
++                rows += ch.tokens.len;
++            }
++            sg.ps = @intCast(pe);
++            sg.n = @intCast(group.len);
++            try p.k.kvWrite(p.s, sg, x.kv + row0 * 2 * kvw * 2, rows, kvw);
++            const qa = x.q + row0 * qw * 2;
++            const ya = x.att + row0 * qw * 2;
++            if (p.prompt) {
++                try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
++            } else {
++                const xa = x.xs + row0 * (qw / 64) * 4;
++                try p.k.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, xa, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
++            }
++            row0 += rows;
++        }
++    }
++};
++
++fn uploadMeta(m: *const Model, s: Stream, chains: []const Chain, rows: usize) !void {
++    const buf = try m.gpa.alloc(i32, 3 * rows + chains.len);
++    defer m.gpa.free(buf);
++    var at: usize = 0;
++    for (chains, 0..) |ch, j| {
++        for (ch.tokens, 0..) |t, i| {
++            buf[at + i] = @intCast(t);
++            buf[rows + at + i] = @intCast(ch.p0 + i);
++            buf[2 * rows + at + i] = @intCast(ch.slot);
++        }
++        buf[3 * rows + j] = @intCast(ch.p0);
++        at += ch.tokens.len;
++    }
++    const x = m.s;
++    try cuda.copy_source.enqueue(m.d, x.ids, std.mem.sliceAsBytes(buf[0..rows]), s);
++    try cuda.copy_source.enqueue(m.d, x.pos, std.mem.sliceAsBytes(buf[rows .. 2 * rows]), s);
++    try cuda.copy_source.enqueue(m.d, x.slot, std.mem.sliceAsBytes(buf[2 * rows .. 3 * rows]), s);
++    try cuda.copy_source.enqueue(m.d, x.meta, std.mem.sliceAsBytes(buf[3 * rows .. 3 * rows + chains.len]), s);
++}
++
++/// Forward prompt chunk or decode window chains; writes bf16 logits for rows [head0, head0 + heads) into m.s.logits.
++fn recordTap(m: *const Model, s: Stream, chains: []const Chain, layer_idx: usize, h: u64) !void {
++    const ti = std.mem.indexOfScalar(u32, m.taps[0..m.n_taps], @intCast(layer_idx)) orelse return;
++    const h_bytes: usize = c.hidden * 2;
++    const dst_pitch: usize = m.tapRowBytes();
++    const col_off: usize = ti * h_bytes;
++    var row0: usize = 0;
++    for (chains) |ch| {
++        const ring_base = m.tapRing(ch.slot) orelse return error.NoTaps;
++        var done: usize = 0;
++        while (done < ch.tokens.len) {
++            const at = (ch.p0 + done) % tap_rows;
++            const n = @min(ch.tokens.len - done, tap_rows - at);
++            const cp: cuda.abi.Memcpy2D = .{
++                .src = h + (row0 + done) * h_bytes,
++                .src_pitch = h_bytes,
++                .dst = ring_base + at * dst_pitch + col_off,
++                .dst_pitch = dst_pitch,
++                .width = h_bytes,
++                .height = n,
++            };
++            try m.d.check(m.d.api.cuMemcpy2DAsync_v2(&cp, s.handle), "cuMemcpy2DAsync");
++            done += n;
++        }
++        row0 += ch.tokens.len;
++    }
++}
++
++/// Copy staged tap_out [rows, n_taps * hidden] into slot tapRing at positions [p0, p0 + rows).
++fn scatterTaps(m: *const Model, s: Stream, ch: Chain) !void {
++    if (m.n_taps == 0) return;
++    const row_bytes = m.tapRowBytes();
++    const ring_base = m.tapRing(ch.slot) orelse return error.NoTaps;
++    var done: usize = 0;
++    while (done < ch.tokens.len) {
++        const at = (ch.p0 + done) % tap_rows;
++        const n = @min(ch.tokens.len - done, tap_rows - at);
++        try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(
++            ring_base + at * row_bytes,
++            m.s.tap_out + done * row_bytes,
++            n * row_bytes,
++            s.handle,
++        ), "cuMemcpyDtoDAsync");
++        done += n;
++    }
++}
++
++/// Forward prompt chunk or decode window chains; writes bf16 logits for rows [head0, head0 + heads) into m.s.logits.
++pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
++    var rows: usize = 0;
++    for (chains) |ch| {
++        if (ch.tokens.len == 0 or ch.slot >= m.slots or ch.p0 + ch.tokens.len > m.context) return error.BadChain;
++        if (ch.p0 + ch.tokens.len > m.caps[ch.slot]) return error.PastPages;
++        if (!prompt and ch.tokens.len + c.sliding_window > ring) return error.BadWindow;
++        for (ch.tokens) |t| if (t >= c.vocab) return error.InvalidMuseGlimmerToken;
++        rows += ch.tokens.len;
++    }
++    if (rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.BadWindow;
++    if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.BadWindow;
++
++    try uploadMeta(m, s, chains, rows);
++
++    // Single-chain decode/verify (rows 1..16): replay slot-independent CUDA graph.
++    const use_graph = !prompt and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
++    if (use_graph) {
++        const ch = chains[0];
++        try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.cur_pt, m.tableOf(ch.slot), m.perSlot() * 4, s.handle), "cuMemcpyDtoDAsync");
++        if (m.graphs[rows] == null or m.graph_taps != m.n_taps) {
++            if (m.graph_taps != m.n_taps) m.clearGraphs();
++            // Warm up once before capturing
++            try forwardBody(m, k, s, chains, rows, false, 0, rows, true);
++            try s.synchronize();
++            try cuda.graph.beginCapture(s, .thread_local);
++            forwardBody(m, k, s, chains, rows, false, 0, rows, true) catch |err| {
++                if (cuda.graph.endCapture(s)) |g| {
++                    var gg = g;
++                    gg.deinit();
++                } else |_| {}
++                return err;
++            };
++            var g = try cuda.graph.endCapture(s);
++            defer g.deinit();
++            m.graphs[rows] = try g.instantiate();
++            m.graph_taps = m.n_taps;
++            // Warm-up already computed this round outputs and staged tap_out; scatter taps and return!
++            try scatterTaps(m, s, ch);
++            return;
++        }
++        try m.graphs[rows].?.launchOn(s);
++        try scatterTaps(m, s, ch);
++        return;
++    }
++
++    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false);
++}
++
++fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool) !void {
++    const p: Pass = .{ .m = m, .k = k, .s = s, .chains = chains, .rows = rows, .prompt = prompt, .graphed = graphed };
++    const x = m.s;
++    const w = m.w;
++    const cfg = &w.config;
++
++    // 1. Embeddings + weight-less RMSNorm (MuseGlimmerTextNormedEmbedding)
++    if (w.embed_nvfp4) |e| {
++        try k.embedNvfp4(s, x.ids, e.codes, e.scales, e.scale2, x.r, rows, c.hidden);
++    } else {
++        try k.embed.bf16(s, x.ids, w.embed_bf16, x.r, rows, c.hidden);
++    }
++    try k.norms.rms(s, x.r, .bf16, null, x.h, .bf16, rows, c.hidden, cfg.rms_norm_eps);
++
++    const qw = w.q_width;
++    const kvw = w.kv_width;
++    const inter = w.inter;
++    const q_raw = x.wide;
++    const k_raw = q_raw + rows * qw * 2;
++    const v_raw = k_raw + rows * kvw * 2;
++    const g_raw = v_raw + rows * kvw * 2;
++    const mg = x.wide;
++    const mu = x.wide + rows * inter * 2;
++
++    var full_at: usize = 0;
++    var sliding_at: usize = 0;
++    for (w.layers, 0..) |l, li| {
++        // Pre-attention centered RMSNorm (plus previous layer post-FFN residual add on layers > 0)
++        if (li == 0) {
++            try k.norms.rms(s, x.h, .bf16, l.input_norm, x.x, .bf16, rows, c.hidden, cfg.rms_norm_eps);
++        } else {
++            try k.norms.addRmsH(s, x.r, x.h, l.input_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++            if (m.n_taps > 0) {
++                if (graphed) {
++                    if (std.mem.indexOfScalar(u32, m.taps[0..m.n_taps], @intCast(li - 1))) |ti| {
++                        const h_bytes: usize = c.hidden * 2;
++                        const cp: cuda.abi.Memcpy2D = .{
++                            .src = x.h,
++                            .src_pitch = h_bytes,
++                            .dst = x.tap_out + ti * h_bytes,
++                            .dst_pitch = m.tapRowBytes(),
++                            .width = h_bytes,
++                            .height = rows,
++                        };
++                        try m.d.check(m.d.api.cuMemcpy2DAsync_v2(&cp, s.handle), "cuMemcpy2DAsync");
++                    }
++                } else {
++                    try recordTap(m, s, chains, li - 1, x.h);
++                }
++            }
++        }
++
++        // Q+Gate (both N=4096) and K+V (both N=256) fused pairs on NVFP4 decode (matching qmmf_many sk!)
++        try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
++        try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
++
++        // QK-norm (q * 3.87, k * 1.0) + RoPE (sliding) or NoPE (full) + sliding ring write
++        const src: cuda.qk_rows.Src = .{
++            .q = q_raw,
++            .q_ld = @intCast(qw),
++            .q_hs = c.head_dim,
++            .k = k_raw,
++            .k_ld = @intCast(kvw),
++            .k_hs = c.head_dim,
++            .v = v_raw,
++            .v_ld = @intCast(kvw),
++            .v_hs = c.head_dim,
++        };
++        const qk_shape: cuda.qk_rows.Shape = .{
++            .norms = w.qk_norms,
++            .norms_bf16 = false,
++            .inv = if (l.sliding) m.inv else null,
++            .rot = if (l.sliding) c.head_dim else 0,
++            .eps = cfg.rms_norm_eps,
++            .round = false,
++        };
++        var qk_out: cuda.qk_rows.Out = .{
++            .q = x.q,
++            .k = x.kv,
++            .v = x.kv + kvw * 2,
++            .kv_ld = 2 * kvw,
++        };
++        if (l.sliding) {
++            qk_out.kc = m.ringOf(sliding_at, false);
++            qk_out.vc = m.ringOf(sliding_at, true);
++            qk_out.len = ring;
++        }
++        try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
++
++        // Attention (sliding or full paged)
++        if (l.sliding) {
++            try p.slidingAttn(sliding_at);
++            sliding_at += 1;
++        } else {
++            try p.fullAttn(full_at);
++            full_at += 1;
++        }
++
++        // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
++        try k.act.outputGate(s, x.att, g_raw, qw, c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
++        try p.project(l.o, x.y, x.o, rows);
++        try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
++        try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++
++        // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode)
++        try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
++        try k.act.swiglu(s, mg, inter, mu, inter, x.y, null, rows, inter);
++        try p.project(l.mlp_down, x.y, x.o, rows);
++        try k.norms.rms(s, x.o, .bf16, l.post_ffn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
++    }
++
++    // Final residual add + standard RMSNorm (pre-scaled by output_multiplier)
++    if (w.layers.len == 0) {
++        try k.norms.rms(s, x.h, .bf16, w.final_norm_scaled, x.x, .bf16, rows, c.hidden, cfg.rms_norm_eps);
++    } else {
++        try k.norms.addRmsH(s, x.r, x.h, w.final_norm_scaled, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++    }
++
++    if (heads == 0) return;
++    const hx = x.x + head0 * c.hidden * 2;
++    try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
++    try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+new file mode 100644
+index 0000000000..607e6177d0
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -0,0 +1,175 @@
++//! Muse Glimmer 1.5 CUDA launches: shared operators (linears, norms, QK rows, attention, gates, softcap) + NVFP4 embed.
++const std = @import("std");
++const cuda = @import("cuda");
++const c = @import("config.zig");
++
++const Args = cuda.Args;
++const Function = cuda.Function;
++const Stream = cuda.Stream;
++
++/// prefill_attention.cu pattn_kernel<128, 8, 8, 8> over paged caches: 8 query heads per block (G=16), 16 rows/block.
++pub const pattn_sym = "_ZN20tf_prefill_attention12pattn_kernelILi128ELi8ELi8ELi8EEEvPK13__nv_bfloat16S3_S3_PS1_iiiiifPKix";
++pub const pattn_smem: u32 = 8 * 32 * 16 * 16; // 65536
++pub const pattn_rows: usize = 16;
++/// Positions a full-attention KV page holds (nemotron_attention.cu PAGE and prefill_attention_rows.cuh 512).
++pub const page: usize = 512;
++/// Streams one shared-window attention launch takes (nemotron_attention.cu MAXSEG).
++pub const max_segs: usize = 8;
++/// Attention softmax scale: head_dim^-0.5.
++pub const scale: f32 = 1.0 / @sqrt(@as(f32, c.head_dim));
++
++/// nemotron_attention.cu AttnSegs: each stream caches, position, page table and first row.
++pub const AttnSegs = extern struct {
++    kc: [max_segs]u64,
++    vc: [max_segs]u64,
++    meta: [max_segs]u64,
++    pt: [max_segs]u64,
++    ps: i64,
++    row0: [max_segs]c_int,
++    n: c_int,
++};
++
++const images = .{ "sample", "tree_round", "prefill_attention", "nemotron_attention", "muse_glimmer" };
++
++fn int(x: usize) c_int {
++    return @intCast(x);
++}
++
++pub const Kernels = struct {
++    mods: [images.len]cuda.Module,
++    lane: cuda.qmmf.Lane,
++    prompt16: cuda.nvfp4.Prompt,
++    pack: cuda.modelopt.Packer,
++    draws: cuda.sample.Draws,
++    round: cuda.tree_round.Kernels,
++    embed: cuda.embed_rows.EmbedRows,
++    norms: cuda.norms.Norms,
++    qk: cuda.qk_rows.QkRows,
++    act: cuda.act_rows.ActRows,
++    win: cuda.window_attention.WindowAttention,
++    pattn: Function,
++    kv_write: Function,
++    chunk: Function,
++    merge: Function,
++    embed_nvfp4: Function,
++
++    pub fn load(ctx: *const cuda.Context) !Kernels {
++        const d = ctx.d;
++        if (!cuda.kernels.available) return error.BuiltWithoutKernels;
++        var k: Kernels = undefined;
++        var loaded: usize = 0;
++        errdefer for (k.mods[0..loaded]) |*m| m.unload();
++        inline for (images, 0..) |name, i| {
++            k.mods[i] = try cuda.Module.load(d, @field(cuda.kernels, name));
++            loaded += 1;
++        }
++        const m = &k.mods;
++        k.draws = try cuda.sample.Draws.resolve(m[0]);
++        k.round = try cuda.tree_round.Kernels.resolve(m[1]);
++        k.pattn = try m[2].function(pattn_sym);
++        try k.pattn.allowDynamicShared(pattn_smem);
++        k.kv_write = try m[3].function("tf_nemo_kv_write_segs");
++        k.chunk = try m[3].function("tf_nemo_attn_chunk_segs");
++        k.merge = try m[3].function("tf_nemo_attn_merge_segs");
++        k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
++        k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
++        errdefer k.lane.unload();
++        k.prompt16 = try cuda.nvfp4.Prompt.load(d);
++        errdefer k.prompt16.unload();
++        k.pack = try cuda.modelopt.Packer.load(d);
++        errdefer k.pack.unload();
++        k.embed = try cuda.embed_rows.EmbedRows.load(d);
++        errdefer k.embed.unload();
++        k.norms = try cuda.norms.Norms.load(d);
++        errdefer k.norms.unload();
++        k.qk = try cuda.qk_rows.QkRows.load(d);
++        errdefer k.qk.unload();
++        k.act = try cuda.act_rows.ActRows.load(d);
++        errdefer k.act.unload();
++        k.win = try cuda.window_attention.WindowAttention.load(d);
++        return k;
++    }
++
++    pub fn deinit(k: *Kernels) void {
++        k.win.unload();
++        k.act.unload();
++        k.qk.unload();
++        k.norms.unload();
++        k.embed.unload();
++        k.pack.unload();
++        k.prompt16.unload();
++        k.lane.unload();
++        for (&k.mods) |*m| m.unload();
++    }
++
++    pub fn linear(k: *const Kernels) cuda.qlinear.Linear {
++        return .{ .lane = &k.lane, .nvfp4_prompt = &k.prompt16 };
++    }
++
++    fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void {
++        const g: cuda.Dim3 = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) };
++        try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) }, .shared = smem }, s, a);
++    }
++
++    /// W4A16 NVFP4 embedding lookup: ids[rows] -> out[rows, d] bf16, d % 16 == 0.
++    pub fn embedNvfp4(k: *const Kernels, s: Stream, ids: u64, codes: u64, scales: u64, scale2: f32, out: u64, rows: usize, d: usize) !void {
++        if (d % 16 != 0) return error.RowShape;
++        if (rows == 0) return;
++        var a: Args = .{};
++        for ([_]u64{ ids, codes, scales }) |v| a.add(v);
++        a.add(scale2);
++        a.add(out);
++        a.add(int(d));
++        const ng = d / 16;
++        try go(k.embed_nvfp4, s, .{ rows, (ng + 255) / 256, 1 }, 256, 0, &a);
++    }
++
++    /// Write rows of interleaved [k, v] (width 2 * kv_width) into paged KV caches.
++    pub fn kvWrite(k: *const Kernels, s: Stream, sg: AttnSegs, kv: u64, rows: usize, kv_w: usize) !void {
++        var a: Args = .{};
++        a.add(sg);
++        a.add(kv);
++        a.add(int(2 * kv_w));
++        a.add(@as(c_int, 0));
++        a.add(int(kv_w));
++        try go(k.kv_write, s, .{ rows, 1, 1 }, 256, 0, &a);
++    }
++
++    /// Decode attention over paged KV caches (G=8 or 16, head_dim=128).
++    pub fn attend(k: *const Kernels, s: Stream, sg: AttnSegs, q: u64, po: u64, pm: u64, pl: u64, out: u64, xs: u64, rows: usize, h: usize, hk: usize, nch: usize, z: usize) !void {
++        const g = h / hk;
++        const q_w = h * c.head_dim;
++        var a: Args = .{};
++        a.add(sg);
++        a.add(q);
++        for ([_]u64{ po, pm, pl }) |v| a.add(v);
++        for ([_]usize{ q_w, h, hk, g, page, nch }) |v| a.add(int(v));
++        a.add(scale);
++        try go(k.chunk, s, .{ rows, hk, z }, 256, 0, &a);
++        var b: Args = .{};
++        b.add(sg);
++        for ([_]u64{ po, pm, pl, out, xs }) |v| b.add(v);
++        for ([_]usize{ h, hk, g, page, nch }) |v| b.add(int(v));
++        try go(k.merge, s, .{ rows, hk, 1 }, 256, 0, &b);
++    }
++
++    /// Prompt attention over paged KV caches (pattn_kernel<128, 8, 8, 8>, G=8 or 16).
++    pub fn prompt(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, rows: usize, h: usize, hk: usize, pt: u64, ps: usize) !void {
++        const g = h / hk;
++        var a: Args = .{};
++        for ([_]u64{ q, kc, vc, out }) |v| a.add(v);
++        for ([_]usize{ p0, rows, h, hk, g }) |v| a.add(int(v));
++        a.add(scale);
++        a.add(pt);
++        a.add(@as(i64, @intCast(ps)));
++        try go(k.pattn, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / 8), 1 }, 256, pattn_smem, &a);
++    }
++};
++
++test "attention geometry matches pattn<128,8,8,8> and AttnSegs layout" {
++    try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);
++    try std.testing.expectEqual(@as(usize, 304), @sizeOf(AttnSegs));
++    try std.testing.expectEqual(@as(u32, 65536), pattn_smem);
++    try std.testing.expectEqual(@as(usize, 0), c.hidden % 64);
++    try std.testing.expectEqual(@as(usize, 0), c.intermediate % 64);
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/model.zig b/zig/src/families/muse_glimmer/cuda_q/model.zig
+new file mode 100644
+index 0000000000..8b64577b60
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/model.zig
+@@ -0,0 +1,373 @@
++//! Muse Glimmer 1.5 forward on CUDA: 39 sliding-window RoPE layers (ring) + 13 global NoPE layers (512-token pages).
++const std = @import("std");
++const cuda = @import("cuda");
++const kv = @import("core").kv_pool;
++const c = @import("config.zig");
++const wts = @import("weights.zig");
++const kern = @import("kernels.zig");
++
++const DeviceBuffer = cuda.DeviceBuffer;
++const Stream = cuda.Stream;
++
++/// Prompt rows per prefill chunk.
++pub const prompt_rows: usize = 512;
++/// Maximum decode rows across all streams in one forward round.
++pub const round_rows: usize = 128;
++pub const full_layers: usize = c.layers / 4; // 13
++pub const sliding_layers: usize = c.layers - full_layers; // 39
++pub const kv_width: usize = c.kv_width; // 256
++pub const page_elems: usize = full_layers * 2 * kern.page * kv_width;
++/// Sliding ring length: prompt chunk + sliding window, rounded to 64.
++pub const ring: usize = (prompt_rows + c.sliding_window + 63) / 64 * 64; // 2560
++pub const ring_elems: usize = sliding_layers * 2 * ring * kv_width;
++/// Tapped residual ring rows per slot for DFlash-2 (holds full 2048 sliding window + 16 block + margin).
++pub const tap_rows: usize = 2080;
++pub const max_taps: usize = 8;
++const chunk_blocks: usize = 64;
++
++pub const Chain = struct {
++    slot: usize,
++    p0: usize,
++    tokens: []const u32,
++};
++
++pub const Scratch = struct {
++    ids: u64, // i32 [prompt_rows]
++    pos: u64, // i32 [prompt_rows]
++    slot: u64, // i32 [prompt_rows]
++    meta: u64, // i32 [round_rows]
++    h: u64, // bf16 [prompt_rows, hidden]
++    x: u64, // bf16 [prompt_rows, hidden]
++    r: u64, // bf16 [prompt_rows, hidden]
++    o: u64, // bf16 [prompt_rows, hidden]
++    wide: u64, // bf16 [prompt_rows, 2 * intermediate] (reused for q|k|v|gate and mlp gate|up)
++    y: u64, // bf16 [prompt_rows, intermediate] (reused for gated attn out and SwiGLU out)
++    q: u64, // bf16 [prompt_rows, q_width]
++    att: u64, // bf16 [prompt_rows, q_width]
++    kv: u64, // bf16 [prompt_rows, 2 * kv_width]
++    xs: u64, // fp32 [prompt_rows, q_width / 64]
++    po: u64, // fp32 decode attention partials
++    pm: u64,
++    pl: u64,
++    part: u64, // lane slice partials
++    logits: u64, // bf16 [round_rows, vocab]
++    cur_pt: u64, // i32 [perSlot] staged page table for graphed single-chain decode
++    tap_out: u64, // bf16 [16, max_taps * hidden] staged tap outputs for graphed decode
++};
++
++pub const Model = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    w: *const wts.Weights,
++    context: usize,
++    slots: usize,
++    paged: bool = false,
++    pages: usize = 0,
++    arena: u64 = 0, // [pages][full_layer][K, V][512][kv_width] bf16
++    table: u64 = 0, // i32 [slots][perSlot]
++    rings: u64 = 0, // [sliding_layer][K, V][slots][ring][kv_width] bf16
++    ids: []u32 = &.{},
++    caps: []usize = &.{},
++    inv: u64 = 0, // fp32 [head_dim / 2] RoPE inverse frequencies (theta=500000)
++    s: Scratch = undefined,
++    buffers: std.ArrayList(DeviceBuffer) = .empty,
++    planned: ?usize = null,
++    taps: [max_taps]u32 = @splat(0),
++    n_taps: usize = 0,
++    tap_buf: ?DeviceBuffer = null,
++    graphs: [17]?cuda.graph.Exec = @splat(null),
++    graph_taps: usize = 0, // tap count the cached graphs were captured with
++
++    pub fn pageElems(m: *const Model) usize {
++        return full_layers * 2 * kern.page * m.w.kv_width;
++    }
++
++    pub fn ringElems(m: *const Model) usize {
++        return sliding_layers * 2 * ring * m.w.kv_width;
++    }
++
++    pub fn fixedBytes(m: *const Model) usize {
++        return m.ringElems() * 2;
++    }
++
++    pub fn streamBytesFor(context: usize, kv_w: usize) usize {
++        const pe = full_layers * 2 * kern.page * kv_w;
++        const re = sliding_layers * 2 * ring * kv_w;
++        return positions(context) / kern.page * pe * 2 + re * 2;
++    }
++
++    pub fn perSlot(m: *const Model) usize {
++        return m.context / kern.page;
++    }
++
++    pub fn positions(context: usize) usize {
++        return (context + kern.page - 1) / kern.page * kern.page;
++    }
++
++    pub const fixed_bytes: usize = ring_elems * 2;
++
++    pub fn streamBytes(context: usize) usize {
++        return positions(context) / kern.page * page_elems * 2 + fixed_bytes;
++    }
++
++    pub fn layout(m: *const Model) kv.Layout {
++        return kv.Layout.ofRows(
++            .{ .kind = .full, .row = m.w.kv_width * 2 * 2, .layers = full_layers },
++            kern.page,
++            m.fixedBytes() + m.perSlot() * 4,
++            0,
++        );
++    }
++
++    pub fn slotCap(m: *const Model) usize {
++        return if (m.paged) round_rows else m.slots;
++    }
++
++    pub fn chunks(m: *const Model) usize {
++        return m.perSlot();
++    }
++
++    pub fn chunkBlocks(m: *const Model) usize {
++        return @min(m.chunks(), chunk_blocks);
++    }
++
++    fn alloc(m: *Model, bytes: usize) !u64 {
++        if (m.planned) |*p| {
++            p.* += (@max(bytes, 256) + 255) / 256 * 256;
++            return 0;
++        }
++        const b = try DeviceBuffer.alloc(m.d, @max(bytes, 256));
++        errdefer {
++            var x = b;
++            x.free();
++        }
++        try m.buffers.append(m.gpa, b);
++        return b.ptr;
++    }
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: Stream, w: *const wts.Weights, k: *const kern.Kernels, context: usize, slots: usize, paged: bool) !Model {
++        var m: Model = .{
++            .gpa = gpa,
++            .d = d,
++            .w = w,
++            .context = positions(context),
++            .slots = if (paged) 1 else slots,
++            .paged = paged,
++        };
++        errdefer m.deinit();
++        try m.build(s, k);
++        return m;
++    }
++
++    pub fn openBytes(gpa: std.mem.Allocator, d: *const cuda.Driver, s: Stream, w: *const wts.Weights, k: *const kern.Kernels, context: usize, slots: usize, paged: bool) !usize {
++        var m: Model = .{
++            .gpa = gpa,
++            .d = d,
++            .w = w,
++            .context = positions(context),
++            .slots = if (paged) 1 else slots,
++            .paged = paged,
++            .planned = 0,
++        };
++        defer m.deinit();
++        try m.build(s, k);
++        return m.planned.?;
++    }
++
++    pub fn attach(m: *Model, s: Stream, extra: usize, pool: usize) !void {
++        if (!m.paged or m.pages != 0 or extra >= round_rows) return error.BadAttach;
++        m.forget(m.table);
++        m.forget(m.rings);
++        m.gpa.free(m.ids);
++        m.gpa.free(m.caps);
++        m.ids = &.{};
++        m.caps = &.{};
++        m.slots = extra + 1;
++        m.pages = pool;
++        const pe = m.pageElems();
++        m.arena = try m.alloc(pool * pe * 2);
++        try m.d.check(m.d.api.cuMemsetD8Async(m.arena, 0, pool * pe * 2, s.handle), "cuMemsetD8Async");
++        try m.makeSlots(s);
++        m.clearGraphs();
++        if (m.n_taps > 0) try m.allocTapBuf();
++        try s.synchronize();
++    }
++
++    pub fn tapRowBytes(m: *const Model) usize {
++        return m.n_taps * c.hidden * 2;
++    }
++
++    pub fn tapRing(m: *const Model, slot: usize) ?u64 {
++        const tb = m.tap_buf orelse return null;
++        if (slot >= m.slots) return null;
++        return tb.ptr + slot * tap_rows * m.tapRowBytes();
++    }
++
++    fn allocTapBuf(m: *Model) !void {
++        if (m.tap_buf) |*tb| tb.free();
++        m.tap_buf = null;
++        if (m.n_taps == 0) return;
++        const total = m.slots * tap_rows * m.tapRowBytes();
++        m.tap_buf = try DeviceBuffer.alloc(m.d, total);
++    }
++
++    pub fn setTaps(m: *Model, s: Stream, taps: []const u32) !void {
++        _ = s;
++        if (taps.len > max_taps) return error.TooManyTaps;
++        for (taps) |t| if (t + 1 >= c.layers) return error.BadTapLayer;
++        @memcpy(m.taps[0..taps.len], taps);
++        m.n_taps = taps.len;
++        m.clearGraphs();
++        try m.allocTapBuf();
++    }
++
++    pub fn mapPages(m: *Model, s: Stream, slot: usize, ids: []const u32, from: usize) !void {
++        const per = m.perSlot();
++        if (slot >= m.slots or from + ids.len > per) return error.BadChain;
++        for (ids) |id| if (id >= m.pages) return error.BadChain;
++        const at = slot * per + from;
++        @memcpy(m.ids[at..][0..ids.len], ids);
++        m.caps[slot] = (from + ids.len) * kern.page;
++        try cuda.copy_source.enqueue(m.d, m.table + at * 4, std.mem.sliceAsBytes(ids), s);
++    }
++
++    pub fn unmapPages(m: *Model, s: Stream, slot: usize) void {
++        _ = s;
++        m.caps[slot] = 0;
++    }
++
++    fn forget(m: *Model, ptr: u64) void {
++        for (m.buffers.items, 0..) |*b, i| if (b.ptr == ptr) {
++            b.free();
++            _ = m.buffers.swapRemove(i);
++            return;
++        };
++    }
++
++    fn makeSlots(m: *Model, s: Stream) !void {
++        const per = m.perSlot();
++        const re = m.ringElems();
++        m.table = try m.alloc(m.slots * per * 4);
++        m.rings = try m.alloc(m.slots * re * 2);
++        if (m.planned != null) return;
++        m.ids = try m.gpa.alloc(u32, m.slots * per);
++        m.caps = try m.gpa.alloc(usize, m.slots);
++        for (m.ids, 0..) |*v, i| v.* = if (m.paged) 0 else @intCast(i);
++        @memset(m.caps, if (m.paged) 0 else m.context);
++        try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.table, m.ids.ptr, m.ids.len * 4, s.handle), "cuMemcpyHtoDAsync");
++        try (DeviceBuffer{ .d = m.d, .ptr = m.rings, .len = m.slots * re * 2, .borrowed = true }).fill8(0, s.handle);
++        try s.synchronize();
++    }
++
++    fn partBytes(m: *const Model, k: *const kern.Kernels) usize {
++        var most: usize = 0;
++        const w = m.w;
++        for (1..round_rows + 1) |rows| {
++            most = @max(most, partOf(k, rows, w.head));
++            for (w.layers) |l| {
++                for ([_]wts.Proj{ l.q, l.k, l.v, l.gate, l.o, l.mlp_gate, l.mlp_up, l.mlp_down }) |p| {
++                    most = @max(most, partOf(k, rows, p));
++                }
++            }
++        }
++        return most;
++    }
++
++    fn build(m: *Model, s: Stream, k: *const kern.Kernels) !void {
++        if (!m.paged) m.pages = m.slots * m.perSlot();
++        if (m.pages > 0) m.arena = try m.alloc(m.pages * m.pageElems() * 2);
++        try m.makeSlots(s);
++        m.inv = try m.alloc(c.head_dim / 2 * 4);
++        const r = prompt_rows;
++        const h = c.hidden;
++        const qw = m.w.q_width;
++        const kvw = m.w.kv_width;
++        const inter = m.w.inter;
++        const parts = round_rows * m.chunks() * m.w.q_heads;
++        m.s = .{
++            .ids = try m.alloc(r * 4),
++            .pos = try m.alloc(r * 4),
++            .slot = try m.alloc(r * 4),
++            .meta = try m.alloc(round_rows * 4),
++            .h = try m.alloc(r * h * 2),
++            .x = try m.alloc(r * h * 2),
++            .r = try m.alloc(r * h * 2),
++            .o = try m.alloc(r * h * 2),
++            .wide = try m.alloc(r * @max(2 * inter, 2 * qw + 2 * kvw) * 2),
++            .y = try m.alloc(r * @max(inter, qw) * 2),
++            .q = try m.alloc(r * qw * 2),
++            .att = try m.alloc(r * qw * 2),
++            .kv = try m.alloc(r * 2 * kvw * 2),
++            .xs = try m.alloc(r * (qw / 64) * 4),
++            .po = try m.alloc(parts * c.head_dim * 4),
++            .pm = try m.alloc(parts * 4),
++            .pl = try m.alloc(parts * 4),
++            .part = try m.alloc(m.partBytes(k)),
++            .logits = try m.alloc(round_rows * c.vocab * 2),
++            .cur_pt = try m.alloc(m.perSlot() * 4),
++            .tap_out = try m.alloc(16 * max_taps * h * 2),
++        };
++        if (m.planned != null) return;
++        const inv = inverseFrequencies(m.w.config.rope_theta);
++        try (DeviceBuffer{ .d = m.d, .ptr = m.inv, .len = inv.len * 4, .borrowed = true }).upload(0, std.mem.sliceAsBytes(&inv));
++    }
++
++    pub fn clearGraphs(m: *Model) void {
++        for (&m.graphs) |*g| {
++            if (g.*) |*ex| ex.deinit();
++            g.* = null;
++        }
++        m.graph_taps = 0;
++    }
++
++    pub fn deinit(m: *Model) void {
++        m.clearGraphs();
++        if (m.tap_buf) |*tb| tb.free();
++        for (m.buffers.items) |*b| b.free();
++        m.buffers.deinit(m.gpa);
++        m.gpa.free(m.ids);
++        m.gpa.free(m.caps);
++    }
++
++    pub fn cache(m: *const Model, a: usize, value: bool) u64 {
++        return m.arena + ((2 * a + @intFromBool(value)) * kern.page * m.w.kv_width) * 2;
++    }
++
++    pub fn ringOf(m: *const Model, l: usize, value: bool) u64 {
++        return m.rings + (2 * l + @intFromBool(value)) * m.slots * ring * m.w.kv_width * 2;
++    }
++
++    pub fn tableOf(m: *const Model, slot: usize) u64 {
++        return m.table + slot * m.perSlot() * 4;
++    }
++};
++
++fn partOf(k: *const kern.Kernels, rows: usize, p: wts.Proj) usize {
++    return switch (p) {
++        .nvfp4, .bf16, .fp8g, .fp8, .mxfp8 => |q| k.lane.partBytes(rows, q),
++        else => 0,
++    };
++}
++
++pub fn inverseFrequencies(theta: f64) [c.head_dim / 2]f32 {
++    var out: [c.head_dim / 2]f32 = undefined;
++    for (&out, 0..) |*v, i| {
++        const e: f32 = @as(f32, @floatFromInt(2 * i)) / @as(f32, c.head_dim);
++        const pw: f32 = @floatCast(std.math.pow(f64, theta, e));
++        v.* = 1.0 / pw;
++    }
++    return out;
++}
++
++pub const forward = @import("forward.zig").forward;
++
++test "model sizes: 13 full layers (6.5 MiB page), 39 sliding layers (102.4 MiB rings)" {
++    try std.testing.expectEqual(@as(usize, 13), full_layers);
++    try std.testing.expectEqual(@as(usize, 39), sliding_layers);
++    try std.testing.expectEqual(@as(usize, 2560), ring);
++    try std.testing.expectEqual(@as(usize, 13 * 2 * 512 * 256 * 2), page_elems * 2);
++    try std.testing.expectEqual(@as(usize, 39 * 2 * 2560 * 256 * 2), Model.fixed_bytes);
++    const inv = inverseFrequencies(c.rope_theta);
++    try std.testing.expectApproxEqAbs(@as(f32, 1.0), inv[0], 1e-6);
++    try std.testing.expect(inv[63] > 0 and inv[63] < 1e-5);
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig b/zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig
+new file mode 100644
+index 0000000000..254748c038
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/muse_glimmer.zig
+@@ -0,0 +1,33 @@
++//! Muse Glimmer 1.5 (muse_glimmer) CUDA family root.
++pub const config = @import("config.zig");
++pub const kernels = @import("kernels.zig");
++pub const weights = @import("weights.zig");
++pub const model = @import("model.zig");
++pub const forward = @import("forward.zig");
++pub const snap = @import("snap.zig");
++pub const backend = @import("backend.zig");
++pub const dflash2_config = @import("dflash2_config.zig");
++pub const dflash2 = @import("dflash2.zig");
++pub const dflash2_run = @import("dflash2_run.zig");
++pub const native = @import("native.zig");
++
++test {
++    _ = config;
++    _ = kernels;
++    _ = model;
++    _ = snap;
++    _ = dflash2_config;
++    _ = dflash2;
++    _ = native;
++}
++
++test "compile-check all runtime entrypoints" {
++    _ = &native.open;
++    _ = &native.openDrafter;
++    _ = &native.attach;
++    _ = &native.snap_save;
++    _ = &native.snap_restore;
++    _ = &native.snap_drop;
++    _ = &dflash2.Drafter.open;
++    _ = &dflash2.Drafter.calibrate;
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/native.zig b/zig/src/families/muse_glimmer/cuda_q/native.zig
+new file mode 100644
+index 0000000000..2d6fef7a7d
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/native.zig
+@@ -0,0 +1,243 @@
++//! Muse Glimmer 1.5 CUDA registry entrypoint: paged KV, snapshots, DFlash-2, refusals.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const kv = @import("core").kv_pool;
++const c = @import("config.zig");
++const wts = @import("weights.zig");
++const kern = @import("kernels.zig");
++const mdl = @import("model.zig");
++const be = @import("backend.zig");
++const snap = @import("snap.zig");
++const dfl = @import("dflash2.zig");
++
++pub const model_type = "muse_glimmer";
++pub const cuda_also_model_types: []const []const u8 = &.{"muse_glimmer_text"};
++pub const formats: []const []const u8 = &.{ "bf16", "modelopt-nvfp4" };
++pub const default_context: i64 = 32768;
++pub const max_segments: u32 = 1;
++pub const prompt_rows: u32 = be.prompt_rows;
++pub const snap_lookahead: u32 = 0;
++pub const window_rows: u32 = be.max_window;
++pub const explains_open = true;
++pub const takes_drafter = true;
++
++pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
++
++pub const Options = struct {
++    context: usize,
++    drafts: bool,
++    segments: usize = 1,
++    slide: bool = false,
++    lanes: u32 = 8,
++    lanes_fixed: bool = false,
++    room: ?Room = null,
++    drafter: ?[]const u8 = null,
++};
++
++pub const Loaded = struct {
++    backend: lanes.backend.Backend,
++    facts: lanes.Model,
++    rows: u32,
++    stream_bytes: usize,
++    free_streams: u32,
++    ctx: *anyopaque,
++    deinit: *const fn (*anyopaque) void,
++    target: *be.Backend,
++    layout: ?kv.Layout = null,
++    engine_paged: bool = true,
++};
++
++const Owned = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    w: wts.Weights,
++    k: kern.Kernels,
++    s: cuda.Stream,
++    m: mdl.Model,
++    mb: be.Backend,
++    draft: ?*dfl.Drafter = null,
++};
++
++pub const OpenedDrafter = struct {
++    drafter: lanes.drafter.Drafter,
++    ctx: *anyopaque,
++    close: *const fn (*anyopaque) void,
++    reserve: *const fn (*anyopaque, u32) anyerror!void,
++    prepare: struct {
++        ctx: *anyopaque,
++        run: *const fn (*anyopaque) anyerror!lanes.drafter.Facts,
++        bytes: usize = 0,
++    },
++};
++
++const Plan = struct {
++    own: *const Owned,
++    d: *const cuda.Driver,
++    context: usize,
++    paged: bool,
++
++    fn bytes(p: Plan, n: usize) !u64 {
++        const o = p.own;
++        return try mdl.Model.openBytes(o.gpa, p.d, o.s, &o.w, &o.k, p.context, n, p.paged) +
++            be.Backend.openBytes(if (p.paged) be.round_rows else n);
++    }
++};
++
++fn fitFirst(room: u64, plan: Plan) !usize {
++    if (try plan.bytes(1) > room) return error.NoStreamFits;
++    return 1;
++}
++
++pub fn attach(p: *anyopaque, streams: u32, n: usize) !void {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    try own.mb.attach(streams, n);
++}
++
++pub fn fits(p: *anyopaque, prompt: u32, max_tokens: u32) bool {
++    const own: *const Owned = @ptrCast(@alignCast(p));
++    return own.mb.admits(prompt, max_tokens);
++}
++
++pub fn ledgerPool(p: *anyopaque) ?*kv.Pool {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    return if (own.mb.pool) |*pool| pool else null;
++}
++
++pub fn snap_bytes(p: *anyopaque, at: u32) u64 {
++    const t: *const be.Backend = @ptrCast(@alignCast(p));
++    return snap.bytesFor(at, t.m.w.kv_width);
++}
++
++pub fn snap_save(p: *anyopaque, owner: ?*anyopaque, at: u32) !*anyopaque {
++    const t: *be.Backend = @ptrCast(@alignCast(p));
++    return @ptrCast(try t.saveState(owner, at));
++}
++
++pub fn snap_restore(p: *anyopaque, owner: ?*anyopaque, saved: *anyopaque) !void {
++    const t: *be.Backend = @ptrCast(@alignCast(p));
++    return t.restoreState(owner, @ptrCast(@alignCast(saved)));
++}
++
++pub fn snap_drop(p: *anyopaque, saved: *anyopaque) void {
++    const t: *be.Backend = @ptrCast(@alignCast(p));
++    t.dropState(@ptrCast(@alignCast(saved)));
++}
++
++pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
++    if (kernels != null) return error.CapturedKernels;
++    if (o.lanes_fixed and o.lanes > be.round_rows) return error.ParallelPastRound;
++
++    const own = try gpa.create(Owned);
++    errdefer gpa.destroy(own);
++    own.* = .{ .gpa = gpa, .d = ctx.d, .w = undefined, .k = undefined, .s = undefined, .m = undefined, .mb = undefined };
++
++    own.k = try kern.Kernels.load(ctx);
++    errdefer own.k.deinit();
++    own.s = try cuda.Stream.init(ctx.d, true);
++    errdefer own.s.deinit();
++    own.w = try wts.load(gpa, io, ctx.d, own.s, &own.k, dir, null);
++    errdefer own.w.deinit();
++    const paged = true;
++    const plan: Plan = .{ .own = own, .d = ctx.d, .context = o.context, .paged = paged };
++    const streams = if (o.room) |r| if (r.read(r.ctx)) |room| try fitFirst(room, plan) else 1 else 1;
++    own.m = try mdl.Model.init(gpa, ctx.d, own.s, &own.w, &own.k, o.context, streams, paged);
++    errdefer own.m.deinit();
++    own.mb = try be.Backend.init(gpa, ctx.d, &own.m, &own.k, own.s);
++    errdefer own.mb.deinit();
++    var facts = own.mb.facts();
++    facts.copy_drafts = o.drafts;
++    return .{
++        .backend = own.mb.backend(),
++        .facts = facts,
++        .rows = be.round_rows,
++        .stream_bytes = mdl.Model.streamBytesFor(own.m.context, own.w.kv_width),
++        .free_streams = @intCast(streams),
++        .ctx = own,
++        .deinit = deinit,
++        .target = &own.mb,
++        .layout = own.m.layout(),
++        .engine_paged = true,
++    };
++}
++
++pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !OpenedDrafter {
++    _ = bits;
++    const own: *Owned = @ptrCast(@alignCast(p));
++    if (own.draft != null or own.mb.lanes.count() != 0) return error.TapsAfterStreams;
++    own.draft = try dfl.Drafter.open(gpa, io, own.d, &own.m, &own.k, own.s, dir);
++    return .{
++        .drafter = own.draft.?.drafter(),
++        .ctx = own,
++        .close = closeDrafter,
++        .reserve = reserveDrafter,
++        .prepare = .{ .ctx = own, .run = calibrateDrafter, .bytes = 0 },
++    };
++}
++
++fn closeDrafter(p: *anyopaque) void {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    if (own.draft) |d| d.deinit();
++    own.draft = null;
++}
++
++fn reserveDrafter(p: *anyopaque, streams: u32) anyerror!void {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    if (own.draft) |d| try d.reserve(streams);
++}
++
++fn calibrateDrafter(p: *anyopaque) anyerror!lanes.drafter.Facts {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    return own.draft.?.calibrate();
++}
++
++fn deinit(p: *anyopaque) void {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    if (own.draft) |d| d.deinit();
++    own.mb.deinit();
++    own.m.deinit();
++    own.w.deinit();
++    own.s.deinit();
++    own.k.deinit();
++    own.gpa.destroy(own);
++}
++
++pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
++    return switch (err) {
++        error.PastContext => "the prompt and its reply exceed this server context window: shorten it or lower max_tokens",
++        error.NoFreeSlot => "every Muse Glimmer stream cache is in use: retry once another request ends",
++        error.NoDraftHead => "Muse Glimmer 1.5 on CUDA has no draft head loaded yet: it drafts from the prompt text",
++        error.MuseGlimmerTextOnly => "Muse Glimmer 1.5 vision encoder is not built on CUDA yet: this request contains images",
++        error.StructuresUnsupported => "structured output is not built for Muse Glimmer 1.5 on CUDA yet",
++        error.NonFiniteLogits => "the model logits went non-finite at this row: the request is stopped",
++        error.CapturedKernels => "Muse Glimmer 1.5 runs on the engine own kernels: unset TENSORFOLD_CUDA_KERNELS",
++        error.UnsupportedMuseGlimmerQuantization => "Muse Glimmer 1.5 on CUDA serves BF16 and ModelOpt NVFP4 (W4A16) checkpoints only",
++        error.BadMuseGlimmerConfig, error.BadMuseGlimmerContext, error.BadMuseGlimmerEos, error.UnsupportedMuseGlimmerGeometry, error.UnsupportedMuseGlimmerSchedule, error.UnsupportedMuseGlimmerRotary => "this muse_glimmer checkpoint config does not match Muse Glimmer 1.5 30B geometry",
++        error.InvalidMuseGlimmerToken => "the prompt contains a token id outside the Muse Glimmer 1.5 vocabulary (202048)",
++        error.ParallelPastRound => std.fmt.comptimePrint("--parallel: Muse Glimmer 1.5 on CUDA holds at most {d} streams: serve --parallel {d} or fewer, or auto", .{ be.round_rows, be.round_rows }),
++        error.ParallelPastMemory => "--parallel: the CUDA memory budget fits fewer Muse Glimmer streams than asked: lower --parallel or --context",
++        error.NoStreamFits => "the CUDA memory budget fits no Muse Glimmer stream after the weights: lower --context or free device memory",
++        else => null,
++    };
++}
++
++test "every muse_glimmer refusal is worded and unknown errors fall through" {
++    for ([_]anyerror{
++        error.PastContext,
++        error.NoFreeSlot,
++        error.NoDraftHead,
++        error.MuseGlimmerTextOnly,
++        error.StructuresUnsupported,
++        error.NonFiniteLogits,
++        error.CapturedKernels,
++        error.UnsupportedMuseGlimmerQuantization,
++        error.UnsupportedMuseGlimmerGeometry,
++        error.InvalidMuseGlimmerToken,
++        error.ParallelPastRound,
++        error.ParallelPastMemory,
++        error.NoStreamFits,
++    }) |e| {
++        try std.testing.expect(explain(null, e) != null);
++    }
++    try std.testing.expect(explain(null, error.OutOfMemory) == null);
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/snap.zig b/zig/src/families/muse_glimmer/cuda_q/snap.zig
+new file mode 100644
+index 0000000000..04188b7e01
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/snap.zig
+@@ -0,0 +1,100 @@
++//! Muse Glimmer 1.5 prompt-cache states: sliding-window rings + full-attention paged KV up to position `at`.
++const std = @import("std");
++const cuda = @import("cuda");
++const c = @import("config.zig");
++const mdl = @import("model.zig");
++const kern = @import("kernels.zig");
++
++pub const Saved = struct {
++    at: u32,
++    buf: cuda.DeviceBuffer,
++};
++
++pub fn tail(at: usize) usize {
++    return @min(at, c.sliding_window - 1);
++}
++
++pub fn bytesFor(at: usize, kv_w: usize) u64 {
++    const rb: u64 = kv_w * 2;
++    const sliding_b: u64 = @as(u64, mdl.sliding_layers) * 2 * tail(at) * rb;
++    const full_b: u64 = @as(u64, mdl.full_layers) * 2 * at * rb;
++    return sliding_b + full_b;
++}
++
++pub fn bytes(at: usize) u64 {
++    return bytesFor(at, mdl.kv_width);
++}
++
++pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
++    if (at > m.caps[slot]) return error.PastPages;
++    const rb: usize = m.w.kv_width * 2;
++    var off: usize = 0;
++    // 1. Sliding rings: last tail(at) positions per layer, K then V
++    const t = tail(at);
++    for (0..mdl.sliding_layers) |l| {
++        for ([_]bool{ false, true }) |val| {
++            const base = m.ringOf(l, val) + slot * mdl.ring * rb;
++            var p = at - t;
++            while (p < at) {
++                const row = p % mdl.ring;
++                const run = @min(at - p, mdl.ring - row);
++                try f(ctx, base + row * rb, off, run * rb);
++                off += run * rb;
++                p += run;
++            }
++        }
++    }
++    // 2. Full layers: positions [0, at) through slot page table
++    const page_bytes = m.pageElems() * 2;
++    const per = m.perSlot();
++    for (0..mdl.full_layers) |fl| {
++        for ([_]bool{ false, true }) |val| {
++            const layer_off = (2 * fl + @intFromBool(val)) * kern.page * rb;
++            var p: usize = 0;
++            while (p < at) {
++                const pg = m.ids[slot * per + p / kern.page];
++                const into = p % kern.page;
++                const run = @min(at - p, kern.page - into);
++                const dev = m.arena + @as(u64, pg) * page_bytes + layer_off + into * rb;
++                try f(ctx, dev, off, run * rb);
++                off += run * rb;
++                p += run;
++            }
++        }
++    }
++}
++
++const Copy = struct { d: *const cuda.Driver, s: cuda.Stream, buf: u64, out: bool };
++
++fn copyRun(cp: Copy, dev: u64, off: usize, len: usize) anyerror!void {
++    const src = if (cp.out) dev else cp.buf + off;
++    const dst = if (cp.out) cp.buf + off else dev;
++    try cp.d.check(cp.d.api.cuMemcpyDtoDAsync_v2(dst, src, len, cp.s.handle), "cuMemcpyDtoDAsync");
++}
++
++pub fn save(gpa: std.mem.Allocator, m: *const mdl.Model, s: cuda.Stream, slot: usize, at: u32) !*Saved {
++    const n: usize = @intCast(bytesFor(at, m.w.kv_width));
++    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(n, 256));
++    errdefer buf.free();
++    if (n > 0) try each(m, slot, at, Copy{ .d = m.d, .s = s, .buf = buf.ptr, .out = true }, copyRun);
++    try s.synchronize();
++    const saved = try gpa.create(Saved);
++    saved.* = .{ .at = at, .buf = buf };
++    return saved;
++}
++
++pub fn restore(m: *const mdl.Model, s: cuda.Stream, slot: usize, saved: *const Saved) !void {
++    if (saved.at == 0) return;
++    try each(m, slot, saved.at, Copy{ .d = m.d, .s = s, .buf = saved.buf.ptr, .out = false }, copyRun);
++}
++
++pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
++    var s = saved;
++    s.buf.free();
++    gpa.destroy(s);
++}
++
++test "snapshot byte size matches run total" {
++    const at: usize = 2500;
++    try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2 * 2500 * 512), bytes(at));
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/weights.zig b/zig/src/families/muse_glimmer/cuda_q/weights.zig
+new file mode 100644
+index 0000000000..6918f33e87
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/weights.zig
+@@ -0,0 +1,285 @@
++//! Muse Glimmer 1.5 weights on CUDA: BF16 and ModelOpt NVFP4 (W4A16) text decoder + lm_head, skipping vision tower.
++const std = @import("std");
++const core = @import("core");
++const cuda = @import("cuda");
++const c = @import("config.zig");
++const kern = @import("kernels.zig");
++
++const DeviceBuffer = cuda.DeviceBuffer;
++const bfr = core.bf16_round;
++pub const Proj = cuda.qlinear.Weight;
++
++pub const Nvfp4Embed = struct {
++    codes: u64, // u8 [vocab, hidden / 2]
++    scales: u64, // fp8_e4m3 [vocab, hidden / 16]
++    scale2: f32,
++};
++
++pub const Layer = struct {
++    sliding: bool,
++    input_norm: u64, // f32 [hidden] = 1.0 + w
++    post_attn_norm: u64, // f32 [hidden] = 1.0 + w
++    pre_ffn_norm: u64, // f32 [hidden] = 1.0 + w
++    post_ffn_norm: u64, // f32 [hidden] = 1.0 + w
++    q: Proj,
++    k: Proj,
++    v: Proj,
++    gate: Proj,
++    o: Proj,
++    mlp_gate: Proj,
++    mlp_up: Proj,
++    mlp_down: Proj,
++};
++
++pub const Weights = struct {
++    gpa: std.mem.Allocator,
++    config: c.Config,
++    q_heads: usize = c.query_heads,
++    kv_heads: usize = c.kv_heads,
++    q_width: usize = c.q_width,
++    kv_width: usize = c.kv_width,
++    inter: usize = c.intermediate,
++    embed_bf16: u64 = 0,
++    embed_nvfp4: ?Nvfp4Embed = null,
++    head: Proj = undefined,
++    final_norm_scaled: u64 = 0, // f32 [hidden] = norm.weight * output_multiplier
++    qk_norms: u64 = 0, // f32 [2 * head_dim]: [0..128] = qk_scale_factor, [128..256] = 1.0
++    layers: []Layer = &.{},
++    buffers: std.ArrayList(DeviceBuffer) = .empty,
++    bytes: usize = 0,
++
++    pub fn deinit(w: *Weights) void {
++        for (w.buffers.items) |*b| b.free();
++        w.buffers.deinit(w.gpa);
++        w.gpa.free(w.layers);
++        w.* = undefined;
++    }
++
++    fn alloc(w: *Weights, d: *const cuda.Driver, bytes: usize) !u64 {
++        const b = try DeviceBuffer.alloc(d, @max(bytes, 256));
++        errdefer {
++            var x = b;
++            x.free();
++        }
++        try w.buffers.append(w.gpa, b);
++        w.bytes += @max(bytes, 256);
++        return b.ptr;
++    }
++
++    fn upload(w: *Weights, d: *const cuda.Driver, bytes: []const u8) !u64 {
++        const b = try DeviceBuffer.fromHost(d, bytes);
++        errdefer {
++            var x = b;
++            x.free();
++        }
++        try w.buffers.append(w.gpa, b);
++        w.bytes += bytes.len;
++        return b.ptr;
++    }
++};
++
++/// Largest non-lm_head projection staged during load: BF16 mlp_gate [19968, 6656] (~266 MB).
++const stage_bytes: usize = c.intermediate * c.hidden * 2 + 4096;
++
++fn scalar(ck: *core.checkpoint.Checkpoint, name: []const u8) !f32 {
++    const t = try ck.get(name);
++    if (t.dtype != .f32 or t.bytes.len != 4) return error.UnexpectedTensor;
++    return @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
++}
++
++const Ctx = struct {
++    w: *Weights,
++    d: *const cuda.Driver,
++    s: cuda.Stream,
++    k: *const kern.Kernels,
++    ck: *core.checkpoint.Checkpoint,
++    stage: DeviceBuffer,
++    nvfp4: bool,
++
++    fn bf16NormF32(x: *Ctx, name: []const u8, add_one: bool, mult: f32) !u64 {
++        const t = try x.ck.expect(name, .bf16, &.{c.hidden});
++        const out = try x.w.gpa.alloc(f32, c.hidden);
++        defer x.w.gpa.free(out);
++        for (out, 0..) |*o, i| {
++            const v = bfr.value(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
++            o.* = (if (add_one) 1.0 + v else v) * mult;
++        }
++        return x.w.upload(x.d, std.mem.sliceAsBytes(out));
++    }
++
++    fn proj(x: *Ctx, name: []const u8, n: usize, k_in: usize, stg: *DeviceBuffer) !Proj {
++        if (x.nvfp4) return x.projNvfp4Slice(name, n, k_in, 0, n, 0, k_in, stg);
++        return x.projBf16Slice(name, n, k_in, 0, n, 0, k_in, stg);
++    }
++
++    fn projBf16Slice(x: *Ctx, name: []const u8, full_n: usize, full_k: usize, row0: usize, n_loc: usize, col0: usize, k_loc: usize, stg: *DeviceBuffer) !Proj {
++        var buf: [256]u8 = undefined;
++        const t = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .bf16, &.{ full_n, full_k });
++        const bytes_len = n_loc * k_loc * 2;
++        if (bytes_len > stg.len) return error.StageTooSmall;
++        if (col0 == 0 and k_loc == full_k) {
++            try stg.upload(0, t.bytes[row0 * full_k * 2 ..][0..bytes_len]);
++        } else {
++            const tmp = try x.w.gpa.alloc(u8, bytes_len);
++            defer x.w.gpa.free(tmp);
++            for (0..n_loc) |r| {
++                const src = t.bytes[((row0 + r) * full_k + col0) * 2 ..][0 .. k_loc * 2];
++                @memcpy(tmp[r * k_loc * 2 ..][0 .. k_loc * 2], src);
++            }
++            try stg.upload(0, tmp);
++        }
++        const out = try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * k_loc * 2);
++        try x.k.pack.bf16Lane(x.s, stg.ptr, out, n_loc, k_loc);
++        try x.s.synchronize();
++        return .{ .bf16 = cuda.modelopt.bf16Weight(out, n_loc, k_loc) };
++    }
++
++    fn projNvfp4Slice(x: *Ctx, name: []const u8, full_n: usize, full_k: usize, row0: usize, n_loc: usize, col0: usize, k_loc: usize, stg: *DeviceBuffer) !Proj {
++        var buf: [256]u8 = undefined;
++        const codes = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ full_n, full_k / 2 });
++        const scales = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{name}), .f8_e4m3, &.{ full_n, full_k / 16 });
++        const g = try scalar(x.ck, try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{name}));
++        const codes_bytes = n_loc * (k_loc / 2);
++        const scales_bytes = n_loc * (k_loc / 16);
++        if (codes_bytes + scales_bytes > stg.len) return error.StageTooSmall;
++        if (col0 == 0 and k_loc == full_k) {
++            try stg.upload(0, codes.bytes[row0 * (full_k / 2) ..][0..codes_bytes]);
++            try stg.upload(codes_bytes, scales.bytes[row0 * (full_k / 16) ..][0..scales_bytes]);
++        } else {
++            const c_tmp = try x.w.gpa.alloc(u8, codes_bytes);
++            defer x.w.gpa.free(c_tmp);
++            const s_tmp = try x.w.gpa.alloc(u8, scales_bytes);
++            defer x.w.gpa.free(s_tmp);
++            const full_cb = full_k / 2;
++            const loc_cb = k_loc / 2;
++            const c_off = col0 / 2;
++            const full_sb = full_k / 16;
++            const loc_sb = k_loc / 16;
++            const s_off = col0 / 16;
++            for (0..n_loc) |r| {
++                @memcpy(c_tmp[r * loc_cb ..][0..loc_cb], codes.bytes[(row0 + r) * full_cb + c_off ..][0..loc_cb]);
++                @memcpy(s_tmp[r * loc_sb ..][0..loc_sb], scales.bytes[(row0 + r) * full_sb + s_off ..][0..loc_sb]);
++            }
++            try stg.upload(0, c_tmp);
++            try stg.upload(codes_bytes, s_tmp);
++        }
++        const words = try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 2));
++        const tiles = try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 16));
++        try x.k.pack.fp4Lane(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc);
++        try x.s.synchronize();
++        return .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n_loc, k_loc) };
++    }
++};
++
++/// Load one unsharded linear weight (ModelOpt NVFP4 if `<name>.weight_scale` exists, else BF16).
++pub fn loadProj(
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    s: cuda.Stream,
++    k: *const kern.Kernels,
++    ck: *core.checkpoint.Checkpoint,
++    stage: *DeviceBuffer,
++    name: []const u8,
++    n: usize,
++    k_in: usize,
++    buffers: *std.ArrayList(DeviceBuffer),
++    total_bytes: *usize,
++) !Proj {
++    var w: Weights = .{ .gpa = gpa, .config = undefined, .buffers = buffers.*, .bytes = total_bytes.* };
++    errdefer {
++        buffers.* = w.buffers;
++        total_bytes.* = w.bytes;
++    }
++    var sb: [160]u8 = undefined;
++    const is_nvfp4 = ck.has(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name}));
++    var ctx: Ctx = .{ .w = &w, .d = d, .s = s, .k = k, .ck = ck, .stage = stage.*, .nvfp4 = is_nvfp4 };
++    const out = try ctx.proj(name, n, k_in, stage);
++    buffers.* = w.buffers;
++    total_bytes.* = w.bytes;
++    return out;
++}
++
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, k: *const kern.Kernels, dir: []const u8, max_layers: ?usize) !Weights {
++    const cfg = try c.Config.read(gpa, io, dir);
++    var w: Weights = .{
++        .gpa = gpa,
++        .config = cfg,
++        .q_heads = c.query_heads,
++        .kv_heads = c.kv_heads,
++        .q_width = c.q_width,
++        .kv_width = c.kv_width,
++        .inter = c.intermediate,
++    };
++    errdefer w.deinit();
++    var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
++    defer ck.close();
++
++    const pre = if (cfg.text_prefix) "model.language_model." else "model.";
++    const nvfp4 = cfg.scheme == .nvfp4;
++    if (!@import("builtin").is_test) {
++        if (nvfp4) {
++            std.log.info("Muse Glimmer 1.5 NVFP4 on CUDA: W4A16 weight-only on BF16 activations (vision tower skipped)", .{});
++        } else {
++            std.log.info("Muse Glimmer 1.5 BF16 on CUDA (vision tower skipped)", .{});
++        }
++    }
++
++    var stage = try DeviceBuffer.alloc(d, stage_bytes);
++    defer stage.free();
++    var x: Ctx = .{ .w = &w, .d = d, .s = s, .k = k, .ck = &ck, .stage = stage, .nvfp4 = nvfp4 };
++    var b1: [256]u8 = undefined;
++
++    // 1. Embeddings
++    if (nvfp4) {
++        const ec = try ck.expect(try std.fmt.bufPrint(&b1, "{s}embed_tokens.weight", .{pre}), .u8, &.{ c.vocab, c.hidden / 2 });
++        const es = try ck.expect(try std.fmt.bufPrint(&b1, "{s}embed_tokens.weight_scale", .{pre}), .f8_e4m3, &.{ c.vocab, c.hidden / 16 });
++        const s2 = try scalar(&ck, try std.fmt.bufPrint(&b1, "{s}embed_tokens.weight_scale_2", .{pre}));
++        w.embed_nvfp4 = .{
++            .codes = try w.upload(d, ec.bytes),
++            .scales = try w.upload(d, es.bytes),
++            .scale2 = s2,
++        };
++    } else {
++        const eb = try ck.expect(try std.fmt.bufPrint(&b1, "{s}embed_tokens.weight", .{pre}), .bf16, &.{ c.vocab, c.hidden });
++        w.embed_bf16 = try w.upload(d, eb.bytes);
++    }
++
++    // 2. lm_head (temporary staging buffer freed immediately after packing)
++    {
++        const head_stage_bytes: usize = if (nvfp4) c.vocab * (c.hidden / 2 + c.hidden / 16) + 4096 else c.vocab * c.hidden * 2 + 4096;
++        var head_stage = try DeviceBuffer.alloc(d, head_stage_bytes);
++        defer head_stage.free();
++        w.head = try x.proj("lm_head", c.vocab, c.hidden, &head_stage);
++    }
++
++    // 3. Final norm (standard RMSNorm * output_multiplier) and QK norm scales [qk_scale_factor x 128, 1.0 x 128]
++    w.final_norm_scaled = try x.bf16NormF32(try std.fmt.bufPrint(&b1, "{s}norm.weight", .{pre}), false, cfg.output_multiplier);
++    var qkn: [2 * c.head_dim]f32 = undefined;
++    @memset(qkn[0..c.head_dim], cfg.qk_scale_factor);
++    @memset(qkn[c.head_dim..], 1.0);
++    w.qk_norms = try w.upload(d, std.mem.sliceAsBytes(&qkn));
++
++    // 4. Decoder layers
++    const n = @min(max_layers orelse c.layers, c.layers);
++    w.layers = try gpa.alloc(Layer, n);
++    for (0..n) |i| {
++        const lp = try std.fmt.bufPrint(&b1, "{s}layers.{d}.", .{ pre, i });
++        var b2: [256]u8 = undefined;
++        w.layers[i] = .{
++            .sliding = !c.isFull(i),
++            .input_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}input_layernorm.weight", .{lp}), true, 1.0),
++            .post_attn_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}post_attention_layernorm.weight", .{lp}), true, 1.0),
++            .pre_ffn_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}pre_feedforward_layernorm.weight", .{lp}), true, 1.0),
++            .post_ffn_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}post_feedforward_layernorm.weight", .{lp}), true, 1.0),
++            .q = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.q_proj", .{lp}), c.q_width, c.hidden, &x.stage),
++            .k = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.k_proj", .{lp}), c.kv_width, c.hidden, &x.stage),
++            .v = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.v_proj", .{lp}), c.kv_width, c.hidden, &x.stage),
++            .gate = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.gate_proj", .{lp}), c.q_width, c.hidden, &x.stage),
++            .o = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.o_proj", .{lp}), c.hidden, c.q_width, &x.stage),
++            .mlp_gate = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.gate_proj", .{lp}), c.intermediate, c.hidden, &x.stage),
++            .mlp_up = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.up_proj", .{lp}), c.intermediate, c.hidden, &x.stage),
++            .mlp_down = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.down_proj", .{lp}), c.hidden, c.intermediate, &x.stage),
++        };
++    }
++    return w;
++}
+diff --git a/zig/tests/cuda/contract_elementwise.zig b/zig/tests/cuda/contract_elementwise.zig
+index 1c26da594f..2e7ed71f54 100644
+--- a/zig/tests/cuda/contract_elementwise.zig
++++ b/zig/tests/cuda/contract_elementwise.zig
+@@ -17,6 +17,7 @@ const lfm3_k = @import("contract_lfm3.zig");
+ const glm_shared_k = @import("contract_glm_shared.zig");
+ const glm_post_k = @import("contract_glm_gather_post.zig");
+ const roce_sum_k = @import("contract_roce_sum.zig");
++const muse_glimmer_k = @import("contract_muse_glimmer.zig");
+ 
+ const g = core.contract.gates;
+ const ergo_k = @import("contract_ergo.zig");
+@@ -41,6 +42,7 @@ pub const Set = struct {
+     glm_shared: glm_shared_k.Set = .{},
+     glm_post: glm_post_k.Set = .{},
+     roce_sum: roce_sum_k.Set = .{}, // Flash Next TP2's FP32 rank sum over RoCE
++    muse_glimmer: muse_glimmer_k.Set = .{},
+     lfm3: lfm3_k.Set = .{}, // LFM3's 7-tap conv and commit
+ 
+     /// Every registration onto `kernels`; the embed controls' symbols come from the contract_controls image `ctl_mod`.
+@@ -75,6 +77,7 @@ pub const Set = struct {
+         try self.glm_shared.add(gpu, s, ctl_mod, kernels);
+         try self.glm_post.add(gpu, s, ctl_mod, kernels);
+         try self.roce_sum.add(gpu, s, kernels);
++        try self.muse_glimmer.add(gpu, s, ctl_mod, kernels);
+         try self.ergo.add(gpu, s, kernels);
+     }
+ 
+@@ -82,6 +85,7 @@ pub const Set = struct {
+         self.ergo.deinit();
+         self.glm_shared.deinit();
+         self.glm_post.deinit();
++        self.muse_glimmer.deinit();
+         self.roce_sum.deinit();
+         self.mhc_sums.deinit();
+         self.loop.deinit();
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index 3c1ac00f02..8dd4e195a3 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -59,7 +59,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "qwen4_paged_attn", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "tree_round", "act_rows", "gdn_prep", "gdn_prefill", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "qmm_volta", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "prefill_attention_volta", "vit", "embed_rows", "nvfp4_round", "sparse_rows", "sparse_pool", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "tree_round", "act_rows", "gdn_prep", "gdn_prefill", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "qmm_volta", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "prefill_attention_volta", "vit", "embed_rows", "nvfp4_round", "sparse_rows", "sparse_pool", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "muse_glimmer", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_modelopt", "inkling2_loop_math", "inkling2_vision", "inkling2_dspark", "inkling2_dflash2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder", "sparse_attention" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "zonos3", "zonos3_codec", "zonos3_encoder", "zonos3_teacher" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+diff --git a/zig/tests/cuda/contract_muse_glimmer.zig b/zig/tests/cuda/contract_muse_glimmer.zig
+new file mode 100644
+index 0000000000..0d439ad184
+--- /dev/null
++++ b/zig/tests/cuda/contract_muse_glimmer.zig
+@@ -0,0 +1,180 @@
++//! Muse Glimmer 1.5 NVFP4 embedding lookup under the kernel contract, with its planted scale2-drop control.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const check = @import("check.zig");
++const rig_ = @import("contract_rig.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++
++const vocab = 64;
++const e2m1_lut = [16]f64{
++    0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
++    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
++};
++
++fn e4m3fn(b: u8) f64 {
++    const exp: u32 = (b >> 3) & 0xF;
++    const man: u32 = b & 0x7;
++    if (exp == 15 and man == 7) return std.math.nan(f64);
++    const sign: f64 = if ((b & 0x80) != 0) -1.0 else 1.0;
++    if (exp == 0) return sign * @as(f64, @floatFromInt(man)) * std.math.pow(f64, 2.0, -9.0);
++    const e: f64 = @floatFromInt(@as(i32, @intCast(exp)) - 7);
++    return sign * (1.0 + @as(f64, @floatFromInt(man)) / 8.0) * std.math.pow(f64, 2.0, e);
++}
++
++fn depth(_: c.Shape) usize {
++    return 0;
++}
++
++const served = [_]c.Shape{
++    .{ .rows = 1, .n = 6656, .k = 1 },
++    .{ .rows = 16, .n = 6656, .k = 1 },
++    .{ .rows = 64, .n = 6656, .k = 1 },
++};
++
++pub const Case = struct {
++    rig: rig_.Rig,
++    fn_k: cuda.Function,
++    control: bool,
++    name: []const u8,
++    arena: ?std.heap.ArenaAllocator = null,
++    shape: c.Shape = undefined,
++    ids: []i32 = &.{},
++    codes: []u8 = &.{},
++    scales: []u8 = &.{},
++    scale2: f32 = 0.375,
++    dev: [4]u64 = undefined,
++
++    const vt = g.hooks(Case);
++
++    pub fn kernel(self: *Case) g.Kernel {
++        return .{
++            .spec = .{
++                .name = self.name,
++                .accum = .none,
++                .depth = depth,
++                .ops = 2,
++                .out = .bf16,
++                .tiles = .{ .{}, .{ .size = 4096, .step = 16, .min = 16 }, .{} },
++                .served = &served,
++            },
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
++        };
++    }
++
++    pub fn deinit(self: *Case) void {
++        if (self.arena) |*a| a.deinit();
++        self.rig.deinit();
++    }
++
++    pub fn count(self: *const Case) usize {
++        return self.shape.rows * self.shape.n;
++    }
++
++    pub fn prepare(self: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.rows == 0 or shape.n == 0 or shape.n % 16 != 0) return false;
++        self.rig.reset();
++        if (self.arena) |*a| a.deinit();
++        self.arena = .init(self.rig.gpu.gpa);
++        const a = self.arena.?.allocator();
++        self.shape = shape;
++        const d = shape.n;
++        const ng = d / 16;
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        self.ids = try a.alloc(i32, shape.rows);
++        for (self.ids, 0..) |*v, i| v.* = @intCast(if (i == 0) vocab - 1 else rng.uintLessThan(usize, vocab));
++        self.codes = try a.alloc(u8, vocab * d / 2);
++        rng.bytes(self.codes);
++        self.scales = try a.alloc(u8, vocab * ng);
++        for (self.scales) |*s| {
++            var b = rng.int(u8) & 0x7F;
++            if (b == 0x7F) b = 0x7E;
++            s.* = b;
++        }
++        self.scale2 = if (fill == .stress) 0x1p120 else 0.375;
++        if (fill == .nonfinite) {
++            const t0: usize = @intCast(self.ids[0]);
++            self.scales[t0 * ng] = 0x7F; // E4M3FN NaN
++            if (shape.rows > 1) {
++                const t1: usize = @intCast(self.ids[1]);
++                self.scales[t1 * ng] = 0xFF; // negative E4M3FN NaN
++            }
++        }
++        self.dev[0] = try self.rig.input(std.mem.sliceAsBytes(self.ids));
++        self.dev[1] = try self.rig.input(self.codes);
++        self.dev[2] = try self.rig.input(self.scales);
++        self.dev[3] = try self.rig.output(shape.rows * d * 2);
++        return true;
++    }
++
++    pub fn run(self: *Case) !void {
++        const ng = self.shape.n / 16;
++        var a: cuda.Args = .{};
++        for ([_]u64{ self.dev[0], self.dev[1], self.dev[2] }) |v| a.add(v);
++        a.add(self.scale2);
++        a.add(self.dev[3]);
++        a.add(@as(c_int, @intCast(self.shape.n)));
++        try cuda.launch.launch(self.fn_k, .{
++            .grid = .{ .x = @intCast(self.shape.rows), .y = @intCast((ng + 255) / 256), .z = 1 },
++            .block = .{ .x = 256 },
++        }, self.rig.s, &a);
++        try self.rig.s.synchronize();
++    }
++
++    pub fn reference(self: *Case, want: []f64, mag: []f64) !void {
++        const d = self.shape.n;
++        const ng = d / 16;
++        const s2: f64 = self.scale2;
++        for (0..self.shape.rows) |r| {
++            const tok: usize = @intCast(self.ids[r]);
++            for (0..ng) |gr| {
++                const sc = e4m3fn(self.scales[tok * ng + gr]) * s2;
++                const cbase = (tok * ng + gr) * 8;
++                for (0..8) |bi| {
++                    const byte = self.codes[cbase + bi];
++                    const lo = e2m1_lut[byte & 0xF] * sc;
++                    const hi = e2m1_lut[(byte >> 4) & 0xF] * sc;
++                    const o = r * d + gr * 16 + bi * 2;
++                    want[o] = lo;
++                    mag[o] = @abs(lo);
++                    want[o + 1] = hi;
++                    mag[o + 1] = @abs(hi);
++                }
++            }
++        }
++    }
++};
++
++pub const Set = struct {
++    mod: ?cuda.Module = null,
++    cases: [2]Case = undefined,
++    used: usize = 0,
++
++    pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
++        self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
++        self.cases[0] = .{
++            .rig = .{ .gpu = gpu, .s = s },
++            .fn_k = try self.mod.?.function("tf_mg_embed_nvfp4"),
++            .control = false,
++            .name = "cuda muse_glimmer tf_mg_embed_nvfp4",
++        };
++        self.cases[1] = .{
++            .rig = .{ .gpu = gpu, .s = s },
++            .fn_k = try ctl_mod.function("tf_ctl_mg_embed_nvfp4"),
++            .control = true,
++            .name = "control: muse_glimmer tf_mg_embed_nvfp4 without scale2",
++        };
++        self.used = 2;
++        for (&self.cases) |*x| try kernels.append(gpu.gpa, x.kernel());
++    }
++
++    pub fn deinit(self: *Set) void {
++        for (self.cases[0..self.used]) |*x| x.deinit();
++        if (self.mod) |*m| m.unload();
++    }
++};
+diff --git a/zig/tests/fixtures/pocket-serving-approved.tsv b/zig/tests/fixtures/pocket-serving-approved.tsv
+index 9b3da91036..0aca7bf054 100644
+--- a/zig/tests/fixtures/pocket-serving-approved.tsv
++++ b/zig/tests/fixtures/pocket-serving-approved.tsv
+@@ -1,6 +1,6 @@
+ zig/kernels/cuda/flashnext_batch.cu	ad38e3c8362f27675cfd4afa77f0617597fb219f883c4653334050a0e07a1eb8	0	commit e2779f6e9 (#896); additive fn_copy_cols export; original serving prefix unchanged; device gate unchecked; 1.1.2 increments 239 (#1046); approved 20 Oct 2026
+ zig/kernels/cuda/flashnext_hc.cu	b1dd7dd13d8e9af75e4ca5dca14f793e860d18cb69b69a46d81b73ee7a2961f2	0	1.1.2 increments 237 (#1046); approved 20 Oct 2026
+-zig/src/cuda/kernels.zig	f36160e9b9a0d906f58e38436433a6531d02a1198bc8bc0a7967a0e636c93abe	0	commits 2561150d7, 45f3dd04e, d4f4a05de, e64f1276a, 5dcf77d7c, 7f6f940eb, 427b553e1, 5302b4de8, 758acba8a, 4cec0eba1, 1bef815d2, c360607f0, 53abe4556, f24a65145, 57f24028d, b6374bb1d, 624e15188, 4f7613ef7, 40dccba55, bbd232d11, a73be1a38, 55ddc11cb, 307d686f5, edc228527, bba8f567b, df0ef6bca, 1dd63e39a, 751e7f82a, 9c0c93aef, 58b767435, 0a2a1c681, 59be20e24, 93f5261a8, d4027abea, 6bdb12918, 9b8d4aff6, c3861d337, 3c57c1433, 4c9b53c73, 653bd37f5, 9a9cda815, 7c9d845c0, 2757724d5, 10796d46f, 71c31a974, bc76d90d6, 3915bceaf, 6bc8b2854, 99787f6e4, 4abbdff12, aefcdbb60, 3b7a5e86c, 28076cc88, 9664f9a14, 6636e6964, e8eabc82c, 241ac1bbc; series patches 25-mimo-02.patch; MiMo-only aliases omitted from this candidate; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; 1.1.2 increments 236 (#1046), 237 (#1046), 238 (#1046); approved 20 Oct 2026; HELD: Living Weights re-qualification owed on the LW device for 1.1.2
++zig/src/cuda/kernels.zig	425b49224192fb96723f2a35675777180130aac6af956d80fee1cf8c842325dd	0	commits 2561150d7, 45f3dd04e, d4f4a05de, e64f1276a, 5dcf77d7c, 7f6f940eb, 427b553e1, 5302b4de8, 758acba8a, 4cec0eba1, 1bef815d2, c360607f0, 53abe4556, f24a65145, 57f24028d, b6374bb1d, 624e15188, 4f7613ef7, 40dccba55, bbd232d11, a73be1a38, 55ddc11cb, 307d686f5, edc228527, bba8f567b, df0ef6bca, 1dd63e39a, 751e7f82a, 9c0c93aef, 58b767435, 0a2a1c681, 59be20e24, 93f5261a8, d4027abea, 6bdb12918, 9b8d4aff6, c3861d337, 3c57c1433, 4c9b53c73, 653bd37f5, 9a9cda815, 7c9d845c0, 2757724d5, 10796d46f, 71c31a974, bc76d90d6, 3915bceaf, 6bc8b2854, 99787f6e4, 4abbdff12, aefcdbb60, 3b7a5e86c, 28076cc88, 9664f9a14, 6636e6964, e8eabc82c, 241ac1bbc; series patches 25-mimo-02.patch; MiMo-only aliases omitted from this candidate; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; 1.1.2 increments 236 (#1046), 237 (#1046), 238 (#1046); approved 20 Oct 2026; HELD: Living Weights re-qualification owed on the LW device for 1.1.2; #10478: additive muse_glimmer fatbin export registered
+ zig/src/cuda/root.zig	bd1fd4b7414b0f02a6f3db17afac23d8ca2fb397c048142299b1fa8d1716fe2f	0	commits 2561150d7, e64f1276a, 5dcf77d7c, 7f6f940eb, 427b553e1, f630f1a90, e9bf05ffd, 853122583, 4cec0eba1, 1bef815d2, c360607f0, 53abe4556, ba1a9a2bb, 903f601cb, 05350da4c, 5c6ba325b, 8bb91d64e, bbd232d11, a73be1a38, 55ddc11cb, 307d686f5, df0ef6bca, 1dd63e39a, 751e7f82a, 9c0c93aef, 6bdb12918, b8d45ded3, 7c9d845c0, cb23d3d2a, d40bc9e8b, 21e8058ce, 881cccaa4, c0ff6b3f4, f1f7f9abd, 3915bceaf, 80afaf959, 99787f6e4, d06927742, a34cb6ded, 6636e6964, e8eabc82c, 241ac1bbc; series patches 01-living-weights.patch, 14-runtime-foundation.patch; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate; 1.1.2 increments 155, 161; approved 20 Oct 2026; HELD: Living Weights re-qualification owed on the LW device for 1.1.2
+ zig/src/families/flashnext/cuda_batch.zig	f22295bbdd18fb955054d4142cb0d1dcda595bc075d7758643217cd238dd5b20	0	#4929: gather next prompt pass n-gram rows ahead without touching raw gradient-serving.tsv pins
+ zig/src/families/flashnext/cuda_batch_state.zig	ea823fe18baecae07cd618eef6bea571e195e410378cb6de8a3028efe8ce5fd1	0	#4929: Hooks.next field for prompt gather-ahead and inline marks comment (<=600L) without touching raw gradient-serving.tsv pins

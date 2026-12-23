@@ -1,0 +1,1597 @@
+From 678bc5e8d2c7971df92a439eaea16ef5ca3df935 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:03:54 +0700
+Subject: [PATCH 063/146] hip: serve NVFP4 WMMA from the LDS-shared path at
+ every row count; register the kernel contract
+
+Removes the register path: eight waves share the activation block in LDS at
+1-128 rows (whole verify 25.22 ms at one row, 93.1% of the 635 GB/s roof).
+Adds f32, bf16, SwiGLU and one-row-launch registrations with planted bf16-sum
+and K-halves controls, plus gfx12/gfx942 records.
+---
+ .../receipts/hip-nvfp4-wmma-gfx1201/README.md |  55 ++-
+ .../hip-nvfp4-wmma-gfx1201/baseline.txt       |  48 +-
+ .../hip-nvfp4-wmma-gfx1201/shapes.txt         | 191 ++++----
+ .../hip-nvfp4-wmma-gfx1201/verify.txt         |  17 +-
+ tools/bench/hip/nvfp4_wmma_bench.hip          |  90 +---
+ tools/bench/hip/nvfp4_wmma_verify.hip         |  53 +--
+ zig/hip_gfx942_records_host.zig               |   4 +-
+ zig/kernels/hip/contract_controls.hip         |  36 ++
+ zig/kernels/hip/quant/nvfp4_wmma.hpp          | 137 +-----
+ zig/src/core/contract/hip_gfx942_records.zig  |  16 +
+ zig/src/core/contract/hip_records.zig         |   2 +-
+ zig/src/core/contract/hip_records_nvfp4.zig   |  58 +++
+ .../core/contract/hip_records_table_test.zig  |  23 +-
+ zig/src/hip/launches/nvfp4_wmma.zig           |  29 +-
+ zig/tests/hip/contract_main.zig               |  11 +
+ zig/tests/hip/contract_nvfp4_wmma.zig         | 427 ++++++++++++++++++
+ 16 files changed, 797 insertions(+), 400 deletions(-)
+ create mode 100644 zig/tests/hip/contract_nvfp4_wmma.zig
+
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/README.md b/docs/receipts/hip-nvfp4-wmma-gfx1201/README.md
+index 13952a1320..50450c26fa 100644
+--- a/docs/receipts/hip-nvfp4-wmma-gfx1201/README.md
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/README.md
+@@ -18,37 +18,44 @@ Four launches a layer (q|k|v|gate BF16, o f32, gate|up with the SwiGLU epilogue,
+ 
+ | rows | ms | % of 23.48 ms roof |
+ |---:|---:|---:|
+-| 1 | 25.54 | 91.9 |
+-| 2 | 25.75 | 91.2 |
+-| 4 | 25.85 | 90.8 |
+-| 8 | 26.08 | 90.0 |
+-| 16 | 26.59 | 88.3 |
+-| 32 | 28.71 | 81.8 |
+-| 64 | 40.73 | 57.7 |
+-| 128 | 82.82 | 28.4 (BF16 WMMA compute roof 34.6 ms: 42%) |
++| 1 | 25.22 | 93.1 |
++| 2 | 25.28 | 92.9 |
++| 4 | 25.38 | 92.5 |
++| 8 | 25.61 | 91.7 |
++| 16 | 26.00 | 90.3 |
++| 32 | 28.23 | 83.2 |
++| 64 | 39.71 | 59.1 |
++| 128 | 80.98 | 29.0 (BF16 WMMA compute roof 34.6 ms: 43%) |
+ 
+-Rows 1 to 16 stay within 4% of each other, flat on bandwidth. The bend starts past 32 rows. By 64 rows the
++Rows 1 to 16 stay within 3% of each other, flat on bandwidth. The bend starts past 32 rows. By 64 rows the
+ time follows compute: per-wave dequantization plus WMMA, with one wave a 16-column tile (416 tiles for o and down).
+ 
+ ## Per shape (`shapes.txt`)
+ 
+ Exactness and invariance are checked on every shape. f64 reference with BF16 dequantization:
+-max |error| / (Σ|term| · (k/16 + 32) · 2⁻²⁴ plus the output's rounding) is ≤ 0.006 for f32 out and 0.705 for SwiGLU BF16.
+-Invariance: 0 rows differ in bits across m = 1, 2, 4, 8, 16, 32, 64, 128, on both the register path and the LDS path.
++max |error| / (Σ|term| · (k/16 + 32) · 2⁻²⁴ plus the output's rounding) is ≤ 0.005 for f32 out and 0.755 for SwiGLU BF16.
++Invariance: 0 rows differ in bits across m = 1, 2, 4, 8, 16, 32, 64, 128, on every launch path.
++
++One path serves all rows: eight waves a workgroup share the activation block in LDS, and each wave streams one 16-column
++tile's records (two blocks prefetched). SwiGLU exchanges gate and up between wave halves through LDS, except at 17–32
++rows, where one wave computes both tiles. An LDS-free register path was measured slower at every row count and removed.
+ 
+ | shape | m=1 | m=16 | m=32 | m=64 | m=128 |
+ |---|---:|---:|---:|---:|---:|
+-| gate\|up + SwiGLU 2×19968×6656 | 93.5% | 90.2% | 89.7% | 58.0% | 23.9% |
+-| down 6656×19968 (pairs) | 94.7% | 92.8% | 78.9% | 48.9% | 21.4% |
+-| q\|k\|v\|gate 8704×6656 | 86.5% | 84.1% | 71.1% | 45.2% | 20.4% |
+-| o 6656×4096 | 74.9% | 70.7% | 67.7% | 44.1% | 20.5% |
+-| lm_head 202048×6656 (8 rotating copies) | 82.5% | 74.2% | 73.7% | 55.6% | 24.0% |
+-| drafter k\|v 2×1024×6656 | 54.7% | 53.2% | 38.6% | 26.7% | 16.9% |
++| gate\|up + SwiGLU 2×19968×6656 | 93.5% | 90.6% | 89.9% | 58.5% | 28.0% |
++| gate\|up plain 2×19968×6656 | 93.2% | 89.4% | 76.4% | 58.3% | 28.6% |
++| down 6656×19968 | 96.1% | 95.2% | 74.4% | 48.9% | 25.8% |
++| q\|k\|v\|gate 8704×6656 | 89.0% | 84.8% | 67.7% | 45.1% | 19.5% |
++| q\|gate 2×4096×6656 | 90.5% | 88.9% | 79.8% | 53.7% | 28.5% |
++| o 6656×4096 | 81.3% | 77.6% | 64.6% | 44.0% | 23.8% |
++| lm_head 202048×6656 (8 rotating copies) | 82.1% | 76.3% | 73.4% | 55.5% | 27.9% |
++| k\|v 2×256×6656 | 14.3% | 14.0% | 10.4% | 7.1% | 2.7% |
++| drafter k\|v 2×1024×6656 | 53.9% | 52.7% | 39.5% | 26.9% | 10.4% |
+ 
+-Read-pattern ceilings from the same buffers: on the 17 MB o, a plain linear read reaches 89% and the record pattern 86%.
++Read-pattern ceilings from the same buffers: on the 17 MB o, a plain linear read reaches 89% and the record pattern 87%.
+ o is limited by launch ramp and drain, not by its loop. lm_head reaches 98% inside the whole verify (1.21 ms), where it
+ is one buffer read once. Rotating 8 × 757 MB copies costs it the difference in this table.
+-A lone small projection, such as drafter k|v, cannot fill the card. Group it with its q (and gate) in one launch.
++A lone small projection, such as k|v (1.7 MB) or drafter k|v, cannot fill the card. Group it with its q (and gate) in one launch.
+ 
+ ## Layout finding
+ 
+@@ -64,13 +71,13 @@ Speedup of the WMMA kernel over the scalar kernel (scalar µs in brackets):
+ 
+ | shape | m=1 | m=4 | m=16 | m=64 |
+ |---|---:|---:|---:|---:|
+-| q\|k\|v\|gate | 1.6× (97) | 2.4× (146) | 55.8× (3742) | 36.3× (3707) |
+-| o | 2.1× (70) | 2.3× (77) | 51.8× (1790) | 36.1× (1775) |
+-| gate\|up 39936×6656 | 5.8× (1460) | 6.5× (1617) | 27.5× (7388) | 24.2× (7653) |
+-| down | 1.7× (239) | 2.1× (310) | 35.4× (4497) | 23.5× (4678) |
++| q\|k\|v\|gate | 1.7× (98) | 2.6× (151) | 57.0× (3771) | 36.6× (3751) |
++| o | 2.3× (69) | 2.6× (77) | 57.6× (1779) | 37.2× (1787) |
++| gate\|up 39936×6656 | 5.8× (1456) | 6.4× (1625) | 27.7× (7313) | 23.6× (7656) |
++| down | 1.7× (240) | 2.5× (303) | 36.5× (4505) | 23.4× (4658) |
+ 
+ The scalar decode columns reach 34–53% of roof at m=1. Its 64-row tile, used from 16 rows up, reaches 1–3%.
+ 
+ ## Not covered here
+ 
+-Attention, norms and the other kernels between projections. The served verify is these 25.5–26.6 ms plus those.
++Attention, norms and the other kernels between projections. The served verify is these 25.2–26.0 ms (rows 1–16) plus those.
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt b/docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt
+index a38d64df45..e72c1d0f39 100644
+--- a/docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/baseline.txt
+@@ -1,16 +1,32 @@
+-  qkvg    m=  1  scalar tf_nvfp4     97.1 us ( 52.8% of 635, BF16-table bytes  58.7%)  wmma    60.3 us ( 85.1%)  x1.6
+-  qkvg    m=  4  scalar tf_nvfp4    145.7 us ( 35.2% of 635, BF16-table bytes  39.1%)  wmma    60.7 us ( 84.6%)  x2.4
+-  qkvg    m= 16  scalar tf_nvfp4   3741.8 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    67.1 us ( 76.5%)  x55.8
+-  qkvg    m= 64  scalar tf_nvfp4   3706.8 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma   102.0 us ( 50.3%)  x36.3
+-  o       m=  1  scalar tf_nvfp4     70.4 us ( 34.3% of 635, BF16-table bytes  38.1%)  wmma    32.8 us ( 73.6%)  x2.1
+-  o       m=  4  scalar tf_nvfp4     77.3 us ( 31.3% of 635, BF16-table bytes  34.7%)  wmma    33.2 us ( 72.7%)  x2.3
+-  o       m= 16  scalar tf_nvfp4   1790.2 us (  1.3% of 635, BF16-table bytes   1.5%)  wmma    34.6 us ( 69.9%)  x51.8
+-  o       m= 64  scalar tf_nvfp4   1775.0 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    49.1 us ( 49.2%)  x36.1
+-  gateup  m=  1  scalar tf_nvfp4   1460.1 us ( 16.1% of 635, BF16-table bytes  17.9%)  wmma   250.9 us ( 93.8%)  x5.8
+-  gateup  m=  4  scalar tf_nvfp4   1616.9 us ( 14.6% of 635, BF16-table bytes  16.2%)  wmma   250.3 us ( 94.1%)  x6.5
+-  gateup  m= 16  scalar tf_nvfp4   7387.6 us (  3.2% of 635, BF16-table bytes   3.5%)  wmma   268.3 us ( 87.8%)  x27.5
+-  gateup  m= 64  scalar tf_nvfp4   7653.1 us (  3.1% of 635, BF16-table bytes   3.4%)  wmma   315.6 us ( 74.6%)  x24.2
+-  down    m=  1  scalar tf_nvfp4    238.5 us ( 49.4% of 635, BF16-table bytes  54.8%)  wmma   143.2 us ( 82.2%)  x1.7
+-  down    m=  4  scalar tf_nvfp4    309.9 us ( 38.0% of 635, BF16-table bytes  42.2%)  wmma   145.0 us ( 81.2%)  x2.1
+-  down    m= 16  scalar tf_nvfp4   4497.4 us (  2.6% of 635, BF16-table bytes   2.9%)  wmma   127.0 us ( 92.7%)  x35.4
+-  down    m= 64  scalar tf_nvfp4   4677.6 us (  2.5% of 635, BF16-table bytes   2.8%)  wmma   198.9 us ( 59.2%)  x23.5
++  qkvg    m=  1  scalar tf_nvfp4     98.3 us ( 52.2% of 635, BF16-table bytes  58.0%)  wmma    58.8 us ( 87.3%)  x1.7
++  qkvg    m=  2  scalar tf_nvfp4    112.2 us ( 45.8% of 635, BF16-table bytes  50.8%)  wmma    58.8 us ( 87.3%)  x1.9
++  qkvg    m=  4  scalar tf_nvfp4    151.4 us ( 33.9% of 635, BF16-table bytes  37.7%)  wmma    59.2 us ( 86.7%)  x2.6
++  qkvg    m=  8  scalar tf_nvfp4   2557.4 us (  2.0% of 635, BF16-table bytes   2.2%)  wmma    66.3 us ( 77.4%)  x38.6
++  qkvg    m= 16  scalar tf_nvfp4   3770.8 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    66.2 us ( 77.5%)  x57.0
++  qkvg    m= 32  scalar tf_nvfp4   3690.3 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    70.2 us ( 73.1%)  x52.6
++  qkvg    m= 64  scalar tf_nvfp4   3750.5 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma   102.4 us ( 50.1%)  x36.6
++  qkvg    m=128  scalar tf_nvfp4   5269.8 us (  1.0% of 635, BF16-table bytes   1.1%)  wmma   251.0 us ( 20.4%)  x21.0
++  o       m=  1  scalar tf_nvfp4     69.4 us ( 34.8% of 635, BF16-table bytes  38.6%)  wmma    30.1 us ( 80.1%)  x2.3
++  o       m=  2  scalar tf_nvfp4     67.2 us ( 35.9% of 635, BF16-table bytes  39.9%)  wmma    30.0 us ( 80.6%)  x2.2
++  o       m=  4  scalar tf_nvfp4     76.6 us ( 31.5% of 635, BF16-table bytes  35.0%)  wmma    30.1 us ( 80.4%)  x2.6
++  o       m=  8  scalar tf_nvfp4   1335.7 us (  1.8% of 635, BF16-table bytes   2.0%)  wmma    33.4 us ( 72.3%)  x40.0
++  o       m= 16  scalar tf_nvfp4   1778.7 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    30.9 us ( 78.2%)  x57.6
++  o       m= 32  scalar tf_nvfp4   1763.5 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    40.9 us ( 59.1%)  x43.1
++  o       m= 64  scalar tf_nvfp4   1786.7 us (  1.4% of 635, BF16-table bytes   1.5%)  wmma    48.0 us ( 50.3%)  x37.2
++  o       m=128  scalar tf_nvfp4   3478.1 us (  0.7% of 635, BF16-table bytes   0.8%)  wmma    93.6 us ( 25.8%)  x37.1
++  gateup  m=  1  scalar tf_nvfp4   1455.5 us ( 16.2% of 635, BF16-table bytes  18.0%)  wmma   251.4 us ( 93.7%)  x5.8
++  gateup  m=  2  scalar tf_nvfp4   1389.2 us ( 17.0% of 635, BF16-table bytes  18.8%)  wmma   254.1 us ( 92.7%)  x5.5
++  gateup  m=  4  scalar tf_nvfp4   1625.4 us ( 14.5% of 635, BF16-table bytes  16.1%)  wmma   253.3 us ( 92.9%)  x6.4
++  gateup  m=  8  scalar tf_nvfp4   4109.9 us (  5.7% of 635, BF16-table bytes   6.4%)  wmma   251.8 us ( 93.5%)  x16.3
++  gateup  m= 16  scalar tf_nvfp4   7313.2 us (  3.2% of 635, BF16-table bytes   3.6%)  wmma   263.5 us ( 89.3%)  x27.7
++  gateup  m= 32  scalar tf_nvfp4   7496.6 us (  3.1% of 635, BF16-table bytes   3.5%)  wmma   294.3 us ( 80.0%)  x25.5
++  gateup  m= 64  scalar tf_nvfp4   7656.1 us (  3.1% of 635, BF16-table bytes   3.4%)  wmma   324.5 us ( 72.6%)  x23.6
++  gateup  m=128  scalar tf_nvfp4  15102.3 us (  1.6% of 635, BF16-table bytes   1.7%)  wmma   692.4 us ( 34.0%)  x21.8
++  down    m=  1  scalar tf_nvfp4    239.8 us ( 49.1% of 635, BF16-table bytes  54.6%)  wmma   141.0 us ( 83.5%)  x1.7
++  down    m=  2  scalar tf_nvfp4    257.7 us ( 45.7% of 635, BF16-table bytes  50.8%)  wmma   141.0 us ( 83.5%)  x1.8
++  down    m=  4  scalar tf_nvfp4    303.0 us ( 38.9% of 635, BF16-table bytes  43.2%)  wmma   123.1 us ( 95.6%)  x2.5
++  down    m=  8  scalar tf_nvfp4   2550.6 us (  4.6% of 635, BF16-table bytes   5.1%)  wmma   123.5 us ( 95.3%)  x20.7
++  down    m= 16  scalar tf_nvfp4   4504.6 us (  2.6% of 635, BF16-table bytes   2.9%)  wmma   123.5 us ( 95.3%)  x36.5
++  down    m= 32  scalar tf_nvfp4   4544.2 us (  2.6% of 635, BF16-table bytes   2.9%)  wmma   132.3 us ( 89.0%)  x34.3
++  down    m= 64  scalar tf_nvfp4   4658.4 us (  2.5% of 635, BF16-table bytes   2.8%)  wmma   199.2 us ( 59.1%)  x23.4
++  down    m=128  scalar tf_nvfp4   9320.1 us (  1.3% of 635, BF16-table bytes   1.4%)  wmma   388.7 us ( 30.3%)  x24.0
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt b/docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt
+index b82d30fb20..36b6535b96 100644
+--- a/docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/shapes.txt
+@@ -1,85 +1,108 @@
+-23cce474a1bf3cefb40b5cf4765adac2  nv4bench
+-qkvg      N=  8704 K= 6656 mem=1 epi=0 nt=1 waves=4  L=17  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
+-  pattern V= 0    54.70 us   595.8 GB/s   93.8% of 635
+-  pattern V=-1    58.21 us   559.8 GB/s   88.2% of 635
+-  pattern V=-2    54.41 us   599.0 GB/s   94.3% of 635
+-  M=  1     59.30 us   549.6 GB/s   86.5% of 635
+-  M=  2     59.78 us   545.2 GB/s   85.9% of 635
+-  M=  4     59.73 us   545.6 GB/s   85.9% of 635
+-  M=  8     60.41 us   539.4 GB/s   85.0% of 635
+-  M= 16     61.05 us   533.8 GB/s   84.1% of 635
+-  M= 32     72.22 us   451.2 GB/s   71.1% of 635
+-  M= 64    113.49 us   287.1 GB/s   45.2% of 635
+-  M=128    251.66 us   129.5 GB/s   20.4% of 635
+-o         N=  6656 K= 4096 mem=1 epi=0 nt=1 waves=4  L=36  exact(f64 bound ratio max)=0.006 PASS  invariance mismatched rows=0 PASS
+-  pattern V= 0    28.01 us   547.5 GB/s   86.2% of 635
+-  pattern V=-1    37.45 us   409.5 GB/s   64.5% of 635
+-  pattern V=-2    27.21 us   563.6 GB/s   88.8% of 635
+-  M=  1     32.24 us   475.7 GB/s   74.9% of 635
+-  M=  2     32.61 us   470.3 GB/s   74.1% of 635
+-  M=  4     32.79 us   467.7 GB/s   73.6% of 635
+-  M=  8     33.49 us   457.8 GB/s   72.1% of 635
+-  M= 16     34.16 us   448.9 GB/s   70.7% of 635
+-  M= 32     35.69 us   429.7 GB/s   67.7% of 635
+-  M= 64     54.77 us   280.0 GB/s   44.1% of 635
+-  M=128    118.09 us   129.9 GB/s   20.5% of 635
+-gateup    N= 39936 K= 6656 mem=2 epi=2 nt=2 waves=4  L=8  exact(f64 bound ratio max)=0.705 PASS  invariance mismatched rows=0 PASS
+-  pattern V= 0   237.62 us   629.2 GB/s   99.1% of 635
+-  pattern V=-1   245.74 us   608.5 GB/s   95.8% of 635
+-  pattern V=-2   241.43 us   619.3 GB/s   97.5% of 635
++qkvg      N=  8704 K= 6656 mem=1 epi=0 L=17  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    54.63 us   596.5 GB/s   93.9% of 635
++  pattern V=-1    58.07 us   561.2 GB/s   88.4% of 635
++  pattern V=-2    54.42 us   598.8 GB/s   94.3% of 635
++  M=  1     57.68 us   565.0 GB/s   89.0% of 635
++  M=  2     58.21 us   559.8 GB/s   88.2% of 635
++  M=  4     58.78 us   554.4 GB/s   87.3% of 635
++  M=  8     60.13 us   541.9 GB/s   85.3% of 635
++  M= 16     60.51 us   538.5 GB/s   84.8% of 635
++  M= 32     75.84 us   429.7 GB/s   67.7% of 635
++  M= 64    113.80 us   286.3 GB/s   45.1% of 635
++  M=128    262.90 us   124.0 GB/s   19.5% of 635
++qg        N=  8192 K= 6656 mem=2 epi=0 L=18  exact(f64 bound ratio max)=0.004 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    51.69 us   593.4 GB/s   93.4% of 635
++  pattern V=-1    55.26 us   555.0 GB/s   87.4% of 635
++  pattern V=-2    51.54 us   595.1 GB/s   93.7% of 635
++  M=  1     53.38 us   574.6 GB/s   90.5% of 635
++  M=  2     53.47 us   573.6 GB/s   90.3% of 635
++  M=  4     53.72 us   570.9 GB/s   89.9% of 635
++  M=  8     54.10 us   567.0 GB/s   89.3% of 635
++  M= 16     54.31 us   564.7 GB/s   88.9% of 635
++  M= 32     60.49 us   507.0 GB/s   79.8% of 635
++  M= 64     90.02 us   340.7 GB/s   53.7% of 635
++  M=128    169.24 us   181.2 GB/s   28.5% of 635
++kv        N=   512 K= 6656 mem=2 epi=0 L=281  exact(f64 bound ratio max)=0.004 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    32.49 us    59.0 GB/s    9.3% of 635
++  pattern V=-1     6.20 us   309.2 GB/s   48.7% of 635
++  pattern V=-2     7.41 us   258.8 GB/s   40.8% of 635
++  M=  1     21.06 us    91.0 GB/s   14.3% of 635
++  M=  2     20.77 us    92.3 GB/s   14.5% of 635
++  M=  4     20.65 us    92.8 GB/s   14.6% of 635
++  M=  8     21.25 us    90.2 GB/s   14.2% of 635
++  M= 16     21.58 us    88.8 GB/s   14.0% of 635
++  M= 32     28.91 us    66.3 GB/s   10.4% of 635
++  M= 64     42.40 us    45.2 GB/s    7.1% of 635
++  M=128    113.32 us    16.9 GB/s    2.7% of 635
++o         N=  6656 K= 4096 mem=1 epi=0 L=36  exact(f64 bound ratio max)=0.005 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    27.63 us   555.0 GB/s   87.4% of 635
++  pattern V=-1    37.60 us   407.8 GB/s   64.2% of 635
++  pattern V=-2    27.08 us   566.2 GB/s   89.2% of 635
++  M=  1     29.72 us   516.0 GB/s   81.3% of 635
++  M=  2     29.77 us   515.2 GB/s   81.1% of 635
++  M=  4     30.26 us   506.8 GB/s   79.8% of 635
++  M=  8     30.74 us   498.9 GB/s   78.6% of 635
++  M= 16     31.13 us   492.7 GB/s   77.6% of 635
++  M= 32     37.41 us   410.0 GB/s   64.6% of 635
++  M= 64     54.89 us   279.4 GB/s   44.0% of 635
++  M=128    101.66 us   150.9 GB/s   23.8% of 635
++gateup    N= 39936 K= 6656 mem=2 epi=2 L=8  exact(f64 bound ratio max)=0.755 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0   237.59 us   629.3 GB/s   99.1% of 635
++  pattern V=-1   246.19 us   607.3 GB/s   95.6% of 635
++  pattern V=-2   242.28 us   617.1 GB/s   97.2% of 635
+   M=  1    251.95 us   593.5 GB/s   93.5% of 635
+-  M=  2    253.24 us   590.4 GB/s   93.0% of 635
+-  M=  4    252.98 us   591.0 GB/s   93.1% of 635
+-  M=  8    256.00 us   584.1 GB/s   92.0% of 635
+-  M= 16    260.94 us   573.0 GB/s   90.2% of 635
+-  M= 32    262.45 us   569.7 GB/s   89.7% of 635
+-  M= 64    406.02 us   368.3 GB/s   58.0% of 635
+-  M=128    983.28 us   152.1 GB/s   23.9% of 635
+-down      N=  6656 K=19968 mem=1 epi=0 nt=1 waves=4  L=8  exact(f64 bound ratio max)=0.002 PASS  invariance mismatched rows=0 PASS
+-  pattern V= 0   121.35 us   616.1 GB/s   97.0% of 635
+-  pattern V=-1   121.91 us   613.2 GB/s   96.6% of 635
+-  pattern V=-2   129.85 us   575.7 GB/s   90.7% of 635
+-  M=  1    127.03 us   588.5 GB/s   92.7% of 635
+-  M=  2    126.65 us   590.3 GB/s   93.0% of 635
+-  M=  4    126.69 us   590.1 GB/s   92.9% of 635
+-  M=  8    127.02 us   588.6 GB/s   92.7% of 635
+-  M= 16    130.52 us   572.8 GB/s   90.2% of 635
+-  M= 32    148.77 us   502.5 GB/s   79.1% of 635
+-  M= 64    239.95 us   311.6 GB/s   49.1% of 635
+-  M=128    547.93 us   136.4 GB/s   21.5% of 635
+-lm_head   N=202048 K= 6656 mem=1 epi=0 nt=1 waves=4  L=8  exact(f64 bound ratio max)=0.004 PASS  invariance mismatched rows=0 PASS
+-  pattern V= 0  1414.83 us   534.7 GB/s   84.2% of 635
+-  pattern V=-1  1189.26 us   636.1 GB/s  100.2% of 635
+-  pattern V=-2  1394.23 us   542.6 GB/s   85.4% of 635
+-  M=  1   1443.59 us   524.0 GB/s   82.5% of 635
+-  M=  2   1454.75 us   520.0 GB/s   81.9% of 635
+-  M=  4   1479.59 us   511.3 GB/s   80.5% of 635
+-  M=  8   1551.48 us   487.6 GB/s   76.8% of 635
+-  M= 16   1606.03 us   471.0 GB/s   74.2% of 635
+-  M= 32   1616.83 us   467.9 GB/s   73.7% of 635
+-  M= 64   2141.93 us   353.2 GB/s   55.6% of 635
+-  M=128   4958.65 us   152.6 GB/s   24.0% of 635
+-dkv       N=  2048 K= 6656 mem=2 epi=0 nt=1 waves=4  L=71  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
+-  pattern V= 0    33.14 us   231.4 GB/s   36.4% of 635
+-  pattern V=-1    28.46 us   269.4 GB/s   42.4% of 635
+-  pattern V=-2    15.67 us   489.4 GB/s   77.1% of 635
+-  M=  1     22.07 us   347.5 GB/s   54.7% of 635
+-  M=  2     22.11 us   346.8 GB/s   54.6% of 635
+-  M=  4     22.27 us   344.4 GB/s   54.2% of 635
+-  M=  8     22.58 us   339.6 GB/s   53.5% of 635
+-  M= 16     22.68 us   338.1 GB/s   53.2% of 635
+-  M= 32     31.30 us   244.9 GB/s   38.6% of 635
+-  M= 64     45.24 us   169.5 GB/s   26.7% of 635
+-  M=128     71.30 us   107.5 GB/s   16.9% of 635
+-down      N=  6656 K=19968 mem=1 epi=0 nt=2 waves=4  L=8  exact(f64 bound ratio max)=0.002 PASS  invariance mismatched rows=0 PASS
+-  pattern V= 0   121.16 us   617.1 GB/s   97.2% of 635
+-  pattern V=-1   121.22 us   616.7 GB/s   97.1% of 635
+-  pattern V=-2   129.76 us   576.1 GB/s   90.7% of 635
+-  M=  1    124.36 us   601.2 GB/s   94.7% of 635
+-  M=  2    124.87 us   598.7 GB/s   94.3% of 635
+-  M=  4    125.62 us   595.1 GB/s   93.7% of 635
+-  M=  8    126.25 us   592.2 GB/s   93.3% of 635
+-  M= 16    126.90 us   589.1 GB/s   92.8% of 635
+-  M= 32    149.24 us   500.9 GB/s   78.9% of 635
+-  M= 64    240.77 us   310.5 GB/s   48.9% of 635
+-  M=128    549.84 us   136.0 GB/s   21.4% of 635
++  M=  2    252.73 us   591.6 GB/s   93.2% of 635
++  M=  4    252.35 us   592.5 GB/s   93.3% of 635
++  M=  8    253.58 us   589.6 GB/s   92.9% of 635
++  M= 16    259.81 us   575.5 GB/s   90.6% of 635
++  M= 32    261.83 us   571.1 GB/s   89.9% of 635
++  M= 64    402.80 us   371.2 GB/s   58.5% of 635
++  M=128    842.20 us   177.5 GB/s   28.0% of 635
++gu_plain  N= 39936 K= 6656 mem=2 epi=0 L=8  exact(f64 bound ratio max)=0.005 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0   237.54 us   629.5 GB/s   99.1% of 635
++  pattern V=-1   245.74 us   608.5 GB/s   95.8% of 635
++  pattern V=-2   241.61 us   618.8 GB/s   97.5% of 635
++  M=  1    252.54 us   592.1 GB/s   93.2% of 635
++  M=  2    253.98 us   588.7 GB/s   92.7% of 635
++  M=  4    254.11 us   588.4 GB/s   92.7% of 635
++  M=  8    253.32 us   590.2 GB/s   93.0% of 635
++  M= 16    263.38 us   567.7 GB/s   89.4% of 635
++  M= 32    308.20 us   485.1 GB/s   76.4% of 635
++  M= 64    403.87 us   370.2 GB/s   58.3% of 635
++  M=128    824.49 us   181.3 GB/s   28.6% of 635
++down      N=  6656 K=19968 mem=1 epi=0 L=8  exact(f64 bound ratio max)=0.002 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0   120.95 us   618.1 GB/s   97.3% of 635
++  pattern V=-1   121.17 us   617.0 GB/s   97.2% of 635
++  pattern V=-2   129.03 us   579.4 GB/s   91.2% of 635
++  M=  1    122.56 us   610.0 GB/s   96.1% of 635
++  M=  2    122.43 us   610.6 GB/s   96.2% of 635
++  M=  4    122.87 us   608.4 GB/s   95.8% of 635
++  M=  8    123.30 us   606.3 GB/s   95.5% of 635
++  M= 16    123.67 us   604.5 GB/s   95.2% of 635
++  M= 32    158.29 us   472.3 GB/s   74.4% of 635
++  M= 64    240.88 us   310.4 GB/s   48.9% of 635
++  M=128    457.00 us   163.6 GB/s   25.8% of 635
++lm_head   N=202048 K= 6656 mem=1 epi=0 L=8  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0  1413.98 us   535.0 GB/s   84.3% of 635
++  pattern V=-1  1188.53 us   636.5 GB/s  100.2% of 635
++  pattern V=-2  1391.16 us   543.8 GB/s   85.6% of 635
++  M=  1   1450.42 us   521.6 GB/s   82.1% of 635
++  M=  2   1455.71 us   519.7 GB/s   81.8% of 635
++  M=  4   1486.57 us   508.9 GB/s   80.1% of 635
++  M=  8   1536.20 us   492.4 GB/s   77.5% of 635
++  M= 16   1561.35 us   484.5 GB/s   76.3% of 635
++  M= 32   1622.80 us   466.1 GB/s   73.4% of 635
++  M= 64   2147.67 us   352.2 GB/s   55.5% of 635
++  M=128   4266.62 us   177.3 GB/s   27.9% of 635
++dkv       N=  2048 K= 6656 mem=2 epi=0 L=71  exact(f64 bound ratio max)=0.005 PASS  invariance mismatched rows=0 PASS
++  pattern V= 0    31.83 us   240.9 GB/s   37.9% of 635
++  pattern V=-1    27.91 us   274.7 GB/s   43.3% of 635
++  pattern V=-2    15.67 us   489.2 GB/s   77.0% of 635
++  M=  1     22.41 us   342.2 GB/s   53.9% of 635
++  M=  2     22.35 us   343.0 GB/s   54.0% of 635
++  M=  4     22.21 us   345.2 GB/s   54.4% of 635
++  M=  8     22.69 us   337.9 GB/s   53.2% of 635
++  M= 16     22.91 us   334.6 GB/s   52.7% of 635
++  M= 32     30.61 us   250.5 GB/s   39.5% of 635
++  M= 64     44.97 us   170.5 GB/s   26.9% of 635
++  M=128    115.82 us    66.2 GB/s   10.4% of 635
+diff --git a/docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt b/docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt
+index 6702cd8c35..9061734f42 100644
+--- a/docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt
++++ b/docs/receipts/hip-nvfp4-wmma-gfx1201/verify.txt
+@@ -1,10 +1,9 @@
+-8e37e7729fd239f0b637f64d0601c465  nv4verify
+ whole verify: 52 layers x 272.2 MB + lm_head 756.5 MB = 14.911 GB; roof at 635 GB/s 23.48 ms
+-  m=  1  verify  25.539 ms ( 91.9% of roof)  52 layers  24.325 ms  lm_head  1.214 ms  one layer (warm-ish)  472.7 us
+-  m=  2  verify  25.747 ms ( 91.2% of roof)  52 layers  24.529 ms  lm_head  1.218 ms  one layer (warm-ish)  471.6 us
+-  m=  4  verify  25.851 ms ( 90.8% of roof)  52 layers  24.620 ms  lm_head  1.231 ms  one layer (warm-ish)  476.6 us
+-  m=  8  verify  26.082 ms ( 90.0% of roof)  52 layers  24.809 ms  lm_head  1.273 ms  one layer (warm-ish)  478.8 us
+-  m= 16  verify  26.593 ms ( 88.3% of roof)  52 layers  25.257 ms  lm_head  1.336 ms  one layer (warm-ish)  485.3 us
+-  m= 32  verify  28.713 ms ( 81.8% of roof)  52 layers  27.347 ms  lm_head  1.367 ms  one layer (warm-ish)  517.8 us
+-  m= 64  verify  40.728 ms ( 57.7% of roof)  52 layers  38.991 ms  lm_head  1.737 ms  one layer (warm-ish)  736.4 us
+-  m=128  verify  82.821 ms ( 28.4% of roof)  52 layers  79.213 ms  lm_head  3.609 ms  one layer (warm-ish) 1628.9 us
++  m=  1  verify  25.217 ms ( 93.1% of roof)  52 layers  24.001 ms  lm_head  1.215 ms  one layer (warm-ish)  466.8 us
++  m=  2  verify  25.275 ms ( 92.9% of roof)  52 layers  24.054 ms  lm_head  1.221 ms  one layer (warm-ish)  466.6 us
++  m=  4  verify  25.383 ms ( 92.5% of roof)  52 layers  24.155 ms  lm_head  1.228 ms  one layer (warm-ish)  468.9 us
++  m=  8  verify  25.605 ms ( 91.7% of roof)  52 layers  24.343 ms  lm_head  1.262 ms  one layer (warm-ish)  469.4 us
++  m= 16  verify  25.998 ms ( 90.3% of roof)  52 layers  24.694 ms  lm_head  1.304 ms  one layer (warm-ish)  474.3 us
++  m= 32  verify  28.230 ms ( 83.2% of roof)  52 layers  26.867 ms  lm_head  1.363 ms  one layer (warm-ish)  499.0 us
++  m= 64  verify  39.707 ms ( 59.1% of roof)  52 layers  38.040 ms  lm_head  1.667 ms  one layer (warm-ish)  726.0 us
++  m=128  verify  80.981 ms ( 29.0% of roof)  52 layers  77.441 ms  lm_head  3.541 ms  one layer (warm-ish) 1591.0 us
+diff --git a/tools/bench/hip/nvfp4_wmma_bench.hip b/tools/bench/hip/nvfp4_wmma_bench.hip
+index 46bca8b086..72a1ad97b2 100644
+--- a/tools/bench/hip/nvfp4_wmma_bench.hip
++++ b/tools/bench/hip/nvfp4_wmma_bench.hip
+@@ -30,11 +30,6 @@ __global__ void __launch_bounds__(256) bench_pack(const uint8_t* c, const uint8_
+     tf::rocm::nv4_pack(c, s, p, n, k);
+ }
+ 
+-template <int MT, int NT, int D>
+-__global__ void __launch_bounds__(256) bench_nv4(Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_tile<MT, NT, tf::rocm::Nv4Exact, D>(a);
+-}
+-
+ // The kernel's weight reads alone (no dequant, no WMMA): the access pattern's own roof. V = 16-byte loads a lane makes
+ // per row visit (native layout); V = 0 reads the same bytes as one contiguous stream a wave (a repacked layout).
+ template <int V>
+@@ -122,63 +117,19 @@ static uint32_t rnd() {
+     return static_cast<uint32_t>(rng >> 16);
+ }
+ 
+-static int g_nt_override = 0, g_waves = 4;
+ 
+-template <int MT, int NT, int MS = 1>
+-__global__ void __launch_bounds__(256) bench_lds(Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_lds<MT, NT, MS>(a);
+-}
+-
+-static int g_depth = 2, g_lds = 0;
+-template <int MT, int NT>
+-static void go(const Nv4Wmma& a, int grid, hipStream_t s) {
+-    auto f = g_depth == 2 ? bench_nv4<MT, NT, 2> : g_depth == 3 ? bench_nv4<MT, NT, 3> : bench_nv4<MT, NT, 4>;
+-    f<<<(grid + g_waves - 1) / g_waves, 32 * g_waves, 0, s>>>(a);
+-}
+-template <int MT, int NT>
+-static void go_lds(const Nv4Wmma& a, int grid, hipStream_t s) {
+-    bench_lds<MT, NT><<<(grid + 7) / 8, 256, 0, s>>>(a);
+-}
+-static void launch(const Nv4Wmma& a, int nt, int grid, hipStream_t s) {
++// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: one tile a wave on eight-wave workgroups, SwiGLU's gate
++// and up meeting in LDS except at 17 to 32 rows, where one wave reads both.
++static void launch(const Nv4Wmma& a, hipStream_t s) {
+     const int m = a.m;
+-    if (g_lds && m > 32) {
+-        // the served policy past 32 rows: one tile a wave, SwiGLU across waves, 128 rows split over two waves
+-        Nv4Wmma b = a;
+-        const int parts = a.epi == 2 ? 2 : 1;
+-        if (a.epi != 2 && nt == 2) {
+-            b.tiles = a.tiles * 2;
+-            for (int i = 0; i < b.members; ++i) b.mem[i].tiles *= 2;
+-        }
+-        const int tiles = b.tiles;
+-        if (m <= 64) bench_lds<4, 1, 1><<<(tiles + 8 / parts - 1) / (8 / parts), 256, 0, s>>>(b);
+-        else bench_lds<8, 1, 2><<<(tiles + 4 / parts - 1) / (4 / parts), 256, 0, s>>>(b);
+-        return;
+-    }
+-    if (g_lds && (m > 16 || g_lds == 2)) {
+-        if (nt == 1) {
+-            if (m <= 16) go_lds<1, 1>(a, grid, s);
+-            else if (m <= 32) go_lds<2, 1>(a, grid, s);
+-            else if (m <= 64) go_lds<4, 1>(a, grid, s);
+-            else go_lds<8, 1>(a, grid, s);
+-        } else {
+-            if (m <= 16) go_lds<1, 2>(a, grid, s);
+-            else if (m <= 32) go_lds<2, 2>(a, grid, s);
+-            else if (m <= 64) go_lds<4, 2>(a, grid, s);
+-            else go_lds<8, 2>(a, grid, s);
+-        }
+-        return;
+-    }
+-    if (nt == 1) {
+-        if (m <= 16) go<1, 1>(a, grid, s);
+-        else if (m <= 32) go<2, 1>(a, grid, s);
+-        else if (m <= 64) go<4, 1>(a, grid, s);
+-        else go<8, 1>(a, grid, s);
+-    } else {
+-        if (m <= 16) go<1, 2>(a, grid, s);
+-        else if (m <= 32) go<2, 2>(a, grid, s);
+-        else if (m <= 64) go<4, 2>(a, grid, s);
+-        else go<8, 2>(a, grid, s);
+-    }
++    const bool pair = a.epi == 2 && m > 16 && m <= 32;
++    const int per = a.epi == 2 && !pair ? 4 : 8;
++    const int grid = (a.tiles + per - 1) / per;
++    if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
++    else if (m <= 16) tf_nv4_r16<<<grid, 256, 0, s>>>(a);
++    else if (m <= 32) tf_nv4_r32<<<grid, 256, 0, s>>>(a);
++    else if (m <= 64) tf_nv4_r64<<<grid, 256, 0, s>>>(a);
++    else tf_nv4_r128<<<grid, 256, 0, s>>>(a);
+ }
+ 
+ int main(int argc, char** argv) {
+@@ -191,11 +142,7 @@ int main(int argc, char** argv) {
+     bool check = true;
+     for (int i = 1; i < argc; ++i) {
+         std::string s = argv[i];
+-        if (s.rfind("--lds=", 0) == 0) g_lds = atoi(s.c_str() + 6);
+-        else if (s.rfind("--depth=", 0) == 0) g_depth = atoi(s.c_str() + 8);
+-        else if (s.rfind("--waves=", 0) == 0) g_waves = atoi(s.c_str() + 8);
+-        else if (s.rfind("--nt=", 0) == 0) g_nt_override = atoi(s.c_str() + 5);
+-        else if (s.rfind("--reps=", 0) == 0) reps = atoi(s.c_str() + 7);
++        if (s.rfind("--reps=", 0) == 0) reps = atoi(s.c_str() + 7);
+         else if (s == "--nocheck") check = false;
+         else if (s.rfind("--m=", 0) == 0) {
+             ms.clear();
+@@ -271,7 +218,6 @@ int main(int argc, char** argv) {
+         void* dout;
+         CK(hipMalloc(&dout, static_cast<size_t>(MMAX) * N * 4));
+ 
+-        const int nt = sh.epi == 2 ? 2 : (g_nt_override ? g_nt_override : 1);
+         auto make = [&](int l, int m) {
+             Nv4Wmma a{};
+             a.x = dx;
+@@ -281,7 +227,7 @@ int main(int argc, char** argv) {
+             a.members = sh.epi == 2 ? 2 : mem;
+             a.epi = sh.epi;
+             int tiles = 0;
+-            const int cols_per = sh.epi == 2 ? 16 : 16 * nt;
++            const int cols_per = 16;
+             for (int i = 0; i < a.members; ++i) {
+                 auto& M = a.mem[i];
+                 M.pack = dc[l] + static_cast<size_t>(i) * nper * K / 16 * 9;
+@@ -305,7 +251,7 @@ int main(int argc, char** argv) {
+             for (int m : ms) {
+                 auto [a, grid] = make(0, m);
+                 CK(hipMemsetAsync(dout, 0xff, static_cast<size_t>(MMAX) * N * 4, st));
+-                launch(a, nt, grid, st);
++                launch(a, st);
+                 CK(hipStreamSynchronize(st));
+                 std::vector<uint8_t> o(static_cast<size_t>(m) * ocols * osz);
+                 CK(hipMemcpy(o.data(), dout, o.size(), hipMemcpyDeviceToHost));
+@@ -371,8 +317,8 @@ int main(int argc, char** argv) {
+             }
+         }
+ 
+-        printf("%-9s N=%6d K=%5d mem=%d epi=%d nt=%d waves=%d  L=%d  exact(f64 bound ratio max)=%.3f %s  invariance mismatched rows=%lld %s\n",
+-               sh.name.c_str(), N, K, mem, sh.epi, nt, g_waves, L, worst, worst <= 1 ? "PASS" : "FAIL", bad,
++        printf("%-9s N=%6d K=%5d mem=%d epi=%d L=%d  exact(f64 bound ratio max)=%.3f %s  invariance mismatched rows=%lld %s\n",
++               sh.name.c_str(), N, K, mem, sh.epi, L, worst, worst <= 1 ? "PASS" : "FAIL", bad,
+                bad == 0 ? "PASS" : "FAIL");
+         {
+             std::vector<std::pair<Nv4Wmma, int>> as;
+@@ -403,13 +349,13 @@ int main(int argc, char** argv) {
+         for (int m : ms) {
+             std::vector<std::pair<Nv4Wmma, int>> as;
+             for (int l = 0; l < L; ++l) as.push_back(make(l, m));
+-            for (int l = 0; l < L; ++l) launch(as[l].first, nt, as[l].second, st);
++            for (int l = 0; l < L; ++l) launch(as[l].first, st);
+             CK(hipStreamSynchronize(st));
+             std::vector<float> t;
+             for (int rr = 0; rr < 5; ++rr) {
+                 CK(hipEventRecord(e0, st));
+                 for (int i = 0; i < reps; ++i)
+-                    for (int l = 0; l < L; ++l) launch(as[l].first, nt, as[l].second, st);
++                    for (int l = 0; l < L; ++l) launch(as[l].first, st);
+                 CK(hipEventRecord(e1, st));
+                 CK(hipEventSynchronize(e1));
+                 float ms_;
+diff --git a/tools/bench/hip/nvfp4_wmma_verify.hip b/tools/bench/hip/nvfp4_wmma_verify.hip
+index 0128d202fe..9a4adb3972 100644
+--- a/tools/bench/hip/nvfp4_wmma_verify.hip
++++ b/tools/bench/hip/nvfp4_wmma_verify.hip
+@@ -28,12 +28,6 @@ using tf::rocm::Nv4Wmma;
+ 
+ constexpr int H = 6656, F = 19968, QKVG = 8704, Q = 4096, V = 202048, LAYERS = 52;
+ 
+-template <int MT, int MS, int W>
+-__global__ void __launch_bounds__(256) v_lds(Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_lds<MT, 1, MS, W>(a);
+-}
+-static int g_ms64 = 1, g_ms128 = 1, g_w = 8;
+-
+ struct Part {
+     uint8_t* pack;
+     void* out;
+@@ -41,13 +35,12 @@ struct Part {
+     int n, ldo;
+ };
+ 
+-// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: register path to 16 rows, LDS path past it.
++// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: one tile a wave on eight-wave workgroups, slices of 128 rows.
+ static void go(const void* x, int m, int k, const Part* parts, int np, int epi, hipStream_t s) {
+     const int width = epi == 0 ? 4 : 2;
+-    const int slice = 128;
+-    for (int done = 0; done < m; done += slice) {
+-        const int rows = std::min(slice, m - done);
+-        const bool pair = rows <= 32 && (epi == 2 || k >= 16384);
++    for (int done = 0; done < m; done += 128) {
++        const int rows = std::min(128, m - done);
++        const bool pair = epi == 2 && rows > 16 && rows <= 32;
+         Nv4Wmma a{};
+         a.x = static_cast<const char*>(x) + static_cast<size_t>(done) * k * 2;
+         a.ldx = k;
+@@ -55,7 +48,6 @@ static void go(const void* x, int m, int k, const Part* parts, int np, int epi,
+         a.k = k;
+         a.members = np;
+         a.epi = epi;
+-        const int cols = pair && epi != 2 ? 32 : 16;
+         int tiles = 0;
+         for (int i = 0; i < np; ++i) {
+             auto& M = a.mem[i];
+@@ -64,37 +56,17 @@ static void go(const void* x, int m, int k, const Part* parts, int np, int epi,
+             M.global = parts[i].global;
+             M.n = parts[i].n;
+             M.ldo = parts[i].ldo;
+-            if (!(epi == 2 && i == 1)) tiles += parts[i].n / cols;
++            if (!(epi == 2 && i == 1)) tiles += parts[i].n / 16;
+             M.tiles = tiles;
+         }
+         a.tiles = tiles;
+-        const int which = rows <= 16 ? 0 : rows <= 32 ? 1 : rows <= 64 ? 2 : 3;
+-        const int ms = which == 2 ? g_ms64 : which == 3 ? g_ms128 : 1;
+-        const int per = which == 0 ? 4 : which == 1 ? 8 : g_w / (ms * (epi == 2 ? 2 : 1));
++        const int per = epi == 2 && !pair ? 4 : 8;
+         const int grid = (tiles + per - 1) / per;
+-        if (which == 0) {
+-            if (pair) tf_nv4_r16_pair<<<grid, 128, 0, s>>>(a);
+-            else tf_nv4_r16<<<grid, 128, 0, s>>>(a);
+-        } else if (which == 1) {
+-            if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
+-            else tf_nv4_r32<<<grid, 256, 0, s>>>(a);
+-        } else if (g_w == 8) {
+-            if (which == 2) {
+-                if (ms == 1) v_lds<4, 1, 8><<<grid, 256, 0, s>>>(a);
+-                else v_lds<4, 2, 8><<<grid, 256, 0, s>>>(a);
+-            } else {
+-                if (ms == 1) v_lds<8, 1, 8><<<grid, 256, 0, s>>>(a);
+-                else v_lds<8, 2, 8><<<grid, 256, 0, s>>>(a);
+-            }
+-        } else {
+-            if (which == 2) {
+-                if (ms == 1) v_lds<4, 1, 4><<<grid, 128, 0, s>>>(a);
+-                else v_lds<4, 2, 4><<<grid, 128, 0, s>>>(a);
+-            } else {
+-                if (ms == 1) v_lds<8, 1, 4><<<grid, 128, 0, s>>>(a);
+-                else v_lds<8, 2, 4><<<grid, 128, 0, s>>>(a);
+-            }
+-        }
++        if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
++        else if (rows <= 16) tf_nv4_r16<<<grid, 256, 0, s>>>(a);
++        else if (rows <= 32) tf_nv4_r32<<<grid, 256, 0, s>>>(a);
++        else if (rows <= 64) tf_nv4_r64<<<grid, 256, 0, s>>>(a);
++        else tf_nv4_r128<<<grid, 256, 0, s>>>(a);
+     }
+ }
+ 
+@@ -281,9 +253,6 @@ int main(int argc, char** argv) {
+             if (*p == ',') ++p;
+         }
+     }
+-    if (argc > 3) g_ms64 = atoi(argv[3]);
+-    if (argc > 4) g_ms128 = atoi(argv[4]);
+-    if (argc > 5) g_w = atoi(argv[5]);
+     if (!strcmp(argv[1], "verify")) verify(ms);
+     else baseline(ms);
+     return 0;
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index c31aca5fd8..dc983663f1 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 479), records.records.len);
++    try t.expectEqual(@as(usize, 485), records.records.len);
+     try t.expectEqual(@as(usize, 884), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+@@ -13,7 +13,7 @@ test "gfx942 resources: every receiving main launch is measured and supported re
+         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
+         if (cdna.isUnserved(row.symbol)) unavailable += 1;
+     }
+-    try t.expectEqual(@as(usize, 18), unavailable);
++    try t.expectEqual(@as(usize, 23), unavailable);
+     var unmeasured = records.records[0];
+     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
+     unmeasured.launch.symbols = null;
+diff --git a/zig/kernels/hip/contract_controls.hip b/zig/kernels/hip/contract_controls.hip
+index 36a93f541a..b8d75e4c36 100644
+--- a/zig/kernels/hip/contract_controls.hip
++++ b/zig/kernels/hip/contract_controls.hip
+@@ -8,6 +8,8 @@
+ #include "attention/prefill.hpp"
+ #include "quant/dense_tiles.hpp"
+ #include "quant/mlx_tiles.hpp"
++#define TF_NV4_NO_ENTRIES
++#include "quant/nvfp4_wmma.hpp"
+ #include "tiles/wmma12_gemm_k32_ref.hpp"
+ #include "quant/act.hpp"
+ #include "quant/mlx_decoder.hpp"
+@@ -130,6 +132,40 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::W12Small::Threads) tf_ctl
+     wmma12_gemm_tile<W12Small, IdentityAct<DotBF16>, GemmOut<DotBF16>, TfCtlBf16Step>(a);
+ }
+ 
++// Gate 4: the NVFP4 W4A16 16-row tile adding each 16-deep step in BF16, while its spec declares fp32 sums.
++struct TfCtlNv4Bf16Step {
++#if TF_DEVICE_WMMA_GFX12
++    __device__ static tf::rocm::nv4_f32x8 mma(tf::rocm::nv4_bf16x8 a, tf::rocm::nv4_bf16x8 b, tf::rocm::nv4_f32x8 c) {
++        tf::rocm::nv4_bf16x8 s;
++        for (int e = 0; e < 8; ++e) s[e] = static_cast<__bf16>(c[e]);
++        s = __builtin_amdgcn_wmma_bf16_16x16x16_bf16_w32_gfx12(a, b, s);
++        tf::rocm::nv4_f32x8 d;
++        for (int e = 0; e < 8; ++e) d[e] = static_cast<float>(s[e]);
++        return d;
++    }
++#endif
++};
++
++// Gate 3: each step's K halves (lanes 16-31's, then 0-15's) as two fp32 WMMAs, so a one-row launch's bits differ.
++struct TfCtlNv4HalvesStep {
++#if TF_DEVICE_WMMA_GFX12
++    __device__ static tf::rocm::nv4_f32x8 mma(tf::rocm::nv4_bf16x8 a, tf::rocm::nv4_bf16x8 b, tf::rocm::nv4_f32x8 c) {
++        const tf::rocm::nv4_bf16x8 zero = {};
++        const bool high = (threadIdx.x & 31) >= 16;
++        c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(high ? a : zero, b, c);
++        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(high ? zero : a, b, c);
++    }
++#endif
++};
++
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_ctl_nv4_bf16_sum(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<1, 1, 1, tf::rocm::kNv4LdsWaves, TfCtlNv4Bf16Step>(a);
++}
++
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_ctl_nv4_halves(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<1, 1, 1, tf::rocm::kNv4LdsWaves, TfCtlNv4HalvesStep>(a);
++}
++
+ __device__ __forceinline__ uint16_t tf_ctl_bf16(float f) {
+     const uint32_t u = __float_as_uint(f);
+     return f != f ? 0x7fc0 : static_cast<uint16_t>((u + ((u >> 16) & 1u) + 0x7fffu) >> 16);
+diff --git a/zig/kernels/hip/quant/nvfp4_wmma.hpp b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+index c1dc0faf79..02385c141e 100644
+--- a/zig/kernels/hip/quant/nvfp4_wmma.hpp
++++ b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+@@ -20,7 +20,6 @@ namespace rocm {
+ constexpr int kNv4Block = 256;    // K a record covers
+ constexpr int kNv4Record = 2304;  // bytes a record: 2048 of codes, 256 of scales
+ constexpr int kNv4Members = 4;    // projections one launch may group
+-constexpr int kNv4Threads = 128;  // four waves a workgroup, one tile each
+ 
+ // One projection of a grouped launch: its codes, scales, global scale, outputs and their row stride.
+ struct Nv4Member {
+@@ -175,128 +174,8 @@ __device__ __forceinline__ void nv4_store(const Nv4Wmma& a, const Nv4Tile& tile,
+     }
+ }
+ 
+-// One wave a tile of NT 16-column pieces and MT 16-row pieces, each output one WMMA chain over all of K in order.
+-template <int MT, int NT, class Step = Nv4Exact, int DEPTH = 2>
+-__device__ __forceinline__ void nv4_wmma_tile(const Nv4Wmma& a) {
+-#if TF_DEVICE_WMMA_GFX12
+-    const int lane = threadIdx.x & 31;
+-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+-    const int c16 = lane & 15, h = lane >> 4;
+-    const int t = blockIdx.x * (blockDim.x >> 5) + wave;
+-    if (t >= a.tiles) return;
+-    const Nv4Tile tile = nv4_tile<NT>(a, t);
+-    const int b0 = 0, b1 = a.k / kNv4Block;
+-    const nv4_u32x4* wp[NT];
+-    const nv4_u32x2* sp[NT];
+-#pragma unroll
+-    for (int nt = 0; nt < NT; ++nt) {
+-        wp[nt] = reinterpret_cast<const nv4_u32x4*>(tile.rec[nt]) + lane;
+-        sp[nt] = reinterpret_cast<const nv4_u32x2*>(tile.rec[nt] + 2048) + lane;
+-    }
+-    const __bf16* x = static_cast<const __bf16*>(a.x);
+-    const nv4_u32x4* xp[MT];
+-    bool live[MT];
+-#pragma unroll
+-    for (int mt = 0; mt < MT; ++mt) {
+-        const int r = mt * 16 + c16;
+-        live[mt] = r < a.m;
+-        xp[mt] = reinterpret_cast<const nv4_u32x4*>(x + static_cast<long long>(live[mt] ? r : 0) * a.ldx + h * 128);
+-    }
+-
+-    nv4_f32x8 acc[NT][MT];
+-#pragma unroll
+-    for (int nt = 0; nt < NT; ++nt) {
+-#pragma unroll
+-        for (int mt = 0; mt < MT; ++mt) acc[nt][mt] = nv4_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+-    }
+-
+-    // Weights run DEPTH blocks ahead; a block's activations load before the next weights so waits never cover them.
+-    constexpr bool kWhole = MT <= 2;
+-    nv4_u32x4 wn[DEPTH][NT][4];
+-    nv4_u32x2 sn[DEPTH][NT];
+-    auto fetch = [&](int d, int b) {
+-#pragma unroll
+-        for (int nt = 0; nt < NT; ++nt) {
+-#pragma unroll
+-            for (int q = 0; q < 4; ++q) wn[d][nt][q] = __builtin_nontemporal_load(wp[nt] + b * (kNv4Record / 16) + q * 32);
+-            sn[d][nt] = __builtin_nontemporal_load(sp[nt] + b * (kNv4Record / 8));
+-        }
+-    };
+-#pragma unroll
+-    for (int d = 0; d < DEPTH; ++d) {
+-        if (b0 + d < b1) fetch(d, b0 + d);
+-    }
+-    for (int b = b0; b < b1; ++b) {
+-        nv4_u32x4 xw[kWhole ? MT : 1][kWhole ? 16 : 1];
+-        if constexpr (kWhole) {
+-#pragma unroll
+-            for (int mt = 0; mt < MT; ++mt) {
+-#pragma unroll
+-                for (int j = 0; j < 16; ++j) xw[mt][j] = live[mt] ? xp[mt][b * 32 + j] : nv4_u32x4{0, 0, 0, 0};
+-            }
+-        }
+-        nv4_u32x4 wc[NT][4];
+-        nv4_u32x2 sc[NT];
+-#pragma unroll
+-        for (int nt = 0; nt < NT; ++nt) {
+-#pragma unroll
+-            for (int q = 0; q < 4; ++q) wc[nt][q] = wn[0][nt][q];
+-            sc[nt] = sn[0][nt];
+-        }
+-#pragma unroll
+-        for (int d = 0; d + 1 < DEPTH; ++d) {
+-#pragma unroll
+-            for (int nt = 0; nt < NT; ++nt) {
+-#pragma unroll
+-                for (int q = 0; q < 4; ++q) wn[d][nt][q] = wn[d + 1][nt][q];
+-                sn[d][nt] = sn[d + 1][nt];
+-            }
+-        }
+-        if (b + DEPTH < b1) fetch(DEPTH - 1, b + DEPTH);
+-#pragma unroll
+-        for (int q = 0; q < 4; ++q) {
+-            nv4_u32x4 xa[MT][4];
+-#pragma unroll
+-            for (int mt = 0; mt < MT; ++mt) {
+-#pragma unroll
+-                for (int j = 0; j < 4; ++j) {
+-                    if constexpr (kWhole) xa[mt][j] = xw[mt][q * 4 + j];
+-                    else xa[mt][j] = live[mt] ? xp[mt][b * 32 + q * 4 + j] : nv4_u32x4{0, 0, 0, 0};
+-                }
+-            }
+-#pragma unroll
+-            for (int gg = 0; gg < 2; ++gg) {
+-                Nv4Table tb[NT];
+-#pragma unroll
+-                for (int nt = 0; nt < NT; ++nt) {
+-                    const unsigned sw = sc[nt][q >> 1];
+-                    const int by = (q & 1) * 2 + gg;
+-                    tb[nt] = by == 0 ? nv4_table<0>(sw) : by == 1 ? nv4_table<1>(sw) : by == 2 ? nv4_table<2>(sw) : nv4_table<3>(sw);
+-                }
+-#pragma unroll
+-                for (int hs = 0; hs < 2; ++hs) {
+-                    const int j = gg * 2 + hs;
+-#pragma unroll
+-                    for (int nt = 0; nt < NT; ++nt) {
+-                        const nv4_bf16x8 bf = nv4_dequant(tb[nt], wc[nt][q][j]);
+-#pragma unroll
+-                        for (int mt = 0; mt < MT; ++mt) {
+-                            acc[nt][mt] = Step::mma(__builtin_bit_cast(nv4_bf16x8, xa[mt][j]), bf, acc[nt][mt]);
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
+-    nv4_store<MT, NT>(a, tile, acc, c16, h);
+-#else
+-    __builtin_trap();
+-#endif
+-}
+-
+-// More rows: the workgroup stages each block's activations in LDS once for its kNv4LdsWaves waves, then every wave
+-// runs the register path's exact WMMA sequence on its own tile and its MT / MS row pieces. Slot h * 16 + (c16 ^ (4q + j))
++// The workgroup stages each block's activations in LDS once for its W waves, then every wave runs the same WMMA
++// sequence on its own tile and its MT / MS row pieces, each output one chain over all of K in order. Slot h * 16 + (c16 ^ (4q + j))
+ // keeps both the row stores and the fragment reads free of bank conflicts. SwiGLU with NT = 1 puts gate and up tiles on
+ // different waves and hands the up sums over in LDS.
+ constexpr int kNv4LdsWaves = 8;
+@@ -486,13 +365,10 @@ __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* sc
+ }  // namespace rocm
+ }  // namespace tf
+ 
+-// Up to 16 rows each wave reads its own activations; past 16 the workgroup shares them through LDS. Pairs read two
+-// 16-column tiles a wave (adjacent tiles, or gate and up for the SwiGLU epilogue).
+-extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4Threads) tf_nv4_r16(tf::rocm::Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_tile<1, 1>(a);
+-}
+-extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4Threads) tf_nv4_r16_pair(tf::rocm::Nv4Wmma a) {
+-    tf::rocm::nv4_wmma_tile<1, 2>(a);
++#ifndef TF_NV4_NO_ENTRIES
++// One tile a wave; SwiGLU's 17 to 32 rows keep gate and up on one wave (pair), elsewhere they meet in LDS.
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r16(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<1, 1>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32(tf::rocm::Nv4Wmma a) {
+     tf::rocm::nv4_wmma_lds<2, 1>(a);
+@@ -510,3 +386,4 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4
+ extern "C" __global__ void __launch_bounds__(256) tf_nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
+     tf::rocm::nv4_pack(codes, scales, pack, n, k);
+ }
++#endif
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index 2a9f44f3d9..26c12599a1 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -59,10 +59,21 @@ const muse_glimmer_vision = [_]Row{
+     .{ .symbol = "tf_mgv_attention96", .usage = .{ .vgprs = 120, .sgprs = 30, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+ };
+ 
++// NVFP4 W4A16 WMMA (group 7) postdates the pinned TSV too; measured with the same compiler: traps, then the repack.
++const nv4_rows = [_]Row{
++    affineTrap("tf_nv4_r16", 256),
++    affineTrap("tf_nv4_r32", 256),
++    affineTrap("tf_nv4_r32_pair", 256),
++    affineTrap("tf_nv4_r64", 256),
++    affineTrap("tf_nv4_r128", 256),
++    .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
++};
++
+ pub fn find(symbol: []const u8) ?*const Row {
+     for (&rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&affine_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
++    for (&nv4_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     return null;
+ }
+ 
+@@ -110,6 +121,11 @@ pub const unserved = [_][]const u8{
+     "tf_fn_sparse_vreg1_gate_bf16",
+     "tf_fn_sparse_vreg1_gate_batch_f16",
+     "tf_fn_sparse_vreg1_gate_batch_bf16",
++    nv4_rows[0].symbol,
++    nv4_rows[1].symbol,
++    nv4_rows[2].symbol,
++    nv4_rows[3].symbol,
++    nv4_rows[4].symbol,
+ };
+ 
+ pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };
+diff --git a/zig/src/core/contract/hip_records.zig b/zig/src/core/contract/hip_records.zig
+index b51add896f..552c2d27c3 100644
+--- a/zig/src/core/contract/hip_records.zig
++++ b/zig/src/core/contract/hip_records.zig
+@@ -499,7 +499,7 @@ pub const base_records = own_records ++ @import("hip_records_pair.zig").records
+     @import("hip_records_stream.zig").records ++ @import("hip_records_router.zig").records ++
+     @import("hip_records_item.zig").records ++ @import("hip_records_qwen3.zig").records ++ @import("hip_records_columns.zig").records ++
+     @import("hip_records_vision.zig").records ++ @import("hip_records_dense_text.zig").records ++ @import("hip_records_families.zig").all ++ @import("hip_records_skew.zig").records ++ @import("hip_records_gdn.zig").records ++ @import("hip_records_nvfp4.zig").records ++ @import("hip_records_flashnext_index.zig").records;
+-pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records;
++pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records ++ @import("hip_records_nvfp4.zig").wmma_records;
+ /// Gate 5's planted HIP controls: a launch past its __launch_bounds__, and 72 KiB of LDS where a workgroup has 64.
+ pub const controls = [_]Record{
+     .{
+diff --git a/zig/src/core/contract/hip_records_nvfp4.zig b/zig/src/core/contract/hip_records_nvfp4.zig
+index 78d67dc65e..d80ecc2392 100644
+--- a/zig/src/core/contract/hip_records_nvfp4.zig
++++ b/zig/src/core/contract/hip_records_nvfp4.zig
+@@ -75,3 +75,61 @@ pub const records = [_]Record{
+         },
+     },
+ };
++
++/// gfx12's NVFP4 W4A16 WMMA launches (quant/nvfp4_wmma.hpp), after the frozen base table.
++pub const wmma_records = [_]Record{
++    .{
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 16 rows", .symbol = "tf_nv4_r16", .image = "affine_tiles", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 119, .sgprs = 28, .lds = 8192, .private = 0, .bound = 256, .wave = 32 },
++        },
++    },
++    .{
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 32 rows", .symbol = "tf_nv4_r32", .image = "affine_tiles", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 147, .sgprs = 28, .lds = 16384, .private = 0, .bound = 256, .wave = 32 },
++        },
++    },
++    .{
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, SwiGLU 32 rows paired", .symbol = "tf_nv4_r32_pair", .image = "affine_tiles", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 229, .sgprs = 30, .lds = 16384, .private = 0, .bound = 256, .wave = 32 },
++        },
++    },
++    .{
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 64 rows", .symbol = "tf_nv4_r64", .image = "affine_tiles", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 207, .sgprs = 32, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++        },
++    },
++    .{
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 128 rows", .symbol = "tf_nv4_r128", .image = "affine_tiles", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 0, .served = false },
++            .{ .vgprs = 256, .sgprs = 42, .lds = 65536, .private = 40, .bound = 256, .wave = 32 },
++        },
++    },
++    .{
++        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA records repack", .symbol = "tf_nv4_pack", .image = "affine_tiles", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 20, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 18, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 17, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 17, .sgprs = 24, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        },
++    },
++};
+diff --git a/zig/src/core/contract/hip_records_table_test.zig b/zig/src/core/contract/hip_records_table_test.zig
+index f8767f4061..ccede2e3c6 100644
+--- a/zig/src/core/contract/hip_records_table_test.zig
++++ b/zig/src/core/contract/hip_records_table_test.zig
+@@ -5,7 +5,7 @@ const mgv = @import("hip_records_muse_glimmer_vision.zig").records;
+ test "table rows: HIP base records retain all original values and order" {
+     try std.testing.expectEqual(@as(usize, 41), hip.own_count);
+     try std.testing.expectEqual(@as(usize, 446), hip.base_records.len);
+-    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len), hip.records.len);
++    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
+     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, hip.records[0..hip.base_records.len], .{});
+     defer std.testing.allocator.free(bytes);
+     var digest: [32]u8 = undefined;
+@@ -22,7 +22,7 @@ test "table rows: EXL3 extensions follow the frozen base exactly once in symbol
+     };
+     try std.testing.expectEqual(symbols.len, extensions.len);
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+-    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len, hip.records.len);
++    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (symbols, extensions, hip.records[hip.base_records.len..][0..extensions.len]) |symbol, expected, actual| {
+         try std.testing.expectEqualStrings(symbol, actual.launch.symbol);
+         try std.testing.expect(std.meta.eql(expected, actual));
+@@ -38,7 +38,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+     const routed = @import("hip_records_exl3.zig").routed_records;
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+     const start = hip.base_records.len + routed.len;
+-    try std.testing.expectEqual(start + fnd.len + mgv.len, hip.records.len);
++    try std.testing.expectEqual(start + fnd.len + mgv.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (fnd, hip.records[start..][0..fnd.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -50,8 +50,21 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+ }
+ 
+ test "table rows: Muse Glimmer vision records follow the flashnext decode records uniquely" {
+-    const start = hip.records.len - mgv.len;
+-    for (mgv, hip.records[start..]) |expected, actual| {
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgv.len;
++    for (mgv, hip.records[start..][0..mgv.len]) |expected, actual| {
++        try std.testing.expect(std.meta.eql(expected, actual));
++        var count: usize = 0;
++        for (hip.records) |r| if (std.mem.eql(u8, r.launch.symbol, expected.launch.symbol)) {
++            count += 1;
++        };
++        try std.testing.expectEqual(@as(usize, 1), count);
++    }
++}
++
++test "table rows: gfx12 NVFP4 WMMA records close the table uniquely" {
++    const wmma = @import("hip_records_nvfp4.zig").wmma_records;
++    const start = hip.records.len - wmma.len;
++    for (wmma, hip.records[start..]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+         for (hip.records) |r| if (std.mem.eql(u8, r.launch.symbol, expected.launch.symbol)) {
+diff --git a/zig/src/hip/launches/nvfp4_wmma.zig b/zig/src/hip/launches/nvfp4_wmma.zig
+index 81fa516acd..e70a15de55 100644
+--- a/zig/src/hip/launches/nvfp4_wmma.zig
++++ b/zig/src/hip/launches/nvfp4_wmma.zig
+@@ -17,8 +17,8 @@ pub const record: usize = 2304;
+ pub const most_parts: usize = 4;
+ /// Rows one launch serves; `go` runs wider calls in slices of this many.
+ pub const most_rows: usize = 128;
+-/// From this depth a wave reads two adjacent tiles: measured on gfx1201 for down (k 19968), not for k 6656.
+-const pair_k: usize = 16384;
++/// Waves a workgroup (quant/nvfp4_wmma.hpp's kNv4LdsWaves).
++const waves: u32 = 8;
+ 
+ /// What the launch stores: f32, BF16, or BF16 silu(part 0) * part 1 into part 0's out (gate | up, equal shapes).
+ pub const Epi = enum(c_int) { f32 = 0, bf16 = 1, swiglu = 2 };
+@@ -58,9 +58,9 @@ pub fn fits(n: usize, k: usize) bool {
+ }
+ 
+ pub const Kernels = struct {
+-    /// Up to 16, 32, 64 and 128 rows; pairs (two tiles a wave) up to 16 and 32.
++    /// Up to 16, 32, 64 and 128 rows, and SwiGLU's 17 to 32 rows with gate and up on one wave.
+     rows: [4]Function,
+-    pairs: [2]Function,
++    pair32: Function,
+     pack_fn: Function,
+     /// Only gfx12 builds carry the WMMA bodies; elsewhere the symbols trap and `go` refuses.
+     wmma12: bool,
+@@ -69,7 +69,7 @@ pub const Kernels = struct {
+     pub fn load(tiles: Module, wmma12: bool) Error!Kernels {
+         return .{
+             .rows = .{ try tiles.function("tf_nv4_r16"), try tiles.function("tf_nv4_r32"), try tiles.function("tf_nv4_r64"), try tiles.function("tf_nv4_r128") },
+-            .pairs = .{ try tiles.function("tf_nv4_r16_pair"), try tiles.function("tf_nv4_r32_pair") },
++            .pair32 = try tiles.function("tf_nv4_r32_pair"),
+             .pack_fn = try tiles.function("tf_nv4_pack"),
+             .wmma12 = wmma12,
+         };
+@@ -97,19 +97,18 @@ pub const Kernels = struct {
+         var done: usize = 0;
+         while (done < m) : (done += most_rows) {
+             const rows = @min(most_rows, m - done);
+-            // pairs (gate and up, or adjacent tiles of a deep k) stop at 32 rows; past it gate and up meet in LDS
+-            const pair = rows <= 32 and (epi == .swiglu or kdim >= pair_k);
+-            var a = retile(base, parts, epi, pair);
++            const which: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else if (rows <= 64) 2 else 3;
++            const pair = which == 1 and epi == .swiglu;
++            var a = retile(base, parts, epi);
+             a.x = x + done * ldx * 2;
+             a.m = @intCast(rows);
+             for (a.mem[0..parts.len], parts) |*mem, p| mem.out = p.out + done * p.ldo * width;
+-            const which: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else if (rows <= 64) 2 else 3;
+-            const waves: u32 = if (which == 0) 4 else 8;
+-            const per: u32 = if (which >= 2 and epi == .swiglu) waves / 2 else waves;
++            // eight waves a workgroup, one tile each; SwiGLU's gate and up take two waves unless paired
++            const per: u32 = if (epi == .swiglu and !pair) waves / 2 else waves;
+             var la: hl.Args = .{};
+             try la.add(a);
+             const grid: u32 = (@as(u32, @intCast(a.tiles)) + per - 1) / per;
+-            try go_(r, if (pair) k.pairs[which] else k.rows[which], .{ .x = grid }, .{ .x = waves * 32 }, s, &la);
++            try go_(r, if (pair) k.pair32 else k.rows[which], .{ .x = grid }, .{ .x = waves * 32 }, s, &la);
+         }
+     }
+ 
+@@ -132,10 +131,10 @@ pub fn args(x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi:
+     return a;
+ }
+ 
+-/// Each member's cumulative tiles for the chosen width: 16 columns a tile, 32 for adjacent pairs.
+-fn retile(a: Args, parts: []const Part, epi: Epi, pair: bool) Args {
++/// Each member's cumulative 16-column tiles; SwiGLU counts gate's only.
++fn retile(a: Args, parts: []const Part, epi: Epi) Args {
+     var b = a;
+-    const cols: usize = if (pair and epi != .swiglu) 32 else 16;
++    const cols: usize = 16;
+     var total: usize = 0;
+     for (parts, 0..) |p, i| {
+         if (epi == .swiglu and i == 1) {
+diff --git a/zig/tests/hip/contract_main.zig b/zig/tests/hip/contract_main.zig
+index c372143ffd..03e1ee6e8e 100644
+--- a/zig/tests/hip/contract_main.zig
++++ b/zig/tests/hip/contract_main.zig
+@@ -33,6 +33,7 @@ const heads_rows_k = @import("contract_heads_rows.zig");
+ const dense_k = @import("contract_dense.zig");
+ const nvfp4_k = @import("contract_nvfp4.zig");
+ const nvfp4_routed_k = @import("contract_nvfp4_routed.zig");
++const nv4_wmma_k = @import("contract_nvfp4_wmma.zig");
+ const dense12_k = @import("contract_dense_wmma12.zig");
+ const silu_k = @import("contract_silu_fuse.zig");
+ const gate_k = @import("contract_moe_gate.zig");
+@@ -345,6 +346,16 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
+         silu[2].planted = try ctl.function("tf_ctl_silu_unrounded");
+         for (&silu) |*d| try kernels.append(a, d.kernel());
+     } else std.debug.print("N/A  hip dense_wmma12_gemm_silu: not served off gfx12\n", .{});
++    // ModelOpt NVFP4 W4A16 on gfx12 WMMA: fp32, BF16 and SwiGLU, one row a launch against all rows, then its controls
++    var nv4_wmma: [std.enums.values(nv4_wmma_k.Mode).len]nv4_wmma_k.Nv4 = undefined;
++    for (&nv4_wmma, std.enums.values(nv4_wmma_k.Mode)) |*x, m| x.* = .init(a, &r, s, &l, m);
++    defer for (&nv4_wmma) |*x| x.deinit();
++    if (l.nvfp4_wmma.wmma12) {
++        for (&nv4_wmma) |*x| {
++            if (x.mode == .ctl_bf16_sum or x.mode == .ctl_halves) x.planted = try ctl.function(x.mode.symbol());
++            try kernels.append(a, x.kernel());
++        }
++    } else std.debug.print("N/A  hip tf_nv4 NVFP4 W4A16 WMMA: not served off gfx12\n", .{});
+     var gates: [3]gate_k.Gate = undefined;
+     for (&gates, std.enums.values(gate_k.Which)) |*m, w| m.* = .init(a, &r, s, &l, w);
+     defer for (&gates) |*m| m.deinit();
+diff --git a/zig/tests/hip/contract_nvfp4_wmma.zig b/zig/tests/hip/contract_nvfp4_wmma.zig
+new file mode 100644
+index 0000000000..096cae089f
+--- /dev/null
++++ b/zig/tests/hip/contract_nvfp4_wmma.zig
+@@ -0,0 +1,427 @@
++//! gfx12 NVFP4 W4A16 WMMA (quant/nvfp4_wmma.hpp): device-packed checkpoint codes, fp32/BF16/SwiGLU, row invariance.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const rig_ = @import("contract_rig.zig");
++
++const contract = core.contract;
++const c = contract.spec;
++const g = contract.gates;
++const quant = core.quant;
++const nw = hip.nvfp4_wmma;
++
++/// The registrations: three epilogues, one row a launch against all rows, and the two planted controls.
++pub const Mode = enum {
++    f32,
++    bf16,
++    swiglu,
++    /// Each row its own m = 1 launch, each projection alone, replacing the grouped launch of every row.
++    rows,
++    /// Each 16-deep step summed in BF16: red at gate 4.
++    ctl_bf16_sum,
++    /// One-row launches summing each step's K halves high half first: red at gate 3 against the all-rows launch.
++    ctl_halves,
++
++    pub fn symbol(m: Mode) [:0]const u8 {
++        return switch (m) {
++            .ctl_bf16_sum => "tf_ctl_nv4_bf16_sum",
++            .ctl_halves => "tf_ctl_nv4_halves",
++            else => unreachable,
++        };
++    }
++
++    fn epi(m: Mode) nw.Epi {
++        return switch (m) {
++            .bf16 => .bf16,
++            .swiglu => .swiglu,
++            else => .f32,
++        };
++    }
++
++    fn control(m: Mode) ?g.Gate {
++        return switch (m) {
++            .ctl_bf16_sum => .sums,
++            .ctl_halves => .shapes,
++            else => null,
++        };
++    }
++};
++
++/// The WMMA chain of the dense gfx12 tile: k exact products through at most k fp32 roundings.
++fn depth(s: c.Shape) usize {
++    return @FieldType(hip.Launcher, "dense").depthWmma12(s.k);
++}
++
++/// Every row slice (16, 32, 64 and 128 rows, 129 in two slices) at k 256 to 1024 and 16384, one to three groups.
++const served = [_]c.Shape{
++    .{ .rows = 1, .n = 64, .k = 256 },    .{ .rows = 7, .n = 128, .k = 512 },   .{ .rows = 16, .n = 96, .k = 1024 },
++    .{ .rows = 17, .n = 256, .k = 256 },  .{ .rows = 32, .n = 64, .k = 1024 },  .{ .rows = 33, .n = 160, .k = 512 },
++    .{ .rows = 64, .n = 256, .k = 1024 }, .{ .rows = 65, .n = 64, .k = 512 },   .{ .rows = 128, .n = 128, .k = 256 },
++    .{ .rows = 129, .n = 96, .k = 1024 }, .{ .rows = 1, .n = 64, .k = 16384 },  .{ .rows = 7, .n = 64, .k = 16384 },
++    .{ .rows = 17, .n = 64, .k = 16384 }, .{ .rows = 32, .n = 96, .k = 16384 }, .{ .rows = 33, .n = 64, .k = 16384 },
++};
++
++/// SwiGLU: gate and up on two waves meeting in LDS, on one wave (pair) from 17 to 32 rows.
++const served_swiglu = [_]c.Shape{
++    .{ .rows = 1, .n = 64, .k = 256 },   .{ .rows = 7, .n = 128, .k = 1024 }, .{ .rows = 16, .n = 64, .k = 512 },
++    .{ .rows = 17, .n = 96, .k = 256 },  .{ .rows = 32, .n = 64, .k = 1024 }, .{ .rows = 33, .n = 128, .k = 512 },
++    .{ .rows = 64, .n = 96, .k = 512 },  .{ .rows = 65, .n = 64, .k = 256 },  .{ .rows = 128, .n = 64, .k = 512 },
++    .{ .rows = 129, .n = 32, .k = 256 }, .{ .rows = 4, .n = 64, .k = 4096 },
++};
++
++/// The controls' own shapes: one launch of up to 16 rows for gate 4, each row slice's baseline for gate 3.
++const served_bf16_sum = [_]c.Shape{.{ .rows = 4, .n = 64, .k = 4096 }};
++const served_halves = [_]c.Shape{ .{ .rows = 7, .n = 64, .k = 1024 }, .{ .rows = 17, .n = 96, .k = 512 }, .{ .rows = 65, .n = 128, .k = 256 } };
++
++pub fn spec(m: Mode) c.Spec {
++    const tiles: [3]c.Tile = switch (m) {
++        .f32, .bf16, .swiglu, .rows => .{ .{ .size = nw.most_rows }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = nw.block, .step = nw.block, .min = nw.block } },
++        else => .{ .{}, .{}, .{} },
++    };
++    return .{
++        .name = switch (m) {
++            .f32 => "hip tf_nv4 NVFP4 W4A16 WMMA (fp32 out)",
++            .bf16 => "hip tf_nv4 NVFP4 W4A16 WMMA (bf16 out)",
++            .swiglu => "hip tf_nv4 NVFP4 W4A16 WMMA (bf16 silu(gate) * up)",
++            .rows => "hip tf_nv4 NVFP4 W4A16 WMMA, one row a launch",
++            .ctl_bf16_sum => "control: NVFP4 WMMA tile summed in bf16",
++            .ctl_halves => "control: NVFP4 WMMA one-row launch summing K halves high first",
++        },
++        .accum = .f32,
++        .depth = depth,
++        // x weight_scale_2 after the sums
++        .ops = 1,
++        .out = if (m == .bf16 or m == .swiglu) .bf16 else .f32,
++        .served = switch (m) {
++            .swiglu => &served_swiglu,
++            .ctl_bf16_sum => &served_bf16_sum,
++            .ctl_halves => &served_halves,
++            else => &served,
++        },
++        .tiles = tiles,
++        .replaces = if (m == .rows or m == .ctl_halves) "tf_nv4 grouped launch of every row (Launcher.nvfp4_wmma.go)" else null,
++    };
++}
++
++/// Up to three projections a launch of whole 32-column tiles (q | k | v), each with its own global scale.
++const Split = struct {
++    n: [3]usize = .{ 0, 0, 0 },
++    at: [3]usize = .{ 0, 0, 0 },
++    len: usize = 0,
++
++    fn of(n: usize) Split {
++        const t = n / 32;
++        var s: Split = .{};
++        const widths: [3]usize = if (t >= 3) .{ 32, 32 * ((t - 1) / 2), n - 32 - 32 * ((t - 1) / 2) } else if (t == 2) .{ 32, 32, 0 } else .{ n, 0, 0 };
++        var at: usize = 0;
++        for (widths) |w| if (w > 0) {
++            s.n[s.len] = w;
++            s.at[s.len] = at;
++            at += w;
++            s.len += 1;
++        };
++        return s;
++    }
++};
++
++const multipliers = [_]f32{ 1, 0.75, 1.25 };
++
++pub const Nv4 = struct {
++    rig: rig_.Rig,
++    l: *const hip.Launcher,
++    mode: Mode,
++    arena: std.heap.ArenaAllocator,
++    planted: ?hip.Function = null,
++    shape: c.Shape = undefined,
++    fill: g.Fill = .random,
++    split: Split = .{},
++    /// Projections: one (columns grouped by `split`), or gate then up for SwiGLU.
++    projections: usize = 1,
++    x: []u16 = &.{},
++    codes: []u8 = &.{},
++    scales: []u8 = &.{},
++    /// weight_scale_2 of each split part, or of gate and up.
++    globals: [3]f32 = .{ 1, 1, 1 },
++    /// SwiGLU's gate and up values and their terms' magnitudes, kept by `reference` for `bounds`.
++    gv: []f64 = &.{},
++    uv: []f64 = &.{},
++    gm: []f64 = &.{},
++    um: []f64 = &.{},
++    dx: u64 = 0,
++    dc: u64 = 0,
++    ds: u64 = 0,
++    dp: u64 = 0,
++    out: u64 = 0,
++
++    pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher, m: Mode) Nv4 {
++        return .{ .rig = .{ .a = a, .r = r, .s = s }, .l = l, .mode = m, .arena = .init(a) };
++    }
++
++    pub fn deinit(t: *Nv4) void {
++        t.arena.deinit();
++        t.rig.deinit();
++    }
++
++    const vt = g.hooks(Nv4);
++
++    pub fn kernel(t: *Nv4) g.Kernel {
++        return .{ .spec = spec(t.mode), .ctx = t, .vt = &vt, .control = t.mode.control() };
++    }
++
++    fn width(t: *const Nv4) usize {
++        return if (t.mode.epi() == .f32) 4 else 2;
++    }
++
++    /// x BF16 in [-1, 1), any code, scales over E4M3's finite range (SwiGLU: [0.5, 2)); stress: integers, see below.
++    pub fn prepare(t: *Nv4, s: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (s.rows == 0 or !nw.fits(s.n, s.k)) return false;
++        if (t.mode == .ctl_bf16_sum and s.rows > 16) return false;
++        t.rig.reset();
++        _ = t.arena.reset(.retain_capacity);
++        const a = t.arena.allocator();
++        t.shape = s;
++        t.fill = fill;
++        t.projections = if (t.mode == .swiglu) 2 else 1;
++        t.split = if (t.mode == .swiglu) Split.of(32 * (s.n / 32)) else Split.of(s.n);
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        const k = s.k;
++
++        // stress: x halves in {0.5, 1, 1.5} then negated, integer levels, scale 1: exact fp32 sums near 2^14
++        t.x = try a.alloc(u16, s.rows * k);
++        for (0..s.rows) |r| for (0..k) |j| {
++            const row = t.x[r * k ..][0..k];
++            row[j] = switch (fill) {
++                .stress => if (j < k / 2) c.toBf16(@as(f32, @floatFromInt(1 + rng.uintLessThan(u8, 3))) / 2) else row[j - k / 2] ^ 0x8000,
++                else => c.toBf16(rng.float(f32) * 2 - 1),
++            };
++        };
++        if (fill == .nonfinite and s.rows >= 4) {
++            t.x[1 * k + 3] = c.toBf16(std.math.nan(f32));
++            t.x[2 * k + 5] = c.toBf16(std.math.inf(f32));
++            t.x[3 * k + 7] = c.toBf16(std.math.inf(f32));
++            t.x[3 * k + k - 1] = c.toBf16(-std.math.inf(f32));
++        }
++        const p = t.projections;
++        t.codes = try a.alloc(u8, p * s.n * k / 2);
++        const levels = [_]u8{ 2, 4, 5, 6, 7 }; // e2m1 1, 2, 3, 4, 6
++        for (t.codes) |*b| b.* = if (fill == .stress)
++            levels[rng.uintLessThan(u8, levels.len)] | (levels[rng.uintLessThan(u8, levels.len)] << 4)
++        else
++            rng.int(u8);
++        t.scales = try a.alloc(u8, p * s.n * (k / quant.nvfp4.group));
++        for (t.scales) |*b| b.* = if (fill == .stress) 0x38 else if (t.mode == .swiglu) 0x30 + rng.uintLessThan(u8, 0x10) else rng.uintLessThan(u8, 0x7f);
++        // random: about unit outputs, so SwiGLU's curve is reached; stress: 0.5, exact
++        const base: f32 = if (fill == .stress) 0.5 else @floatCast(1 / @sqrt(@as(f64, @floatFromInt(k))));
++        for (&t.globals, multipliers) |*gl, mul| gl.* = if (fill == .stress) base else base * mul;
++
++        t.dx = try t.rig.input(std.mem.sliceAsBytes(t.x));
++        t.dc = try t.rig.input(t.codes);
++        t.ds = try t.rig.input(t.scales);
++        t.dp = try t.rig.scratch(p * nw.packBytes(s.n, k));
++        t.out = try t.rig.output(s.rows * s.n * t.width());
++        if (t.mode == .swiglu) {
++            t.gv = try a.alloc(f64, s.rows * s.n);
++            t.uv = try a.alloc(f64, s.rows * s.n);
++            t.gm = try a.alloc(f64, s.rows * s.n);
++            t.um = try a.alloc(f64, s.rows * s.n);
++        }
++        return true;
++    }
++
++    /// The load-time repack of every projection and split part into its records.
++    fn pack(t: *Nv4) !void {
++        const s = t.shape;
++        const h = t.rig.s.handle;
++        for (0..t.projections) |pi| {
++            const c0 = pi * s.n;
++            if (t.mode == .swiglu) {
++                try t.l.nvfp4_wmma.pack(t.l.r, t.dc + c0 * s.k / 2, t.ds + c0 * s.k / 16, t.dp + nw.packBytes(c0, s.k), s.n, s.k, h);
++                continue;
++            }
++            for (t.split.n[0..t.split.len], t.split.at[0..t.split.len]) |n, at| {
++                try t.l.nvfp4_wmma.pack(t.l.r, t.dc + at * s.k / 2, t.ds + at * s.k / 16, t.dp + nw.packBytes(at, s.k), n, s.k, h);
++            }
++        }
++    }
++
++    /// The launch's parts: gate and up, or the split parts writing their columns of the (rows, n) output.
++    fn parts(t: *const Nv4, out: u64, buf: *[3]nw.Part) []nw.Part {
++        const s = t.shape;
++        if (t.mode == .swiglu) {
++            buf[0] = .{ .pack = t.dp, .out = out, .global = t.globals[0], .n = s.n, .ldo = s.n };
++            buf[1] = .{ .pack = t.dp + nw.packBytes(s.n, s.k), .out = out, .global = t.globals[1], .n = s.n, .ldo = s.n };
++            return buf[0..2];
++        }
++        for (buf[0..t.split.len], t.split.n[0..t.split.len], t.split.at[0..t.split.len], 0..) |*part, n, at, i| {
++            part.* = .{ .pack = t.dp + nw.packBytes(at, s.k), .out = out + at * t.width(), .global = t.globals[i], .n = n, .ldo = s.n };
++        }
++        return buf[0..t.split.len];
++    }
++
++    /// A planted kernel shaped as tf_nv4_r16: up to 16 rows, a 16-column tile a wave, eight waves a workgroup.
++    fn launchPlanted(t: *Nv4, f: hip.Function, x: u64, m: usize, ps: []const nw.Part) !void {
++        const s = t.shape;
++        var a = try nw.args(x, s.k, m, s.k, ps, .f32);
++        var total: usize = 0;
++        for (a.mem[0..ps.len], ps) |*mem, p| {
++            total += p.n / 16;
++            mem.tiles = @intCast(total);
++        }
++        a.tiles = @intCast(total);
++        a.m = @intCast(m);
++        var la: hip.launch.Args = .{};
++        try la.add(a);
++        try hip.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 7) / 8) }, .block = .{ .x = 256 } }, t.rig.s, &la);
++    }
++
++    pub fn run(t: *Nv4) !void {
++        const s = t.shape;
++        try t.pack();
++        var buf: [3]nw.Part = undefined;
++        switch (t.mode) {
++            .rows, .ctl_halves => for (0..s.rows) |r| {
++                const all = t.parts(t.out + r * s.n * 4, &buf);
++                for (all) |part| {
++                    const x = t.dx + r * s.k * 2;
++                    if (t.planted) |f| try t.launchPlanted(f, x, 1, &.{part}) else try t.l.nvfp4_wmma.go(t.l.r, x, s.k, 1, s.k, &.{part}, .f32, t.rig.s.handle);
++                }
++            },
++            .ctl_bf16_sum => try t.launchPlanted(t.planted.?, t.dx, s.rows, t.parts(t.out, &buf)),
++            else => try t.l.nvfp4_wmma.go(t.l.r, t.dx, s.k, s.rows, s.k, t.parts(t.out, &buf), t.mode.epi(), t.rig.s.handle),
++        }
++        try t.rig.s.synchronize();
++    }
++
++    /// The replaced launch's bytes: every row and every split part in one grouped call, into a buffer of its own.
++    pub fn replaced(t: *Nv4) ![]const u8 {
++        const s = t.shape;
++        try t.pack();
++        const len = s.rows * s.n * 4;
++        const base = try t.rig.scratch(len);
++        var buf: [3]nw.Part = undefined;
++        try t.l.nvfp4_wmma.go(t.l.r, t.dx, s.k, s.rows, s.k, t.parts(base, &buf), .f32, t.rig.s.handle);
++        try t.rig.s.synchronize();
++        return t.rig.bytes(base, len);
++    }
++
++    pub fn count(t: *Nv4) usize {
++        return t.shape.rows * t.shape.n;
++    }
++
++    /// Column `col` of projection `pi` dequantized in float64: e2m1 x E4M3 x weight_scale_2, k values.
++    fn column(t: *const Nv4, pi: usize, col: usize, w: []f64) void {
++        const s = t.shape;
++        const row = pi * s.n + col;
++        var gl: f64 = t.globals[pi];
++        if (t.mode != .swiglu) {
++            for (t.split.at[0..t.split.len], 0..) |at, i| if (col >= at) {
++                gl = t.globals[i];
++            };
++        }
++        for (w, 0..) |*v, j| {
++            const byte = t.codes[row * (s.k / 2) + j / 2];
++            const code: u8 = if (j & 1 == 0) byte & 0xf else byte >> 4;
++            v.* = quant.nvfp4.e2m1(code) * quant.fp8.e4m3(t.scales[row * (s.k / 16) + j / 16]) * gl;
++        }
++    }
++
++    /// One output's float64 sum and term magnitude.
++    fn dot(t: *const Nv4, r: usize, w: []const f64) [2]f64 {
++        const x = t.x[r * t.shape.k ..][0..t.shape.k];
++        var acc: f64 = 0;
++        var abs: f64 = 0;
++        for (x, w) |xv, wv| {
++            const term = @as(f64, c.fromBf16(xv)) * wv;
++            acc += term;
++            abs += @abs(term);
++        }
++        return .{ acc, abs };
++    }
++
++    pub fn reference(t: *Nv4, want: []f64, mag: []f64) !void {
++        const s = t.shape;
++        const w = try t.rig.a.alloc(f64, 2 * s.k);
++        defer t.rig.a.free(w);
++        for (0..s.n) |col| {
++            t.column(0, col, w[0..s.k]);
++            if (t.mode == .swiglu) t.column(1, col, w[s.k..]);
++            for (0..s.rows) |r| {
++                const i = r * s.n + col;
++                const gate = t.dot(r, w[0..s.k]);
++                if (t.mode != .swiglu) {
++                    want[i] = gate[0];
++                    mag[i] = gate[1];
++                    continue;
++                }
++                const up = t.dot(r, w[s.k..]);
++                t.gv[i], t.gm[i] = gate;
++                t.uv[i], t.um[i] = up;
++                want[i] = silu(gate[0]) * up[0];
++                mag[i] = gate[1] + up[1];
++            }
++        }
++    }
++
++    /// The same sums in an accumulator: one chain in k order, as the kernel's WMMA chain runs.
++    pub fn simulate(t: *Nv4, acc: c.Accum, order: g.Order, out: []f64) !void {
++        _ = order;
++        const s = t.shape;
++        const w = try t.rig.a.alloc(f64, 2 * s.k);
++        defer t.rig.a.free(w);
++        for (0..s.n) |col| {
++            t.column(0, col, w[0..s.k]);
++            if (t.mode == .swiglu) t.column(1, col, w[s.k..]);
++            for (0..s.rows) |r| {
++                const gate = t.chain(r, w[0..s.k], acc);
++                out[r * s.n + col] = if (t.mode == .swiglu) silu(gate) * t.chain(r, w[s.k..], acc) else gate;
++            }
++        }
++    }
++
++    fn chain(t: *const Nv4, r: usize, w: []const f64, acc: c.Accum) f64 {
++        const x = t.x[r * t.shape.k ..][0..t.shape.k];
++        var exact: f64 = 0;
++        var a: f32 = 0;
++        for (x, w) |xv, wv| {
++            const term = @as(f64, c.fromBf16(xv)) * wv;
++            switch (acc) {
++                .f32 => exact += term,
++                .bf16 => a = @floatCast(core.bf16_round.bf16(@as(f64, a) + term)),
++                .f16 => a = @floatCast(@as(f16, @floatCast(@as(f64, a) + term))),
++                .none => unreachable,
++            }
++        }
++        return if (acc == .f32) exact else a;
++    }
++
++    /// Products below fp32's normal range may flush, k of them; SwiGLU's allowance is propagated through its epilogue.
++    pub fn bounds(t: *Nv4, want: []const f64, _: []const f64, allow: []f64) !void {
++        const k: f64 = @floatFromInt(t.shape.k);
++        const floor = k * 0x1p-126 * (1 + 0x1p-8);
++        if (t.mode != .swiglu) {
++            for (allow) |*l| l.* += floor;
++            return;
++        }
++        const sp = spec(t.mode);
++        for (allow, want, t.gv, t.uv, t.gm, t.um) |*l, v, gv, uv, gmag, umag| {
++            // a sum's error: its chain (none on gate 4's inputs, exact in fp32 by construction), then x weight_scale_2
++            const sum_g = if (t.fill == .stress) 0 else c.gamma(@floatFromInt(sp.depth(t.shape)), 0x1p-24) * gmag + floor;
++            const sum_u = if (t.fill == .stress) 0 else c.gamma(@floatFromInt(sp.depth(t.shape)), 0x1p-24) * umag + floor;
++            const eg = sum_g + 0x1p-24 * (@abs(gv) + sum_g);
++            const eu = sum_u + 0x1p-24 * (@abs(uv) + sum_u);
++            // |silu'| <= 1.0999 everywhere, so silu(gate) * up moves at most this far
++            var e = 1.1 * eg * (@abs(uv) + eu) + @abs(silu(gv)) * eu;
++            // the fp32 epilogue: __expf (2 ulp plus its argument's |gate| log2(e) ulp), the add, divide and multiply
++            e += ((1.5 * @abs(gv) + 2) * 0x1p-23 + 5 * 0x1p-23) * (@abs(v) + e);
++            // past -87 exp(-gate) overflows fp32, and silu stores -0 where float64 keeps a tiny value
++            if (gv - eg < -87) e += @abs(v) + 0x1p-126;
++            l.* = e + 0x1p-8 * (@abs(v) + e) + 0x1p-133;
++        }
++    }
++};
++
++/// silu as the kernel writes it, in float64: g / (1 + exp(-g)).
++fn silu(v: f64) f64 {
++    return v / (1 + @exp(-v));
++}

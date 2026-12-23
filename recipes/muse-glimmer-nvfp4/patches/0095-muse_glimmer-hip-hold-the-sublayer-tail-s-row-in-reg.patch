@@ -1,0 +1,94 @@
+From d69981bbc37070e2038c29c06fb41f4a80134755 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:24:11 +0700
+Subject: [PATCH 095/146] muse_glimmer hip: hold the sublayer tail's row in
+ registers
+
+tf_mg_post_add_rms walked the 6656-wide row in a strided loop, one dependent
+load after another, on one workgroup a row (about 20 us a launch, 104 a round).
+At the decoder's width each thread now loads its 26 elements at once and sums
+them in the looped path's order, so h and x are bit-identical (0 mismatched
+bf16 over 20 chained calls, 32 rows) and greedy hashes are unchanged. Other
+widths keep the loop. Records refreshed.
+---
+ zig/kernels/hip/muse_glimmer/text.hip         | 35 +++++++++++++++++++
+ .../contract/hip_records_muse_glimmer.zig     |  8 ++---
+ 2 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+index 1e751da793..f2c3b0ddac 100644
+--- a/zig/kernels/hip/muse_glimmer/text.hip
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -15,6 +15,8 @@ namespace {
+ constexpr int kThreads = 256;
+ constexpr int kHeadDim = 128;
+ constexpr int kKvHeads = 2;
++constexpr int kHidden = 6656;  // the decoder's width, kept in registers by the norm tails
++static_assert(kHidden % kThreads == 0);
+ 
+ // An e2m1 nibble's exact value: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign in bit 3.
+ __device__ __forceinline__ float e2m1(uint32_t nib) {
+@@ -78,11 +80,44 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_rms(const B* x, con
+     for (int i = threadIdx.x; i < n; i += kThreads) yr[i] = B(float(xr[i]) * inv * (w ? w[i] : 1.f));
+ }
+ 
++// The tail below for rows of kThreads * P: the row stays in registers, one round of loads, the looped sums' order.
++template <int P>
++__device__ __forceinline__ void post_add_held(const B* o, B* h, const float* pw, float peps, const float* nw,
++                                              float neps, B* x, long long base, float* red) {
++    constexpr int n = kThreads * P;
++    float ov[P], hv[P], pv[P], nv[P];
++#pragma unroll
++    for (int j = 0; j < P; ++j) {
++        const int i = threadIdx.x + j * kThreads;
++        ov[j] = float(o[base + i]);
++        hv[j] = float(h[base + i]);
++        pv[j] = pw[i];
++        nv[j] = nw[i];
++    }
++    float sq = 0.f;
++#pragma unroll
++    for (int j = 0; j < P; ++j) sq += ov[j] * ov[j];
++    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + peps);
++    float sq2 = 0.f;
++#pragma unroll
++    for (int j = 0; j < P; ++j) {
++        const float r = float(B(ov[j] * inv * pv[j]));
++        const float v = float(B(hv[j] + r));
++        h[base + threadIdx.x + j * kThreads] = B(v);
++        hv[j] = v;
++        sq2 += v * v;
++    }
++    const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
++#pragma unroll
++    for (int j = 0; j < P; ++j) x[base + threadIdx.x + j * kThreads] = B(hv[j] * inv2 * nv[j]);
++}
++
+ // A sublayer's tail: r = rms(o) * pw (peps), h += r rounded, x = rms(h) * nw (neps) for the next sublayer or the head.
+ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const B* o, B* h, const float* pw, float peps,
+                                                                           const float* nw, float neps, B* x, int n) {
+     __shared__ float red[kThreads / 32];
+     const long long base = static_cast<long long>(blockIdx.x) * n;
++    if (n == kHidden) return post_add_held<kHidden / kThreads>(o, h, pw, peps, nw, neps, x, base, red);
+     float sq = 0.f;
+     for (int i = threadIdx.x; i < n; i += kThreads) {
+         const float v = float(o[base + i]);
+diff --git a/zig/src/core/contract/hip_records_muse_glimmer.zig b/zig/src/core/contract/hip_records_muse_glimmer.zig
+index 33c3587f8a..382d255c7b 100644
+--- a/zig/src/core/contract/hip_records_muse_glimmer.zig
++++ b/zig/src/core/contract/hip_records_muse_glimmer.zig
+@@ -14,10 +14,10 @@ pub const records = [_]Record{
+         .{ .vgprs = 12, .sgprs = 16, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
+     } },
+     .{ .launch = .{ .name = "Muse Glimmer tf_mg_post_add_rms", .symbol = "tf_mg_post_add_rms", .image = "muse_glimmer", .threads = 256 }, .usage = .{
+-        .{ .vgprs = 21, .sgprs = 18, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 21, .sgprs = 18, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 20, .sgprs = 18, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 19, .sgprs = 20, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 126, .sgprs = 24, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 124, .sgprs = 24, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 124, .sgprs = 24, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 122, .sgprs = 26, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
+     } },
+     .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk", .symbol = "tf_mg_qk", .image = "muse_glimmer", .threads = 128 }, .usage = .{
+         .{ .vgprs = 20, .sgprs = 21, .lds = 528, .private = 0, .bound = 128, .wave = 32 },

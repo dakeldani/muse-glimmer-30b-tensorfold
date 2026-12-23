@@ -1,0 +1,204 @@
+From df2e0201427d7792468ef14ceb89fdba7bedea03 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:35:40 +0700
+Subject: [PATCH 085/146] hip: tf_embed_nvfp4, ModelOpt NVFP4 embedding rows
+ through embedRows
+
+A ModelOpt checkpoint quantizes its embedding table as W4A16 NVFP4 (Muse
+Glimmer does); embedRows now gathers such a table's rows, level times group
+scale times global, rounded once to the output kind. Kernel test against the
+host reference; contract record beside tf_embed_dense.
+---
+ zig/kernels/hip/ops/elementwise.hpp         | 13 ++++++
+ zig/src/core/contract/hip_records_embed.zig | 15 +++++--
+ zig/src/hip/kernel_tests/embed.zig          | 45 +++++++++++++++++++++
+ zig/src/hip/launches.zig                    |  3 ++
+ zig/src/hip/launches/elementwise.zig        | 14 +++++++
+ zig/src/hip/ops/project.zig                 | 10 ++++-
+ 6 files changed, 96 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/hip/ops/elementwise.hpp b/zig/kernels/hip/ops/elementwise.hpp
+index 13037942b0..c2fba7c7ac 100644
+--- a/zig/kernels/hip/ops/elementwise.hpp
++++ b/zig/kernels/hip/ops/elementwise.hpp
+@@ -31,6 +31,19 @@ extern "C" __global__ void tf_embed_rows(const uint32_t* words, const void* scal
+     store(out, out_kind, i, y);
+ }
+ 
++// ModelOpt NVFP4 rows: e2m1 codes two a byte (the even column low), a group scale a 16 columns, one global scale.
++extern "C" __global__ void tf_embed_nvfp4(const uint8_t* codes, const void* scale, int scale_kind, float global,
++                                          const int* ids, int n, int k, void* out, int out_kind) {
++    constexpr float kLevels[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
++    long long i = gid();
++    if (i >= static_cast<long long>(n) * k) return;
++    int r = static_cast<int>(i / k), c = static_cast<int>(i % k);
++    long long id = ids[r];
++    uint32_t code = (codes[id * (k / 2) + c / 2] >> ((c & 1) * 4)) & 0xFu;
++    float level = (code & 8u) ? -kLevels[code & 7u] : kLevels[code & 7u];
++    store(out, out_kind, i, level * load(scale, scale_kind, id * (k / 16) + c / 16) * global);
++}
++
+ // The float gather: rows of an fp32 table (an embedding kept unquantized), written in the activation type.
+ // Rows `ids` of a float table stored as `table_kind` (fp32, or BF16 / FP16 as a checkpoint stores them).
+ extern "C" __global__ void tf_embed_dense(const void* table, int table_kind, const int* ids, int n, int k, void* out,
+diff --git a/zig/src/core/contract/hip_records_embed.zig b/zig/src/core/contract/hip_records_embed.zig
+index 641b79d3e9..455a6b0bbb 100644
+--- a/zig/src/core/contract/hip_records_embed.zig
++++ b/zig/src/core/contract/hip_records_embed.zig
+@@ -1,8 +1,9 @@
+-//! Gate 5's record of the unquantized embedding gather (elementwise.hpp's tf_embed_dense, fp32 or bf16 tables).
++//! Gate 5's records of the embedding gathers: elementwise.hpp's tf_embed_dense (fp32 or bf16 tables) and
++//! tf_embed_nvfp4 (ModelOpt NVFP4 rows).
+ const limits = @import("limits.zig");
+ const Record = @import("hip_records.zig").Record;
+ 
+-pub const records = [_]Record{.{
++pub const records = [_]Record{ .{
+     .launch = .{ .name = "embedding gather tf_embed_dense", .symbol = "tf_embed_dense", .image = "ops", .threads = 256 },
+     .usage = .{
+         .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+@@ -10,4 +11,12 @@ pub const records = [_]Record{.{
+         .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+         .{ .vgprs = 13, .sgprs = 23, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+     },
+-}};
++}, .{
++    .launch = .{ .name = "embedding gather tf_embed_nvfp4", .symbol = "tf_embed_nvfp4", .image = "ops", .threads = 256 },
++    .usage = .{
++        .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++        .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++        .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++        .{ .vgprs = 13, .sgprs = 23, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++    },
++} };
+diff --git a/zig/src/hip/kernel_tests/embed.zig b/zig/src/hip/kernel_tests/embed.zig
+index bcdc9fea97..1f65475d17 100644
+--- a/zig/src/hip/kernel_tests/embed.zig
++++ b/zig/src/hip/kernel_tests/embed.zig
+@@ -94,3 +94,48 @@ test "embedRows reads a bf16 projection's table through the gather" {
+     defer gpa.free(got);
+     for (ids, 0..) |id, r| try rig.expect(std.mem.eql(u16, host[@as(usize, @intCast(id)) * width ..][0..width], got[r * width ..][0..width]), "row {d} differs", .{r});
+ }
++
++test "embedRows dequantizes a ModelOpt NVFP4 table's rows: level times group scale times global, rounded once" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    if (!t.bf16) return error.SkipZigTest;
++    var rng: rig.Rng = .{ .state = 0x4F4 };
++    const codes = try gpa.alloc(u8, vocab * width / 2);
++    defer gpa.free(codes);
++    for (codes) |*b| b.* = @truncate(rng.next());
++    // group scales as nvfp4.read leaves them: E4M3 values widened to bf16, every finite byte but the NaNs
++    const scales = try gpa.alloc(u16, vocab * width / 16);
++    defer gpa.free(scales);
++    for (scales) |*s| {
++        const byte: u8 = @truncate(rng.next() % 0x7f);
++        s.* = @truncate(@as(u32, @bitCast(@as(f32, @floatCast(quant.fp8.e4m3(byte))))) >> 16);
++    }
++    const global: f32 = 0.0013671875;
++    var dev_codes = try t.upload(codes);
++    defer dev_codes.free();
++    var dev_scales = try t.upload(scales);
++    defer dev_scales.free();
++    var dev_ids = try t.upload(&ids);
++    defer dev_ids.free();
++    var out = try t.alloc(ids.len * width * 2);
++    defer out.free();
++    var wide = try t.alloc(ids.len * width * 4);
++    defer wide.free();
++    const o: Ops = t.ops(&t.on);
++    const nv: quant.Projection = .{ .n = vocab, .k = width, .nvfp4 = .{ .codes = at(dev_codes), .scale = at(dev_scales), .tables = .bf16, .global = global } };
++    try o.embedRows(nv, at(dev_ids), ids.len, .{ .ptr = at(out), .kind = .bf16 });
++    try o.embedRows(nv, at(dev_ids), ids.len, .{ .ptr = at(wide), .kind = .f32 });
++    try t.stream.synchronize();
++    const got = try rig.download(u16, out);
++    defer gpa.free(got);
++    const got32 = try rig.download(f32, wide);
++    defer gpa.free(got32);
++    for (ids, 0..) |id_, r| for (0..width) |c| {
++        const id: usize = @intCast(id_);
++        const code = (codes[id * width / 2 + c / 2] >> @intCast((c & 1) * 4)) & 0xf;
++        const scale: f32 = @bitCast(@as(u32, scales[id * width / 16 + c / 16]) << 16);
++        const want: f32 = @as(f32, @floatCast(quant.nvfp4.e2m1(code))) * scale * global;
++        try rig.expect(got32[r * width + c] == want, "fp32 row {d} col {d}: {d}, want {d}", .{ r, c, got32[r * width + c], want });
++        try rig.expect(got[r * width + c] == quant.convert.bf16(want), "bf16 row {d} col {d}: {x}, want {x}", .{ r, c, got[r * width + c], quant.convert.bf16(want) });
++    };
++}
+diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
+index fa9df7bb07..9493dd31be 100644
+--- a/zig/src/hip/launches.zig
++++ b/zig/src/hip/launches.zig
+@@ -203,6 +203,7 @@ pub const Launcher = struct {
+     const Ops = struct {
+         embed_rows: Function,
+         embed_dense: Function,
++        embed_nvfp4: Function,
+         cast: Function,
+         silu_mul: Function,
+         add: Function,
+@@ -305,6 +306,7 @@ pub const Launcher = struct {
+         l.op = .{
+             .embed_rows = try ops.function("tf_embed_rows"),
+             .embed_dense = try ops.function("tf_embed_dense"),
++            .embed_nvfp4 = try ops.function("tf_embed_nvfp4"),
+             .cast = try ops.function("tf_cast"),
+             .silu_mul = try ops.function("tf_silu_mul"),
+             .add = try ops.function("tf_add"),
+@@ -498,6 +500,7 @@ pub const Launcher = struct {
+     pub const tf_gnorm_silu = recurrence.tf_gnorm_silu;
+     pub const tf_embed_rows = elementwise.tf_embed_rows;
+     pub const tf_embed_dense = elementwise.tf_embed_dense;
++    pub const tf_embed_nvfp4 = elementwise.tf_embed_nvfp4;
+     pub const tf_cast = elementwise.tf_cast;
+     pub const tf_silu_mul = elementwise.tf_silu_mul;
+     pub const tf_add = elementwise.tf_add;
+diff --git a/zig/src/hip/launches/elementwise.zig b/zig/src/hip/launches/elementwise.zig
+index 4dcdb77a22..c0b1bb5fd3 100644
+--- a/zig/src/hip/launches/elementwise.zig
++++ b/zig/src/hip/launches/elementwise.zig
+@@ -28,6 +28,20 @@ pub fn tf_embed_rows(l: *const Launcher, words: C, scale: C, bias: C, scale_kind
+     try l.flat(l.op.embed_rows, @as(i64, n) * k, s, &a);
+ }
+ 
++pub fn tf_embed_nvfp4(l: *const Launcher, codes: C, scale: C, scale_kind: c_int, global: f32, ids: CI, n: c_int, k: c_int, out: P, out_kind: c_int, s: S) Error!void {
++    var a: Args = .{};
++    try a.add(ad(codes));
++    try a.add(ad(scale));
++    try a.add(scale_kind);
++    try a.add(global);
++    try a.add(ad(ids));
++    try a.add(n);
++    try a.add(k);
++    try a.add(ad(out));
++    try a.add(out_kind);
++    try l.flat(l.op.embed_nvfp4, @as(i64, n) * k, s, &a);
++}
++
+ pub fn tf_embed_dense(l: *const Launcher, table: C, table_kind: c_int, ids: CI, n: c_int, k: c_int, out: P, out_kind: c_int, s: S) Error!void {
+     var a: Args = .{};
+     try a.add(ad(table));
+diff --git a/zig/src/hip/ops/project.zig b/zig/src/hip/ops/project.zig
+index 83a69f95c8..04a5cf467f 100644
+--- a/zig/src/hip/ops/project.zig
++++ b/zig/src/hip/ops/project.zig
+@@ -248,11 +248,19 @@ pub fn projectRouted(o: Ops, x: Tensor, proj: Projection, items: u64, count: usi
+ 
+ /// gather_rows: `n` embedding rows of a table of any format with a row gather, by device ids, dequantized into `out`.
+ pub fn embedRows(o: Ops, table: Projection, ids: u64, n: usize, out: Tensor) Error!void {
++    if (table.nvfp4) |h| {
++        if (h.globals != 0 or table.k % 16 != 0) return error.BadShape;
++        const kind: t.Kind = switch (h.tables) {
++            .f32 => .f32,
++            .bf16 => .bf16,
++            .f16 => .f16,
++        };
++        return o.l.tf_embed_nvfp4(p(h.codes), p(h.scale), @backingInt(kind), h.global, @ptrFromInt(ids), int(n), int(table.k), p(out.ptr), @backingInt(out.kind), o.stream);
++    }
+     switch (table.handle orelse return error.BadShape) {
+         .mlx => |h| return embedAffine(o, affineOf(table, h), ids, n, out),
+         .dense => |h| try o.l.tf_embed_dense(p(h.weight), @backingInt(try kindOf(h.dtype)), @ptrFromInt(ids), int(n), int(table.k), p(out.ptr), @backingInt(out.kind), o.stream),
+         .bf16 => |h| try o.l.tf_embed_dense(p(h.weight), @backingInt(t.Kind.bf16), @ptrFromInt(ids), int(n), int(table.k), p(out.ptr), @backingInt(out.kind), o.stream),
+-        // ModelOpt quantizes linear modules; an embedding table is BF16 or a float table in every checkpoint it writes
+     }
+ }
+ 

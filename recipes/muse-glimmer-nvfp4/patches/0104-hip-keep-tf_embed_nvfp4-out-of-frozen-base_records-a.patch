@@ -1,0 +1,71 @@
+From ff54243c8f667b6478de967b28a8da93351e7a14 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:05:34 +0700
+Subject: [PATCH 104/146] hip: keep tf_embed_nvfp4 out of frozen base_records
+ and register its gfx942 row
+
+---
+ zig/src/core/contract/hip_gfx942_records.zig |  1 +
+ zig/src/core/contract/hip_records_embed.zig  | 14 +++-----------
+ zig/src/core/contract/hip_records_nvfp4.zig  |  9 +++++++++
+ 3 files changed, 13 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index ae825308ca..0a5ca784cd 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -78,6 +78,7 @@ const nv4_rows = [_]Row{
+     affineTrap("tf_nv4_w128", 256),
+     affineTrap("tf_nv4_w128_pair", 256),
+     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
++    .{ .symbol = "tf_embed_nvfp4", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+ };
+ 
+ // Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way: qk_kv, the tails' traps.
+diff --git a/zig/src/core/contract/hip_records_embed.zig b/zig/src/core/contract/hip_records_embed.zig
+index 218236d387..641b79d3e9 100644
+--- a/zig/src/core/contract/hip_records_embed.zig
++++ b/zig/src/core/contract/hip_records_embed.zig
+@@ -1,8 +1,8 @@
+-//! Gate 5's records of elementwise.hpp's embedding gathers: tf_embed_dense (fp32/bf16 tables) and tf_embed_nvfp4.
++//! Gate 5's record of the unquantized embedding gather (elementwise.hpp's tf_embed_dense, fp32 or bf16 tables).
+ const limits = @import("limits.zig");
+ const Record = @import("hip_records.zig").Record;
+ 
+-pub const records = [_]Record{ .{
++pub const records = [_]Record{.{
+     .launch = .{ .name = "embedding gather tf_embed_dense", .symbol = "tf_embed_dense", .image = "ops", .threads = 256 },
+     .usage = .{
+         .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+@@ -10,12 +10,4 @@ pub const records = [_]Record{ .{
+         .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+         .{ .vgprs = 13, .sgprs = 23, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+     },
+-}, .{
+-    .launch = .{ .name = "embedding gather tf_embed_nvfp4", .symbol = "tf_embed_nvfp4", .image = "ops", .threads = 256 },
+-    .usage = .{
+-        .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+-        .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+-        .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+-        .{ .vgprs = 13, .sgprs = 23, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+-    },
+-} };
++}};
+diff --git a/zig/src/core/contract/hip_records_nvfp4.zig b/zig/src/core/contract/hip_records_nvfp4.zig
+index 5535c33f3e..7d0f41c8bf 100644
+--- a/zig/src/core/contract/hip_records_nvfp4.zig
++++ b/zig/src/core/contract/hip_records_nvfp4.zig
+@@ -150,4 +150,13 @@ pub const wmma_records = [_]Record{
+             .{ .vgprs = 17, .sgprs = 24, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         },
+     },
++    .{
++        .launch = .{ .name = "embedding gather tf_embed_nvfp4", .symbol = "tf_embed_nvfp4", .image = "ops", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++            .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++            .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++            .{ .vgprs = 13, .sgprs = 23, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
++        },
++    },
+ };

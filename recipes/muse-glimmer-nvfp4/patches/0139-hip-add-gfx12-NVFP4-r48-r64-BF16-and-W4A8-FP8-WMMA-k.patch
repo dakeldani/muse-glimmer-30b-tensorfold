@@ -1,0 +1,1600 @@
+From 0694bf6989a0aa52b7eeb8551fbca3983e311bd0 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:51:12 +0700
+Subject: [PATCH 139/146] hip: add gfx12 NVFP4 r48/r64 BF16 and W4A8 FP8 WMMA
+ kernels for drafter
+
+Add exact BF16 tf_nv4_r48 and tf_nv4_r64 kernels (33..64 rows, bit-exact
+against tf_nv4_r16) and the gfx12 NVFP4 W4A8 FP8 WMMA family (nv4_col_fold,
+nv4_quant_x, nv4_fp8_lds128 for M<=128, and nv4_fp8_dtvb256 for M>128 with
+per-tile bounds for any N%32==0 and 1..4 grouped members, zero register spills).
+
+Wire W4A8 FP8 GEMMs onto DFlash-2 drafter projections and drafter-only head
+view (target verify remains 100% exact BF16). On Radeon AI PRO R9700 (gfx1201):
+- Drafter 16-stream whole-block hold: 21.05 -> 15.42 ms (-26.7%)
+- Target exact BF16 shared verify 48 rows: 45.24 -> 37.99 ms (-16.0%)
+- conc16 16-stream default: 455.7 -> 491.2 tok/s (+7.8%, 16/16 solo exact)
+- conc16 4-stream default: 265.4 -> 271.3 tok/s (+2.2%, 4/4 solo exact)
+- Greedy SHAs unchanged on code-fib and chat-gpu; zero regression on x1.
+---
+ zig/build/hip.zig                           |   1 +
+ zig/kernels/hip/quant/nvfp4_fp8.hip         |  69 ++++
+ zig/kernels/hip/quant/nvfp4_fp8.hpp         | 385 ++++++++++++++++++++
+ zig/kernels/hip/quant/nvfp4_fp8_dtvb.hpp    | 252 +++++++++++++
+ zig/kernels/hip/quant/nvfp4_wmma.hpp        |   6 +
+ zig/src/core/quant/nvfp4.zig                |   2 +
+ zig/src/families/muse_glimmer/hip/draft.zig |  13 +-
+ zig/src/hip/kernel_tests/nvfp4.zig          | 279 ++++++++++++++
+ zig/src/hip/kernels.zig                     |   1 +
+ zig/src/hip/launches.zig                    |   4 +
+ zig/src/hip/launches/nvfp4_fp8.zig          | 210 +++++++++++
+ zig/src/hip/launches/nvfp4_wmma.zig         |  17 +-
+ zig/src/hip/ops/nvfp4.zig                   |  56 ++-
+ zig/src/hip/root.zig                        |   2 +
+ zig/src/hip_serve/draft/weights.zig         |  29 +-
+ 15 files changed, 1309 insertions(+), 17 deletions(-)
+ create mode 100644 zig/kernels/hip/quant/nvfp4_fp8.hip
+ create mode 100644 zig/kernels/hip/quant/nvfp4_fp8.hpp
+ create mode 100644 zig/kernels/hip/quant/nvfp4_fp8_dtvb.hpp
+ create mode 100644 zig/src/hip/launches/nvfp4_fp8.zig
+
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index be33440443..fdba263d61 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -523,6 +523,7 @@ const groups = [_]Source{
+     .{ .path = "inkling2/norms.hip", .strict = true },
+     .{ .path = "deepseek_v41/route.hip", .strict = true },
+     .{ .path = "tiles/affine_pair.hip" },
++    .{ .path = "quant/nvfp4_fp8.hip" },
+ } ++ @import("muse_glimmer_hip.zig").groups(Source);
+ /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
+ const headers = @import("hip_headers.zig");
+diff --git a/zig/kernels/hip/quant/nvfp4_fp8.hip b/zig/kernels/hip/quant/nvfp4_fp8.hip
+new file mode 100644
+index 0000000000..4d742543e2
+--- /dev/null
++++ b/zig/kernels/hip/quant/nvfp4_fp8.hip
+@@ -0,0 +1,69 @@
++// ModelOpt NVFP4 W4A8 FP8 WMMA kernels on gfx12 (quant/nvfp4_fp8.hpp); other chips get empty bodies.
++
++#include "quant/nvfp4_fp8.hpp"
++
++#if TF_DEVICE_WMMA_GFX12
++#define TF_NV4_F256_WAVES __attribute__((amdgpu_waves_per_eu(8, 8)))
++#else
++#define TF_NV4_F256_WAVES
++#endif
++
++extern "C" __global__ __launch_bounds__(256) void tf_nv4_col_fold(const uint8_t* pack, int n, int k, float* c_out) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_col_fold(pack, n, k, c_out);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256) void tf_nv4_quant_x(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_quant_x(x, ldx, k, q, sc);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f64(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<4, false>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f64_pair(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<4, true>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f96(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<6, false>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f96_pair(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<6, true>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f128(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<8, false>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256, 2) void tf_nv4_f128_pair(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_lds128<8, true>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256) TF_NV4_F256_WAVES void tf_nv4_f256(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_dtvb256<false>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(256) TF_NV4_F256_WAVES void tf_nv4_f256_pair(tf::rocm::Nv4Fp8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    tf::rocm::nv4_fp8_dtvb256<true>(a);
++#endif
++}
+diff --git a/zig/kernels/hip/quant/nvfp4_fp8.hpp b/zig/kernels/hip/quant/nvfp4_fp8.hpp
+new file mode 100644
+index 0000000000..084e249db2
+--- /dev/null
++++ b/zig/kernels/hip/quant/nvfp4_fp8.hpp
+@@ -0,0 +1,385 @@
++#pragma once
++
++// ModelOpt NVFP4 W4A8 FP8 WMMA on gfx12 over the same load-time 2304-byte records as quant/nvfp4_wmma.hpp.
++// Each column's E4M3 group scales are folded once at load time by a power-of-two cfold[col] so 6 * max_s / cfold <= 448;
++// activations are quantized per row to E4M3 (sc[r] = amax / 448); outputs multiply back xsc[r] * cfold[col] * global.
++//
++// Two families cover all row counts past 32 without losing roof or rejecting partial 128-col tails (e.g. N = 202048):
++//   - nv4_fp8_lds128<MT, PAIR, 8> (MT = 4, 6, 8 for M <= 64, 96, 128): 128-K double-buffered coalesced A-in-LDS +
++//     nontemporal B-in-reg, 107-153 VGPRs, 0 spills, 16-32 KiB LDS (8-12 waves/SIMD).
++//   - nv4_fp8_dtvb256<PAIR> (M > 128): 256x128 8x1-wave B-in-LDS DTVB, 16 KiB LDS, <=192 VGPRs, 0 spills, with per-tile
++//     bounds so any N % 32 == 0 and any grouped 1..4 members run cleanly.
++
++#include <hip/hip_runtime.h>
++
++#include <cmath>
++#include <cstdint>
++
++#include "common/arch.hpp"
++
++namespace tf {
++namespace rocm {
++
++constexpr int kNv4Fp8Block = 256;
++constexpr int kNv4Fp8Record = 2304;
++constexpr int kNv4Fp8Members = 4;
++
++struct Nv4Fp8Member {
++    const uint8_t* pack;   // (n / 16, k / 256) records of tf_nv4_pack
++    const float* cfold;    // (n) power-of-two column folds from tf_nv4_col_fold
++    void* out;             // (m, ldo) f32 or bf16 by epi
++    float global;          // weight_scale_2
++    int n;                 // columns, a multiple of 32
++    int ldo;               // out's row stride in elements
++    int tiles;             // cumulative 16-column tiles (SwiGLU: gate's tiles only)
++};
++
++struct Nv4Fp8Args {
++    const uint8_t* x;      // (m, k) e4m3 from tf_nv4_quant_x
++    const float* xsc;      // (m) f32 row scales from tf_nv4_quant_x
++    int m;
++    int k;                 // a multiple of 256
++    int members;           // 1..4
++    int epi;               // 0: f32, 1: bf16, 2: swiglu (bf16)
++    int tiles;             // total 16-column tiles
++    int pad;
++    Nv4Fp8Member mem[kNv4Fp8Members];
++};
++static_assert(sizeof(Nv4Fp8Member) == 40 && sizeof(Nv4Fp8Args) == 200, "launches/nvfp4_fp8.zig mirrors this ABI");
++
++typedef float nv4f_f32x8 __attribute__((ext_vector_type(8)));
++typedef float nv4f_f32x2 __attribute__((ext_vector_type(2)));
++typedef unsigned nv4f_u32x4 __attribute__((ext_vector_type(4)));
++typedef unsigned nv4f_u32x2 __attribute__((ext_vector_type(2)));
++typedef int nv4f_i32x2 __attribute__((ext_vector_type(2)));
++
++template <class F>
++__device__ __forceinline__ auto nv4f_pick(const Nv4Fp8Args& a, int i, F f) {
++    return i == 0 ? f(a.mem[0]) : i == 1 ? f(a.mem[1]) : i == 2 ? f(a.mem[2]) : f(a.mem[3]);
++}
++
++__device__ __forceinline__ uint16_t nv4f_bf16_bits(float f) {
++    const unsigned u = __float_as_uint(f);
++    return f != f ? 0x7fc0 : static_cast<uint16_t>((u + ((u >> 16) & 1u) + 0x7fffu) >> 16);
++}
++
++__device__ __forceinline__ float nv4f_bf2f(uint16_t h) {
++    return __uint_as_float(static_cast<uint32_t>(h) << 16);
++}
++
++#if TF_DEVICE_WMMA_GFX12
++__device__ __forceinline__ float nv4f_e4m3f(uint32_t b) {
++    return __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(b), 0);
++}
++
++// 8 e2m1 codes of one word times s, rounded to 8 e4m3 bytes (2 u32 words) in K order.
++__device__ __forceinline__ nv4f_u32x2 nv4f_dq8_fp8(unsigned v, float s) {
++    constexpr unsigned L0 = 0x3C383000u, L1 = 0x4C484440u;  // e2m1 magnitudes 0..7 as e4m3 bytes
++    const unsigned eb = __builtin_amdgcn_perm(L1, L0, v & 0x07070707u) | ((v << 4) & 0x80808080u);
++    const unsigned ob = __builtin_amdgcn_perm(L1, L0, (v >> 4) & 0x07070707u) | (v & 0x80808080u);
++    const nv4f_f32x2 e0 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, false);
++    const nv4f_f32x2 e1 = __builtin_amdgcn_cvt_pk_f32_fp8(eb, true);
++    const nv4f_f32x2 o0 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, false);
++    const nv4f_f32x2 o1 = __builtin_amdgcn_cvt_pk_f32_fp8(ob, true);
++    unsigned lo = __builtin_amdgcn_cvt_pk_fp8_f32(e0[0] * s, o0[0] * s, 0, false);
++    lo = __builtin_amdgcn_cvt_pk_fp8_f32(e0[1] * s, o0[1] * s, lo, true);
++    unsigned hi = __builtin_amdgcn_cvt_pk_fp8_f32(e1[0] * s, o1[0] * s, 0, false);
++    hi = __builtin_amdgcn_cvt_pk_fp8_f32(e1[1] * s, o1[1] * s, hi, true);
++    return nv4f_u32x2{lo, hi};
++}
++
++__device__ __forceinline__ void nv4f_lds_sync() {
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
++    __builtin_amdgcn_s_barrier();
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
++}
++
++struct Nv4Fp8Tile {
++    const uint8_t* rec;
++    const float* cfold;
++    void* out;
++    float global;
++    int col;
++    int ldo;
++};
++
++__device__ __forceinline__ Nv4Fp8Tile nv4f_tile(const Nv4Fp8Args& a, int t) {
++    int mi = 0;
++#pragma unroll
++    for (int i = 0; i < kNv4Fp8Members - 1; ++i) {
++        mi += (i + 1 < a.members && t >= nv4f_pick(a, i, [](const Nv4Fp8Member& m) { return m.tiles; })) ? 1 : 0;
++    }
++    const int first = mi == 0 ? 0 : nv4f_pick(a, mi - 1, [](const Nv4Fp8Member& m) { return m.tiles; });
++    const int col = (t - first) * 16;
++    const long long tile_bytes = static_cast<long long>(a.k / kNv4Fp8Block) * kNv4Fp8Record;
++    Nv4Fp8Tile r;
++    r.rec = nv4f_pick(a, mi, [](const Nv4Fp8Member& m) { return m.pack; }) + static_cast<long long>(col / 16) * tile_bytes;
++    r.cfold = nv4f_pick(a, mi, [](const Nv4Fp8Member& m) { return m.cfold; }) + col;
++    r.out = nv4f_pick(a, mi, [](const Nv4Fp8Member& m) { return m.out; });
++    r.global = nv4f_pick(a, mi, [](const Nv4Fp8Member& m) { return m.global; });
++    r.col = col;
++    r.ldo = nv4f_pick(a, mi, [](const Nv4Fp8Member& m) { return m.ldo; });
++    return r;
++}
++
++// Load-time per-column power-of-two fold from packed 2304-byte records so 6 * max_s / cfold <= 448.
++__device__ __forceinline__ void nv4_col_fold(const uint8_t* pack, int n, int k, float* c_out) {
++    const int col = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
++    if (col >= n) return;
++    const int t = col >> 4;
++    const int c = col & 15;
++    const int blocks = k / kNv4Fp8Block;
++    float mx = 0.0f;
++    for (int b = 0; b < blocks; ++b) {
++        const uint8_t* sc = pack + (static_cast<long long>(t) * blocks + b) * kNv4Fp8Record + 2048;
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const uint32_t* sw = reinterpret_cast<const uint32_t*>(sc + h * 128 + c * 8);
++#pragma unroll
++            for (int w = 0; w < 2; ++w) {
++                const uint32_t word = sw[w];
++                mx = fmaxf(mx, fmaxf(nv4f_e4m3f(word & 0xffu), nv4f_e4m3f((word >> 8) & 0xffu)));
++                mx = fmaxf(mx, fmaxf(nv4f_e4m3f((word >> 16) & 0xffu), nv4f_e4m3f(word >> 24)));
++            }
++        }
++    }
++    const float need = (6.0f * mx) / 448.0f;
++    float fold = 1.0f;
++    if (need > 0.0f) {
++        int exp = 0;
++        const float mant = frexpf(need, &exp);
++        int p = (mant == 0.5f) ? (exp - 1) : exp;
++        if (p < -12) p = -12;
++        fold = ldexpf(1.0f, p);
++    }
++    c_out[col] = fold;
++}
++
++// Per-row BF16 -> E4M3 quantization: one 256-thread block per row, k even; sc[r] = amax / 448 (1 for zero row).
++__device__ __forceinline__ void nv4_quant_x(const uint16_t* x, int ldx, int k, uint8_t* q, float* sc) {
++    const int r = static_cast<int>(blockIdx.x);
++    const uint16_t* xr = x + static_cast<long long>(r) * ldx;
++    float m = 0.f;
++    for (int i = 2 * static_cast<int>(threadIdx.x); i < k; i += 2 * static_cast<int>(blockDim.x)) {
++        const uint32_t pair = *reinterpret_cast<const uint32_t*>(xr + i);
++        m = fmaxf(m, fabsf(nv4f_bf2f(static_cast<uint16_t>(pair & 0xffffu))));
++        m = fmaxf(m, fabsf(nv4f_bf2f(static_cast<uint16_t>(pair >> 16))));
++    }
++    __shared__ float red[8];
++    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor(m, o));
++    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
++    __syncthreads();
++    m = 0.f;
++    for (int i = 0; i < static_cast<int>(blockDim.x >> 5); ++i) m = fmaxf(m, red[i]);
++    const float s = m > 0.f ? m / 448.f : 1.f;
++    const float inv = 1.f / s;
++    if (threadIdx.x == 0) sc[r] = s;
++    for (int i = 2 * static_cast<int>(threadIdx.x); i < k; i += 2 * static_cast<int>(blockDim.x)) {
++        const uint32_t pair = *reinterpret_cast<const uint32_t*>(xr + i);
++        const float v0 = nv4f_bf2f(static_cast<uint16_t>(pair & 0xffffu)) * inv;
++        const float v1 = nv4f_bf2f(static_cast<uint16_t>(pair >> 16)) * inv;
++        const unsigned p = __builtin_amdgcn_cvt_pk_fp8_f32(v0, v1, 0, false);
++        *reinterpret_cast<uint16_t*>(q + static_cast<long long>(r) * k + i) = static_cast<uint16_t>(p);
++    }
++}
++
++// 128-K double-buffered coalesced A-in-LDS + nontemporal B-in-reg FP8 WMMA for M <= 128.
++// MT = 4 (M <= 64, 16 KiB LDS), MT = 6 (M <= 96, 24 KiB LDS), MT = 8 (M <= 128, 32 KiB LDS); 8 waves/WG.
++template <int MT, bool PAIR>
++__device__ __forceinline__ void nv4_fp8_lds128(const Nv4Fp8Args& a) {
++    constexpr int W = 8;
++    constexpr int BM = MT * 16;
++    constexpr int ROWS_STEP = (W * 32) / 8;  // 32 rows per step
++    static_assert(BM % ROWS_STEP == 0);
++    constexpr int KPER = BM / ROWS_STEP;     // MT=4 -> 2, MT=6 -> 3, MT=8 -> 4
++    constexpr int GROUPS = PAIR ? (W / 2) : W;
++
++    __shared__ __attribute__((aligned(16))) nv4f_u32x2 xs[2][MT * 256];
++
++    const int tid = static_cast<int>(threadIdx.x);
++    const int lane = tid & 31;
++    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
++    const int c16 = lane & 15, h = lane >> 4;
++    const int g = PAIR ? (wave >> 1) : wave;
++    const int part = PAIR ? (wave & 1) : 0;
++
++    const int m_slices = (a.m + BM - 1) / BM;
++    const int by = static_cast<int>(blockIdx.x) % m_slices;
++    const int bx = static_cast<int>(blockIdx.x) / m_slices;
++    const int row0 = by * BM;
++
++    const int blocks = a.k / kNv4Fp8Block;
++    const int t = bx * GROUPS + g;
++    const bool active = t < a.tiles;
++
++    Nv4Fp8Tile tile{};
++    const uint8_t* rec = nullptr;
++    float inv_cfold = 0.0f;
++    if constexpr (PAIR) {
++        const long long tile_bytes = static_cast<long long>(blocks) * kNv4Fp8Record;
++        const int col = (active ? t : 0) * 16 + c16;
++        rec = (part == 1 ? a.mem[1].pack : a.mem[0].pack) + static_cast<long long>(active ? t : 0) * tile_bytes;
++        inv_cfold = active ? (1.0f / (part == 1 ? a.mem[1].cfold : a.mem[0].cfold)[col]) : 0.0f;
++    } else {
++        tile = nv4f_tile(a, active ? t : 0);
++        rec = tile.rec;
++        inv_cfold = active ? (1.0f / tile.cfold[c16]) : 0.0f;
++    }
++
++    // Coalesced X loading: 8 threads/row read 128 bytes/row (half of one 256-K block).
++    const int lrow0 = tid >> 3;
++    const int c8 = tid & 7;
++    const int hh = c8 >> 2;
++    const int ql = (c8 >> 1) & 1;
++    const int gg = c8 & 1;
++    const int j0 = gg * 2, j1 = gg * 2 + 1;
++    const int r16_0 = lrow0 & 15;
++    const int mt0 = lrow0 >> 4;
++    const int dst0_base = ((mt0 * 2 + ql) * 4 + j0) * 32 + hh * 16 + (r16_0 ^ (ql * 4 + j0));
++    const int dst1_base = ((mt0 * 2 + ql) * 4 + j1) * 32 + hh * 16 + (r16_0 ^ (ql * 4 + j1));
++    const int dst_step = (ROWS_STEP >> 4) * 256;
++    const int x_col_byte0 = hh * 128 + (c8 & 3) * 16;
++
++    auto load_store_x = [&](int b, int hq, int buf) {
++        const long long kb = static_cast<long long>(b) * 256 + hq * 64 + x_col_byte0;
++#pragma unroll
++        for (int i = 0; i < KPER; ++i) {
++            const int grow = row0 + lrow0 + i * ROWS_STEP;
++            const nv4f_u32x4 v = (grow < a.m)
++                ? *reinterpret_cast<const nv4f_u32x4*>(a.x + static_cast<long long>(grow) * a.k + kb)
++                : nv4f_u32x4{0, 0, 0, 0};
++            xs[buf][dst0_base + i * dst_step] = nv4f_u32x2{v[0], v[1]};
++            xs[buf][dst1_base + i * dst_step] = nv4f_u32x2{v[2], v[3]};
++        }
++    };
++
++    const nv4f_u32x4* wp = reinterpret_cast<const nv4f_u32x4*>(rec) + lane;
++    const nv4f_u32x2* sp = reinterpret_cast<const nv4f_u32x2*>(rec + 2048) + lane;
++
++    nv4f_f32x8 acc[MT];
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) acc[mt] = nv4f_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
++
++    load_store_x(0, 0, 0);
++    nv4f_u32x4 w_cur[2], w_nxt[2];
++    nv4f_u32x2 sc_cur, sc_nxt;
++    if (active) {
++        sc_cur = __builtin_nontemporal_load(sp);
++        w_cur[0] = __builtin_nontemporal_load(wp + 0 * 32);
++        w_cur[1] = __builtin_nontemporal_load(wp + 1 * 32);
++    }
++    nv4f_lds_sync();
++
++    for (int b = 0; b < blocks; ++b) {
++        if (active) {
++            w_nxt[0] = __builtin_nontemporal_load(wp + b * (kNv4Fp8Record / 16) + 2 * 32);
++            w_nxt[1] = __builtin_nontemporal_load(wp + b * (kNv4Fp8Record / 16) + 3 * 32);
++        }
++        load_store_x(b, 1, 1);
++        if (active) {
++            const uint32_t sw = sc_cur[0];
++#pragma unroll
++            for (int ql_i = 0; ql_i < 2; ++ql_i) {
++                const int sh0 = ql_i * 16;
++                const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
++                const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float sc_j = (j < 2) ? s0 : s1;
++                    const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_fp8(w_cur[ql_i][j], sc_j));
++                    const int slot = h * 16 + (c16 ^ (ql_i * 4 + j));
++#pragma unroll
++                    for (int mt = 0; mt < MT; ++mt) {
++                        const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs[0][((mt * 2 + ql_i) * 4 + j) * 32 + slot]);
++                        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
++                    }
++                }
++            }
++        }
++        nv4f_lds_sync();
++
++        const bool has_next = (b + 1 < blocks);
++        if (has_next) {
++            if (active) {
++                sc_nxt = __builtin_nontemporal_load(sp + (b + 1) * (kNv4Fp8Record / 8));
++                w_cur[0] = __builtin_nontemporal_load(wp + (b + 1) * (kNv4Fp8Record / 16) + 0 * 32);
++                w_cur[1] = __builtin_nontemporal_load(wp + (b + 1) * (kNv4Fp8Record / 16) + 1 * 32);
++            }
++            load_store_x(b + 1, 0, 0);
++        }
++        if (active) {
++            const uint32_t sw = sc_cur[1];
++#pragma unroll
++            for (int ql_i = 0; ql_i < 2; ++ql_i) {
++                const int sh0 = ql_i * 16;
++                const float s0 = nv4f_e4m3f((sw >> sh0) & 0xffu) * inv_cfold;
++                const float s1 = nv4f_e4m3f((sw >> (sh0 + 8)) & 0xffu) * inv_cfold;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float sc_j = (j < 2) ? s0 : s1;
++                    const nv4f_i32x2 bf = __builtin_bit_cast(nv4f_i32x2, nv4f_dq8_fp8(w_nxt[ql_i][j], sc_j));
++                    const int slot = h * 16 + (c16 ^ (ql_i * 4 + j));
++#pragma unroll
++                    for (int mt = 0; mt < MT; ++mt) {
++                        const nv4f_i32x2 xa = __builtin_bit_cast(nv4f_i32x2, xs[1][((mt * 2 + ql_i) * 4 + j) * 32 + slot]);
++                        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(xa, bf, acc[mt]);
++                    }
++                }
++            }
++            if (has_next) sc_cur = sc_nxt;
++        }
++        if (has_next) nv4f_lds_sync();
++    }
++
++    if constexpr (PAIR) {
++        nv4f_lds_sync();
++        nv4f_f32x8* ups = reinterpret_cast<nv4f_f32x8*>(&xs[0][0]);
++        if (part == 1) {
++#pragma unroll
++            for (int mt = 0; mt < MT; ++mt) ups[(g * MT + mt) * 32 + lane] = acc[mt];
++        }
++        nv4f_lds_sync();
++        if (part == 1 || !active) return;
++        const int col = t * 16 + c16;
++        const float cf0 = a.mem[0].cfold[col] * a.mem[0].global;
++        const float cf1 = a.mem[1].cfold[col] * a.mem[1].global;
++        uint16_t* out = static_cast<uint16_t*>(a.mem[0].out);
++        const int ldo = a.mem[0].ldo;
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) {
++            const nv4f_f32x8 u = ups[(g * MT + mt) * 32 + lane];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                const int r = row0 + mt * 16 + h * 8 + i;
++                if (r >= a.m) continue;
++                const float xsc = a.xsc[r];
++                const float gt = acc[mt][i] * xsc * cf0;
++                const float up = u[i] * xsc * cf1;
++                out[static_cast<long long>(r) * ldo + col] = nv4f_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
++            }
++        }
++    } else {
++        if (!active) return;
++        const float fc = tile.cfold[c16] * tile.global;
++        const int col = tile.col + c16;
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                const int r = row0 + mt * 16 + h * 8 + i;
++                if (r >= a.m) continue;
++                const float v = acc[mt][i] * a.xsc[r] * fc;
++                const long long at = static_cast<long long>(r) * tile.ldo + col;
++                if (a.epi == 0) static_cast<float*>(tile.out)[at] = v;
++                else static_cast<uint16_t*>(tile.out)[at] = nv4f_bf16_bits(v);
++            }
++        }
++    }
++}
++
++#endif
++
++}  // namespace rocm
++}  // namespace tf
++
++#include "quant/nvfp4_fp8_dtvb.hpp"
+diff --git a/zig/kernels/hip/quant/nvfp4_fp8_dtvb.hpp b/zig/kernels/hip/quant/nvfp4_fp8_dtvb.hpp
+new file mode 100644
+index 0000000000..361b8f7041
+--- /dev/null
++++ b/zig/kernels/hip/quant/nvfp4_fp8_dtvb.hpp
+@@ -0,0 +1,252 @@
++#pragma once
++
++// 256x128 FP8 DTVB (8x1 waves, TM=2, TN=8, 16 KiB LDS) over 2304-byte records, for M > 128.
++// Included from quant/nvfp4_fp8.hpp after its shared helpers and ABI structs.
++
++namespace tf {
++namespace rocm {
++
++#if TF_DEVICE_WMMA_GFX12
++template <int BAND>
++__device__ __forceinline__ void nv4f_band(int& bx, int& by) {
++    const int cols = static_cast<int>(gridDim.x);
++    const int rows = static_cast<int>(gridDim.y);
++    const int b = static_cast<int>(blockIdx.y) * cols + static_cast<int>(blockIdx.x);
++    const int first = b / (BAND * cols) * BAND;
++    const int in_band = b % (BAND * cols);
++    const int height = min(BAND, rows - first);
++    by = first + in_band % height;
++    bx = in_band / height;
++}
++
++// Per-tile bounds support any N % 32 == 0 (including lm_head N = 202048) and any 1..4 grouped members.
++template <bool PAIR>
++__device__ __forceinline__ void nv4_fp8_dtvb256(const Nv4Fp8Args& a) {
++    constexpr int BM = 256;
++    constexpr int TM = 2;
++    constexpr int TN = 8;
++    constexpr int KS = 64;
++    constexpr int NK = 4;
++    constexpr int RB = 64;
++    constexpr int KK = 16;
++
++    __shared__ __attribute__((aligned(16))) nv4f_u32x2 ws[2][NK * 8 * 32];
++
++    int bx, by;
++    nv4f_band<4>(bx, by);
++    const int m0 = by * BM;
++    const int tid = static_cast<int>(threadIdx.x);
++    const int lane = tid & 31;
++    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
++    const int K = a.k;
++
++    const int c = tid & 127;
++    const int hk = tid >> 7;
++    const uint8_t* wptr = nullptr;
++    int sdelta = 0;
++    float cfold = 0.0f;
++    bool live_w = false;
++    if constexpr (PAIR) {
++        const int is_up = c >= 64 ? 1 : 0;
++        const int c64 = c & 63;
++        const int t_load = bx * 4 + (c64 >> 4);
++        live_w = t_load < a.tiles;
++        const int c_in = c64 & 15;
++        const long long tile_bytes = static_cast<long long>(K / kNv4Fp8Block) * kNv4Fp8Record;
++        const uint8_t* rec = (is_up ? a.mem[1].pack : a.mem[0].pack) + static_cast<long long>(live_w ? t_load : 0) * tile_bytes;
++        wptr = rec + c_in * 16 + hk * 512;
++        sdelta = 2048 - c_in * 8 - hk * 510;
++        cfold = live_w ? (1.0f / (is_up ? a.mem[1].cfold : a.mem[0].cfold)[t_load * 16 + c_in]) : 0.0f;
++    } else {
++        const int t_load = bx * 8 + (c >> 4);
++        live_w = t_load < a.tiles;
++        const Nv4Fp8Tile wt = nv4f_tile(a, live_w ? t_load : 0);
++        const int c_in = c & 15;
++        wptr = wt.rec + c_in * 16 + hk * 512;
++        sdelta = 2048 - c_in * 8 - hk * 510;
++        cfold = live_w ? (1.0f / wt.cfold[c_in]) : 0.0f;
++    }
++    const int w_lds0 = (2 * hk) * 256 + ((c >> 4) * 32) + (c & 15);
++
++    const uint8_t* xrow[TM];
++#pragma unroll
++    for (int i = 0; i < TM; ++i) {
++        const int r = m0 + wave * 32 + 16 * i + (lane & 15);
++        xrow[i] = a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * K + (KK / 2) * (lane >> 4);
++    }
++
++    nv4f_u32x4 rw;
++    uint32_t rs;
++    auto wfetch_rel = [&](int rel) {
++        if (!live_w) {
++            rw = nv4f_u32x4{0, 0, 0, 0};
++            rs = 0;
++            return;
++        }
++        const long long rb = static_cast<long long>(rel >> 2) * kNv4Fp8Record;
++        const int sub = rel & 3;
++        const int wo = (sub == 0) ? 0 : (sub == 1) ? 1024 : (sub == 2) ? 256 : 1280;
++        const int so = (sub == 0) ? 0 : (sub == 1) ? 4 : (sub == 2) ? 128 : 132;
++        rw = *reinterpret_cast<const nv4f_u32x4*>(wptr + rb + wo);
++        rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + so);
++    };
++    auto stash_w = [&](int buf, int idx, unsigned word, float sc) {
++        ws[buf][idx] = nv4f_dq8_fp8(word, sc);
++    };
++
++    nv4f_f32x8 acc[TM][TN];
++#pragma unroll
++    for (int i = 0; i < TM; ++i)
++#pragma unroll
++        for (int j = 0; j < TN; ++j) acc[i][j] = nv4f_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
++
++    const int steps = K / KS;
++    if (steps > 0) {
++        wfetch_rel(0);
++        {
++            const float s0 = nv4f_e4m3f(rs & 0xffu) * cfold;
++            const float s1 = nv4f_e4m3f(rs >> 8) * cfold;
++            stash_w(0, w_lds0, rw[0], s0);
++            stash_w(0, w_lds0 + 16, rw[1], s0);
++            stash_w(0, w_lds0 + 256, rw[2], s1);
++            stash_w(0, w_lds0 + 272, rw[3], s1);
++        }
++        nv4f_lds_sync();
++        if (1 < steps) wfetch_rel(1);
++
++        nv4f_i32x2 rx[TM];
++        auto xload_rel = [&](int byte_off) {
++#pragma unroll
++            for (int i = 0; i < TM; ++i) rx[i] = *reinterpret_cast<const nv4f_i32x2*>(xrow[i] + byte_off);
++        };
++        xload_rel(0);
++
++        auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
++            float s0 = 0.f, s1 = 0.f;
++#pragma unroll
++            for (int kk = 0; kk < NK; ++kk) {
++                if (kk == 1 && has_next) {
++                    s0 = nv4f_e4m3f(rs & 0xffu) * cfold;
++                    s1 = nv4f_e4m3f(rs >> 8) * cfold;
++                }
++                nv4f_i32x2 bv[2];
++#pragma unroll
++                for (int jb = 0; jb < TN; jb += 2) {
++                    bv[0] = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * 256 + jb * 32 + lane]);
++                    bv[1] = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * 256 + (jb + 1) * 32 + lane]);
++                    if (jb == 0 && has_next) {
++                        if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
++                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
++                    } else if (jb == 2 && has_next) {
++                        if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
++                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
++                    }
++#pragma unroll
++                    for (int i = 0; i < TM; ++i) {
++                        acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[i], bv[0], acc[i][jb]);
++                        acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[i], bv[1], acc[i][jb + 1]);
++                    }
++                }
++                if (kk + 1 < NK) xload_rel(rel * RB + (kk + 1) * KK);
++                else if (has_next) xload_rel((rel + 1) * RB);
++                if (kk == 2 && has_w2) wfetch_rel(rel + 2);
++            }
++            if (has_next) nv4f_lds_sync();
++        };
++
++        int s = 0;
++        for (; s + 4 <= steps - 2; s += 4) {
++            run_step(0, 0, true, true);
++            run_step(1, 1, true, true);
++            run_step(2, 0, true, true);
++            run_step(3, 1, true, true);
++#pragma unroll
++            for (int i = 0; i < TM; ++i) xrow[i] += 4 * RB;
++            wptr += kNv4Fp8Record;
++        }
++#pragma nounroll
++        for (int t = 0; s + t < steps; ++t) {
++            const int buf = (s + t) & 1;
++            const bool hn = (s + t + 1 < steps);
++            const bool hw2 = (s + t + 2 < steps);
++            float s0 = 0.f, s1 = 0.f;
++            if (hn) {
++                s0 = nv4f_e4m3f(rs & 0xffu) * cfold;
++                s1 = nv4f_e4m3f(rs >> 8) * cfold;
++            }
++            for (int kk = 0; kk < NK; ++kk) {
++                for (int jb = 0; jb < TN; jb += 2) {
++                    const nv4f_i32x2 b0 = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * 256 + jb * 32 + lane]);
++                    const nv4f_i32x2 b1 = __builtin_bit_cast(nv4f_i32x2, ws[buf][kk * 256 + (jb + 1) * 32 + lane]);
++#pragma unroll
++                    for (int i = 0; i < TM; ++i) {
++                        acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[i], b0, acc[i][jb]);
++                        acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[i], b1, acc[i][jb + 1]);
++                    }
++                }
++                if (kk + 1 < NK) xload_rel(t * RB + (kk + 1) * KK);
++                else if (hn) xload_rel((t + 1) * RB);
++            }
++            if (hn) {
++                stash_w(buf ^ 1, w_lds0, rw[0], s0);
++                stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
++                stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
++                stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
++                if (hw2) wfetch_rel(t + 2);
++                nv4f_lds_sync();
++            }
++        }
++    }
++
++    const int rbase = m0 + wave * 32 + 8 * (lane >> 4);
++    const int c16 = lane & 15;
++    if constexpr (PAIR) {
++        uint16_t* out = static_cast<uint16_t*>(a.mem[0].out);
++        const int ldo = a.mem[0].ldo;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int t_out = bx * 4 + j;
++            if (t_out >= a.tiles) break;
++            const int f = t_out * 16 + c16;
++            const float fg = a.mem[0].global * a.mem[0].cfold[f];
++            const float fu = a.mem[1].global * a.mem[1].cfold[f];
++#pragma unroll
++            for (int i = 0; i < TM; ++i) {
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const int row = rbase + 16 * i + e;
++                    if (row >= a.m) continue;
++                    const float xr = a.xsc[row];
++                    const float gt = acc[i][j][e] * fg * xr;
++                    const float up = acc[i][j + 4][e] * fu * xr;
++                    out[static_cast<long long>(row) * ldo + f] = nv4f_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
++                }
++            }
++        }
++    } else {
++#pragma unroll
++        for (int j = 0; j < TN; ++j) {
++            const int t_out = bx * 8 + j;
++            if (t_out >= a.tiles) break;
++            const Nv4Fp8Tile ot = nv4f_tile(a, t_out);
++            const int col = ot.col + c16;
++            const float fc = ot.global * ot.cfold[c16];
++#pragma unroll
++            for (int i = 0; i < TM; ++i) {
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const int row = rbase + 16 * i + e;
++                    if (row >= a.m) continue;
++                    const float v = acc[i][j][e] * fc * a.xsc[row];
++                    const long long at = static_cast<long long>(row) * ot.ldo + col;
++                    if (a.epi == 0) static_cast<float*>(ot.out)[at] = v;
++                    else static_cast<uint16_t*>(ot.out)[at] = nv4f_bf16_bits(v);
++                }
++            }
++        }
++    }
++}
++#endif
++
++}  // namespace rocm
++}  // namespace tf
+diff --git a/zig/kernels/hip/quant/nvfp4_wmma.hpp b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+index 2639d0f926..10717320ff 100644
+--- a/zig/kernels/hip/quant/nvfp4_wmma.hpp
++++ b/zig/kernels/hip/quant/nvfp4_wmma.hpp
+@@ -395,6 +395,12 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4
+ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32_pair(tf::rocm::Nv4Wmma a) {
+     tf::rocm::nv4_wmma_lds<2, 2>(a);
+ }
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r48(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<3, 1>(a);
++}
++extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r64(tf::rocm::Nv4Wmma a) {
++    tf::rocm::nv4_wmma_lds<4, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 1>(a);
++}
+ 
+ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32, 2) tf_nv4_d64(tf::rocm::Nv4Wmma a) {
+     tf::rocm::nv4_wmma_dtvb<1, false>(a);
+diff --git a/zig/src/core/quant/nvfp4.zig b/zig/src/core/quant/nvfp4.zig
+index 3d754ea4f3..0a6319bf1e 100644
+--- a/zig/src/core/quant/nvfp4.zig
++++ b/zig/src/core/quant/nvfp4.zig
+@@ -136,6 +136,8 @@ pub const Matrix = struct {
+     experts: u32 = 0,
+     /// The same bytes repacked as HIP gfx12 WMMA records (hip.nvfp4_wmma); when set, codes and scale are unused.
+     records: u64 = 0,
++    /// Optional per-column power-of-two scale folds (`n` f32s) enabling W4A8 FP8 WMMA past 32 rows (hip.nvfp4_fp8).
++    col_fold: u64 = 0,
+ };
+ 
+ pub const View = struct { n: u32, k: u32, matrix: Matrix };
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index 62ba0ceca1..b0719165c8 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -72,9 +72,18 @@ pub const Taps = struct {
+         var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{embed_key});
+         defer ck.close();
+         t.embed = try widened(&up, &ck, embed_key, e.w.embed.codes);
+-        // the head is the engine's own WMMA records, read in place
++        // the head is the engine's own WMMA records, read in place (with FP8 column folds for drafter-only W4A8)
+         const h = e.w.head;
+-        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack } };
++        var head_fold: u64 = 0;
++        if (e.launcher.nvfp4_fp8.wmma12 and hip.nvfp4_fp8.fits(h.n, h.k)) {
++            var cf = try hip.DeviceBuffer.alloc(&e.driver, h.n * @sizeOf(f32));
++            errdefer cf.free();
++            try e.launcher.nvfp4_fp8.colFold(&e.driver, h.pack, h.n, h.k, cf.base(), e.stream.handle);
++            try e.stream.synchronize();
++            try t.buffers.append(gpa, cf);
++            head_fold = cf.base();
++        }
++        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack, .col_fold = head_fold } };
+         t.rings = try gpa.alloc(hip.DeviceBuffer, e.streams());
+         var made: usize = 0;
+         errdefer {
+diff --git a/zig/src/hip/kernel_tests/nvfp4.zig b/zig/src/hip/kernel_tests/nvfp4.zig
+index f413337b90..58972d290e 100644
+--- a/zig/src/hip/kernel_tests/nvfp4.zig
++++ b/zig/src/hip/kernel_tests/nvfp4.zig
+@@ -162,3 +162,282 @@ test "NVFP4: a row's bits are the same alone and in a round of seventeen" {
+     defer gpa.free(round);
+     try std.testing.expectEqualSlices(f32, alone, round[0..p.n]);
+ }
++
++const DeviceBuffer = @import("../memory.zig").DeviceBuffer;
++const wmma = @import("../launches/nvfp4_wmma.zig");
++const fp8 = @import("../launches/nvfp4_fp8.zig");
++
++fn packProj(t: *Rig, p: Proj) !struct { pack: DeviceBuffer, cfold: DeviceBuffer } {
++    var codes = try t.upload(p.codes);
++    defer codes.free();
++    var scales = try t.upload(p.scales);
++    defer scales.free();
++    var pack = try t.alloc(wmma.packBytes(p.n, p.k));
++    errdefer pack.free();
++    try t.on.nvfp4_wmma.pack(&t.r, at(codes), at(scales), at(pack), p.n, p.k, t.stream.handle);
++    var cfold = try t.alloc(p.n * @sizeOf(f32));
++    errdefer cfold.free();
++    try t.on.nvfp4_fp8.colFold(&t.r, at(pack), p.n, p.k, at(cfold), t.stream.handle);
++    try t.stream.synchronize();
++    return .{ .pack = pack, .cfold = cfold };
++}
++
++fn relRmsBf16(ref: []const u16, got: []const u16) !f64 {
++    try std.testing.expectEqual(ref.len, got.len);
++    var num: f64 = 0;
++    var den: f64 = 0;
++    for (ref, got) |r, g| {
++        const rv = rig.bf16Value(r);
++        const gv = rig.bf16Value(g);
++        try std.testing.expect(std.math.isFinite(gv));
++        const d = gv - rv;
++        num += d * d;
++        den += rv * rv;
++    }
++    return @sqrt(num / (den + 1e-30));
++}
++
++fn relRmsF32(ref: []const f32, got: []const f32) !f64 {
++    try std.testing.expectEqual(ref.len, got.len);
++    var num: f64 = 0;
++    var den: f64 = 0;
++    for (ref, got) |r, g| {
++        try std.testing.expect(std.math.isFinite(g));
++        const d = @as(f64, g) - @as(f64, r);
++        num += d * d;
++        den += @as(f64, r) * @as(f64, r);
++    }
++    return @sqrt(num / (den + 1e-30));
++}
++
++test "NVFP4 WMMA: r48 and r64 match r16 bit-for-bit across f32, bf16, grouped and swiglu" {
++    const t = try Rig.open(1 << 16);
++    defer t.close();
++    if (!t.on.nvfp4_wmma.wmma12) return;
++    var rng: rig.Rng = .{ .state = 0x7711A3 };
++    const k: usize = 512;
++    const p0 = try Proj.init(gpa, &rng, 192, k, 0.35);
++    defer p0.deinit();
++    const p1 = try Proj.init(gpa, &rng, 192, k, 0.25);
++    defer p1.deinit();
++    const p2 = try Proj.init(gpa, &rng, 96, k, 0.45);
++    defer p2.deinit();
++
++    var w0 = try packProj(t, p0);
++    defer {
++        w0.pack.free();
++        w0.cfold.free();
++    }
++    var w1 = try packProj(t, p1);
++    defer {
++        w1.pack.free();
++        w1.cfold.free();
++    }
++    var w2 = try packProj(t, p2);
++    defer {
++        w2.pack.free();
++        w2.cfold.free();
++    }
++
++    for ([_]usize{ 48, 64 }) |m| {
++        const hx = try draw(gpa, t, &rng, m, k);
++        defer gpa.free(hx);
++        var dx = try t.upload(hx);
++        defer dx.free();
++
++        // Single f32: compare full launch (r48/r64) against 16-row chunks (r16)
++        var out_full = try t.alloc(m * p0.n * 4);
++        defer out_full.free();
++        var out_ref = try t.alloc(m * p0.n * 4);
++        defer out_ref.free();
++        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{.{ .pack = at(w0.pack), .out = at(out_full), .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
++        var r0: usize = 0;
++        while (r0 < m) : (r0 += 16) {
++            try t.on.nvfp4_wmma.go(&t.r, at(dx) + r0 * k * 2, k, 16, k, &.{.{ .pack = at(w0.pack), .out = at(out_ref) + r0 * p0.n * 4, .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
++        }
++        try t.stream.synchronize();
++        const got_f32 = try rig.download(u32, out_full);
++        defer gpa.free(got_f32);
++        const ref_f32 = try rig.download(u32, out_ref);
++        defer gpa.free(ref_f32);
++        try std.testing.expectEqualSlices(u32, ref_f32, got_f32);
++
++        // Grouped bf16 (p0=192, p2=96) vs separate r16 chunks
++        var g0 = try t.alloc(m * p0.n * 2);
++        defer g0.free();
++        var g2 = try t.alloc(m * p2.n * 2);
++        defer g2.free();
++        var r0_buf = try t.alloc(m * p0.n * 2);
++        defer r0_buf.free();
++        var r2_buf = try t.alloc(m * p2.n * 2);
++        defer r2_buf.free();
++        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{
++            .{ .pack = at(w0.pack), .out = at(g0), .global = p0.global, .n = p0.n, .ldo = p0.n },
++            .{ .pack = at(w2.pack), .out = at(g2), .global = p2.global, .n = p2.n, .ldo = p2.n },
++        }, .bf16, t.stream.handle);
++        r0 = 0;
++        while (r0 < m) : (r0 += 16) {
++            try t.on.nvfp4_wmma.go(&t.r, at(dx) + r0 * k * 2, k, 16, k, &.{.{ .pack = at(w0.pack), .out = at(r0_buf) + r0 * p0.n * 2, .global = p0.global, .n = p0.n, .ldo = p0.n }}, .bf16, t.stream.handle);
++            try t.on.nvfp4_wmma.go(&t.r, at(dx) + r0 * k * 2, k, 16, k, &.{.{ .pack = at(w2.pack), .out = at(r2_buf) + r0 * p2.n * 2, .global = p2.global, .n = p2.n, .ldo = p2.n }}, .bf16, t.stream.handle);
++        }
++        try t.stream.synchronize();
++        const got_g0 = try rig.download(u16, g0);
++        defer gpa.free(got_g0);
++        const ref_g0 = try rig.download(u16, r0_buf);
++        defer gpa.free(ref_g0);
++        try std.testing.expectEqualSlices(u16, ref_g0, got_g0);
++        const got_g2 = try rig.download(u16, g2);
++        defer gpa.free(got_g2);
++        const ref_g2 = try rig.download(u16, r2_buf);
++        defer gpa.free(ref_g2);
++        try std.testing.expectEqualSlices(u16, ref_g2, got_g2);
++
++        // SwiGLU (p0, p1) vs r16 SwiGLU chunks
++        var sw_full = try t.alloc(m * p0.n * 2);
++        defer sw_full.free();
++        var sw_ref = try t.alloc(m * p0.n * 2);
++        defer sw_ref.free();
++        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{
++            .{ .pack = at(w0.pack), .out = at(sw_full), .global = p0.global, .n = p0.n, .ldo = p0.n },
++            .{ .pack = at(w1.pack), .out = at(sw_full), .global = p1.global, .n = p1.n, .ldo = p1.n },
++        }, .swiglu, t.stream.handle);
++        r0 = 0;
++        while (r0 < m) : (r0 += 16) {
++            try t.on.nvfp4_wmma.go(&t.r, at(dx) + r0 * k * 2, k, 16, k, &.{
++                .{ .pack = at(w0.pack), .out = at(sw_ref) + r0 * p0.n * 2, .global = p0.global, .n = p0.n, .ldo = p0.n },
++                .{ .pack = at(w1.pack), .out = at(sw_ref) + r0 * p0.n * 2, .global = p1.global, .n = p1.n, .ldo = p1.n },
++            }, .swiglu, t.stream.handle);
++        }
++        try t.stream.synchronize();
++        const got_sw = try rig.download(u16, sw_full);
++        defer gpa.free(got_sw);
++        const ref_sw = try rig.download(u16, sw_ref);
++        defer gpa.free(ref_sw);
++        try std.testing.expectEqualSlices(u16, ref_sw, got_sw);
++    }
++}
++
++test "NVFP4 FP8 WMMA: f64, f96, f128 and f256 match exact BF16 across single, grouped, swiglu and partial 128-col tails" {
++    const t = try Rig.open(1 << 16);
++    defer t.close();
++    if (!t.on.nvfp4_fp8.wmma12) return;
++    var rng: rig.Rng = .{ .state = 0x9B3C41 };
++    const k: usize = 1024;
++    // N=192 exercises N % 128 == 64 (same trailing half-block as lm_head); 96+160 crosses a 128-col block.
++    const p0 = try Proj.init(gpa, &rng, 192, k, 0.08);
++    defer p0.deinit();
++    const p1 = try Proj.init(gpa, &rng, 192, k, 0.07);
++    defer p1.deinit();
++    const p2 = try Proj.init(gpa, &rng, 96, k, 0.09);
++    defer p2.deinit();
++    const p3 = try Proj.init(gpa, &rng, 160, k, 0.06);
++    defer p3.deinit();
++
++    var w0 = try packProj(t, p0);
++    defer {
++        w0.pack.free();
++        w0.cfold.free();
++    }
++    var w1 = try packProj(t, p1);
++    defer {
++        w1.pack.free();
++        w1.cfold.free();
++    }
++    var w2 = try packProj(t, p2);
++    defer {
++        w2.pack.free();
++        w2.cfold.free();
++    }
++    var w3 = try packProj(t, p3);
++    defer {
++        w3.pack.free();
++        w3.cfold.free();
++    }
++
++    // Verify column folds are finite positive powers of two
++    const hcf = try rig.download(f32, w0.cfold);
++    defer gpa.free(hcf);
++    for (hcf) |v| {
++        try std.testing.expect(std.math.isFinite(v) and v > 0);
++        const bits: u32 = @bitCast(v);
++        try std.testing.expectEqual(@as(u32, 0), bits & 0x007fffff);
++    }
++
++    for ([_]usize{ 48, 64, 96, 128, 240, 272 }) |m| {
++        const hx = try draw(gpa, t, &rng, m, k);
++        defer gpa.free(hx);
++        var dx = try t.upload(hx);
++        defer dx.free();
++        var dxq = try t.alloc(m * k);
++        defer dxq.free();
++        var dxsc = try t.alloc(m * @sizeOf(f32));
++        defer dxsc.free();
++        try t.on.nvfp4_fp8.quantX(&t.r, at(dx), k, m, k, at(dxq), at(dxsc), t.stream.handle);
++
++        // Single f32 on N=192 (partial 128-col tail)
++        var ref_f32_b = try t.alloc(m * p0.n * 4);
++        defer ref_f32_b.free();
++        var got_f32_b = try t.alloc(m * p0.n * 4);
++        defer got_f32_b.free();
++        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{.{ .pack = at(w0.pack), .out = at(ref_f32_b), .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
++        try t.on.nvfp4_fp8.go(&t.r, at(dxq), at(dxsc), m, k, &.{.{ .pack = at(w0.pack), .cfold = at(w0.cfold), .out = at(got_f32_b), .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
++        try t.stream.synchronize();
++        const rf32 = try rig.download(f32, ref_f32_b);
++        defer gpa.free(rf32);
++        const gf32 = try rig.download(f32, got_f32_b);
++        defer gpa.free(gf32);
++        const err_f32 = try relRmsF32(rf32, gf32);
++        try std.testing.expect(err_f32 < 0.05);
++
++        // Grouped bf16 (p2=96 + p3=160)
++        var r2 = try t.alloc(m * p2.n * 2);
++        defer r2.free();
++        var r3 = try t.alloc(m * p3.n * 2);
++        defer r3.free();
++        var g2 = try t.alloc(m * p2.n * 2);
++        defer g2.free();
++        var g3 = try t.alloc(m * p3.n * 2);
++        defer g3.free();
++        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{
++            .{ .pack = at(w2.pack), .out = at(r2), .global = p2.global, .n = p2.n, .ldo = p2.n },
++            .{ .pack = at(w3.pack), .out = at(r3), .global = p3.global, .n = p3.n, .ldo = p3.n },
++        }, .bf16, t.stream.handle);
++        try t.on.nvfp4_fp8.go(&t.r, at(dxq), at(dxsc), m, k, &.{
++            .{ .pack = at(w2.pack), .cfold = at(w2.cfold), .out = at(g2), .global = p2.global, .n = p2.n, .ldo = p2.n },
++            .{ .pack = at(w3.pack), .cfold = at(w3.cfold), .out = at(g3), .global = p3.global, .n = p3.n, .ldo = p3.n },
++        }, .bf16, t.stream.handle);
++        try t.stream.synchronize();
++        const hr2 = try rig.download(u16, r2);
++        defer gpa.free(hr2);
++        const hg2 = try rig.download(u16, g2);
++        defer gpa.free(hg2);
++        const hr3 = try rig.download(u16, r3);
++        defer gpa.free(hr3);
++        const hg3 = try rig.download(u16, g3);
++        defer gpa.free(hg3);
++        try std.testing.expect((try relRmsBf16(hr2, hg2)) < 0.05);
++        try std.testing.expect((try relRmsBf16(hr3, hg3)) < 0.05);
++
++        // SwiGLU (p0=192, p1=192)
++        var rsw = try t.alloc(m * p0.n * 2);
++        defer rsw.free();
++        var gsw = try t.alloc(m * p0.n * 2);
++        defer gsw.free();
++        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{
++            .{ .pack = at(w0.pack), .out = at(rsw), .global = p0.global, .n = p0.n, .ldo = p0.n },
++            .{ .pack = at(w1.pack), .out = at(rsw), .global = p1.global, .n = p1.n, .ldo = p1.n },
++        }, .swiglu, t.stream.handle);
++        try t.on.nvfp4_fp8.go(&t.r, at(dxq), at(dxsc), m, k, &.{
++            .{ .pack = at(w0.pack), .cfold = at(w0.cfold), .out = at(gsw), .global = p0.global, .n = p0.n, .ldo = p0.n },
++            .{ .pack = at(w1.pack), .cfold = at(w1.cfold), .out = at(gsw), .global = p1.global, .n = p1.n, .ldo = p1.n },
++        }, .swiglu, t.stream.handle);
++        try t.stream.synchronize();
++        const hrsw = try rig.download(u16, rsw);
++        defer gpa.free(hrsw);
++        const hgsw = try rig.download(u16, gsw);
++        defer gpa.free(hgsw);
++        const err_sw = try relRmsBf16(hrsw, hgsw);
++        try std.testing.expect(err_sw < 0.08);
++        std.debug.print("nvfp4_fp8 M={d}: f32 rel_rms={d:.4}, swiglu rel_rms={d:.4}\n", .{ m, err_f32, err_sw });
++    }
++}
+diff --git a/zig/src/hip/kernels.zig b/zig/src/hip/kernels.zig
+index 490c40f397..36f45a6246 100644
+--- a/zig/src/hip/kernels.zig
++++ b/zig/src/hip/kernels.zig
+@@ -32,6 +32,7 @@ pub const Group = enum {
+     inkling2_norms,
+     dsv41_route,
+     affine_pair,
++    nvfp4_fp8,
+     muse_glimmer,
+     muse_glimmer_vision,
+     mg_attention,
+diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
+index c7d97b11bb..af6e702ab1 100644
+--- a/zig/src/hip/launches.zig
++++ b/zig/src/hip/launches.zig
+@@ -12,6 +12,7 @@ const affine = @import("launches/affine.zig");
+ const tuning = @import("tuning/tuning.zig");
+ const nvfp4 = @import("launches/nvfp4.zig");
+ const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
++const nvfp4_fp8 = @import("launches/nvfp4_fp8.zig");
+ const fp8 = @import("launches/fp8.zig");
+ pub const dense = @import("launches/dense.zig");
+ pub const item = @import("launches/matrix_item.zig");
+@@ -127,6 +128,8 @@ pub const Launcher = struct {
+     nvfp4: nvfp4.Kernels,
+     /// ModelOpt NVFP4 W4A16 decode and verify rows on gfx12 WMMA, over load-time records.
+     nvfp4_wmma: nvfp4_wmma.Kernels,
++    /// ModelOpt NVFP4 W4A8 FP8 WMMA over load-time records and per-column scale folds (gfx12).
++    nvfp4_fp8: nvfp4_fp8.Kernels,
+     /// ModelOpt FP8: the same product, E4M3 codes decoded in flight and one scale a projection.
+     fp8: fp8.Kernels,
+     /// Flash Next's kernels: its residual streams, n-gram rows, indexer and sparse attention.
+@@ -421,6 +424,7 @@ pub const Launcher = struct {
+         l.dense.dot2_shapes = tuning.denseDot2Shapes(kernels.arch);
+         l.nvfp4 = try nvfp4.Kernels.load(tiles);
+         l.nvfp4_wmma = try nvfp4_wmma.Kernels.load(tiles, chip.matrix == .wmma12);
++        l.nvfp4_fp8 = try nvfp4_fp8.Kernels.load(l.mods[@backingInt(kernels.Group.nvfp4_fp8)], chip.matrix == .wmma12);
+         l.fp8 = try fp8.Kernels.load(tiles);
+         try l.affine.fillByteLut(r, dot2);
+         const fnx_mod = l.mods[@backingInt(kernels.Group.flashnext)];
+diff --git a/zig/src/hip/launches/nvfp4_fp8.zig b/zig/src/hip/launches/nvfp4_fp8.zig
+new file mode 100644
+index 0000000000..a19aa7fe1f
+--- /dev/null
++++ b/zig/src/hip/launches/nvfp4_fp8.zig
+@@ -0,0 +1,210 @@
++//! ModelOpt NVFP4 W4A8 FP8 WMMA on gfx12 over load-time records (quant/nvfp4_fp8.hpp).
++
++const std = @import("std");
++const abi = @import("../abi.zig");
++const runtime = @import("../runtime.zig");
++const hl = @import("../launch.zig");
++const Module = @import("../module.zig").Module;
++const Function = @import("../module.zig").Function;
++const util = @import("util.zig");
++const wmma = @import("nvfp4_wmma.zig");
++
++const Error = runtime.Error;
++
++pub const block = wmma.block;
++pub const most_parts = wmma.most_parts;
++pub const Epi = wmma.Epi;
++pub const fits = wmma.fits;
++
++/// quant/nvfp4_fp8.hpp's Nv4Fp8Member.
++pub const Member = extern struct {
++    pack: u64,
++    cfold: u64,
++    out: u64,
++    global: f32,
++    n: c_int,
++    ldo: c_int,
++    tiles: c_int,
++};
++
++/// quant/nvfp4_fp8.hpp's Nv4Fp8Args.
++pub const Args = extern struct {
++    x: u64,
++    xsc: u64,
++    m: c_int,
++    k: c_int,
++    members: c_int,
++    epi: c_int,
++    tiles: c_int,
++    pad: c_int = 0,
++    mem: [most_parts]Member,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Member) == 40);
++    std.debug.assert(@sizeOf(Args) == 200);
++}
++
++/// One projection of an FP8 launch: its records, column folds, out (m, ldo), global scale and columns.
++pub const Part = struct {
++    pack: u64,
++    cfold: u64,
++    out: u64,
++    global: f32,
++    n: usize,
++    ldo: usize,
++};
++
++pub const Kind = enum { f64, f64_pair, f96, f96_pair, f128, f128_pair, f256, f256_pair };
++
++/// Picks the 128-K A-in-LDS tile through 128 rows and the 256x128 DTVB tile above 128 rows.
++pub fn choose(m: usize, epi: Epi) Kind {
++    const pair = epi == .swiglu;
++    if (m <= 64) return if (pair) .f64_pair else .f64;
++    if (m <= 96) return if (pair) .f96_pair else .f96;
++    if (m <= 128) return if (pair) .f128_pair else .f128;
++    return if (pair) .f256_pair else .f256;
++}
++
++pub const Kernels = struct {
++    fns: std.EnumArray(Kind, Function),
++    col_fold_fn: Function,
++    quant_x_fn: Function,
++    /// Only gfx12 builds carry the FP8 WMMA bodies; elsewhere every launch is refused.
++    wmma12: bool,
++
++    /// `mod` is quant/nvfp4_fp8.hip's module.
++    pub fn load(mod: Module, wmma12: bool) Error!Kernels {
++        return .{
++            .fns = .init(.{
++                .f64 = try mod.function("tf_nv4_f64"),
++                .f64_pair = try mod.function("tf_nv4_f64_pair"),
++                .f96 = try mod.function("tf_nv4_f96"),
++                .f96_pair = try mod.function("tf_nv4_f96_pair"),
++                .f128 = try mod.function("tf_nv4_f128"),
++                .f128_pair = try mod.function("tf_nv4_f128_pair"),
++                .f256 = try mod.function("tf_nv4_f256"),
++                .f256_pair = try mod.function("tf_nv4_f256_pair"),
++            }),
++            .col_fold_fn = try mod.function("tf_nv4_col_fold"),
++            .quant_x_fn = try mod.function("tf_nv4_quant_x"),
++            .wmma12 = wmma12,
++        };
++    }
++
++    /// Computes per-column power-of-two scale folds into `cfold` (`n * 4` bytes) from packed 2304-byte records.
++    pub fn colFold(k: *const Kernels, r: *const runtime.Runtime, pack: u64, n: usize, kdim: usize, cfold: u64, s: abi.Stream) Error!void {
++        if (!k.wmma12 or !fits(n, kdim) or n > std.math.maxInt(c_int)) return error.Invalid;
++        if (pack % 16 != 0 or cfold % 4 != 0) return error.Invalid;
++        var la: hl.Args = .{};
++        try la.add(pack);
++        try la.add(@as(c_int, @intCast(n)));
++        try la.add(@as(c_int, @intCast(kdim)));
++        try la.add(cfold);
++        try go_(r, k.col_fold_fn, .{ .x = ceilDiv(@intCast(n), 256) }, .{ .x = 256 }, s, &la);
++    }
++
++    /// Quantizes BF16 `x` (m, ldx) into tightly packed E4M3 `q` (m, kdim) and f32 row scales `sc` (m).
++    pub fn quantX(k: *const Kernels, r: *const runtime.Runtime, x: u64, ldx: usize, m: usize, kdim: usize, q: u64, sc: u64, s: abi.Stream) Error!void {
++        if (!k.wmma12 or m == 0 or m > std.math.maxInt(c_int) or kdim == 0 or kdim % 2 != 0 or ldx < kdim or ldx % 2 != 0) return error.Invalid;
++        if (x % 4 != 0 or q % 16 != 0 or sc % 4 != 0) return error.Invalid;
++        var la: hl.Args = .{};
++        try la.add(x);
++        try la.add(@as(c_int, @intCast(ldx)));
++        try la.add(@as(c_int, @intCast(kdim)));
++        try la.add(q);
++        try la.add(sc);
++        try go_(r, k.quant_x_fn, .{ .x = @intCast(m) }, .{ .x = 256 }, s, &la);
++    }
++
++    /// FP8 WMMA product over quantized E4M3 `x` (m, kdim) and packed NVFP4 records with column folds.
++    pub fn go(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
++        if (!k.wmma12) return error.Invalid;
++        const a = try args(x, xsc, m, kdim, parts, epi);
++        const tiles: u32 = @intCast(a.tiles);
++        const kind = choose(m, epi);
++        var la: hl.Args = .{};
++        try la.add(a);
++        const g: hl.Dim3 = switch (kind) {
++            .f64 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 64) },
++            .f64_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 64) },
++            .f96 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 96) },
++            .f96_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 96) },
++            .f128 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 128) },
++            .f128_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 128) },
++            .f256 => .{ .x = ceilDiv(tiles, 8), .y = ceilDiv(@intCast(m), 256) },
++            .f256_pair => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
++        };
++        try go_(r, k.fns.get(kind), g, .{ .x = 256 }, s, &la);
++    }
++
++    fn go_(r: *const runtime.Runtime, f: Function, grid: hl.Dim3, blk: hl.Dim3, s: abi.Stream, a: *hl.Args) Error!void {
++        if (s == util.counting) return;
++        try hl.launch(f, .{ .grid = grid, .block = blk }, .{ .r = r, .handle = s }, a);
++    }
++};
++
++pub fn args(x: u64, xsc: u64, m: usize, kdim: usize, parts: []const Part, epi: Epi) Error!Args {
++    if (m == 0 or m > std.math.maxInt(c_int) or parts.len == 0 or parts.len > most_parts or x % 16 != 0 or xsc % 4 != 0) return error.Invalid;
++    if (epi == .swiglu and (parts.len != 2 or parts[0].n != parts[1].n)) return error.Invalid;
++    var a: Args = .{
++        .x = x,
++        .xsc = xsc,
++        .m = @intCast(m),
++        .k = @intCast(kdim),
++        .members = @intCast(parts.len),
++        .epi = @backingInt(epi),
++        .tiles = 0,
++        .mem = undefined,
++    };
++    for (&a.mem) |*mem| mem.* = .{ .pack = 0, .cfold = 0, .out = 0, .global = 0, .n = 0, .ldo = 0, .tiles = 0 };
++    var total: usize = 0;
++    for (parts, 0..) |p, i| {
++        if (!fits(p.n, kdim) or p.ldo < p.n or p.pack % 16 != 0 or p.cfold == 0 or p.cfold % 4 != 0) return error.Invalid;
++        if (!(epi == .swiglu and i == 1)) total += p.n / 16;
++        a.mem[i] = .{
++            .pack = p.pack,
++            .cfold = p.cfold,
++            .out = p.out,
++            .global = p.global,
++            .n = @intCast(p.n),
++            .ldo = @intCast(p.ldo),
++            .tiles = @intCast(total),
++        };
++    }
++    a.tiles = @intCast(total);
++    return a;
++}
++
++fn ceilDiv(a: u32, b: u32) u32 {
++    return (a + b - 1) / b;
++}
++
++test "nvfp4_fp8 ABI matches quant/nvfp4_fp8.hpp" {
++    try std.testing.expectEqual(@as(usize, 40), @sizeOf(Member));
++    try std.testing.expectEqual(@as(usize, 200), @sizeOf(Args));
++    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Args, "m"));
++    try std.testing.expectEqual(@as(usize, 40), @offsetOf(Args, "mem"));
++}
++
++test "nvfp4_fp8 chooses 128-K A-in-LDS through 128 rows and 256x128 DTVB past 128" {
++    try std.testing.expectEqual(Kind.f64, choose(48, .bf16));
++    try std.testing.expectEqual(Kind.f64_pair, choose(64, .swiglu));
++    try std.testing.expectEqual(Kind.f96, choose(96, .f32));
++    try std.testing.expectEqual(Kind.f96_pair, choose(80, .swiglu));
++    try std.testing.expectEqual(Kind.f128, choose(128, .bf16));
++    try std.testing.expectEqual(Kind.f128_pair, choose(112, .swiglu));
++    try std.testing.expectEqual(Kind.f256, choose(240, .bf16));
++    try std.testing.expectEqual(Kind.f256_pair, choose(256, .swiglu));
++}
++
++test "nvfp4_fp8 refuses missing column folds and invalid shapes" {
++    const p: Part = .{ .pack = 64, .cfold = 64, .out = 64, .global = 1, .n = 202048, .ldo = 202048 };
++    const ok = try args(64, 64, 240, 6656, &.{p}, .bf16);
++    try std.testing.expectEqual(@as(c_int, 202048 / 16), ok.tiles);
++    var no_cf = p;
++    no_cf.cfold = 0;
++    try std.testing.expectError(error.Invalid, args(64, 64, 64, 6656, &.{no_cf}, .bf16));
++    try std.testing.expectError(error.Invalid, args(64, 64, 0, 6656, &.{p}, .bf16));
++    try std.testing.expectError(error.Invalid, args(64, 64, 64, 6656, &.{p}, .swiglu));
++}
+diff --git a/zig/src/hip/launches/nvfp4_wmma.zig b/zig/src/hip/launches/nvfp4_wmma.zig
+index 5b5f72145e..dbdc317a0c 100644
+--- a/zig/src/hip/launches/nvfp4_wmma.zig
++++ b/zig/src/hip/launches/nvfp4_wmma.zig
+@@ -56,13 +56,14 @@ pub fn fits(n: usize, k: usize) bool {
+     return n > 0 and k > 0 and n % 32 == 0 and k % block == 0 and k <= std.math.maxInt(c_int);
+ }
+ 
+-/// The kernel a launch takes: r16/r32 to 32 rows (SwiGLU pairs at 17-32), then DTVB1 64/128-row slices past 32.
+-pub const Kind = enum { r16, r32, r32_pair, d64, d64_pair, d128, d128_pair };
++/// The kernel a launch takes: r16/r32/r48/r64 LDS A-in-LDS to 64 rows, then DTVB1 128-row slices past 64.
++pub const Kind = enum { r16, r32, r32_pair, r48, r64, d64, d64_pair, d128, d128_pair };
+ 
+ pub fn choose(m: usize, epi: Epi, _: usize) Kind {
+     if (m <= 16) return .r16;
+     if (m <= 32) return if (epi == .swiglu) .r32_pair else .r32;
+-    if (m <= 64) return if (epi == .swiglu) .d64_pair else .d64;
++    if (m <= 48) return .r48;
++    if (m <= 64) return .r64;
+     return if (epi == .swiglu) .d128_pair else .d128;
+ }
+ 
+@@ -79,6 +80,8 @@ pub const Kernels = struct {
+                 .r16 = try tiles.function("tf_nv4_r16"),
+                 .r32 = try tiles.function("tf_nv4_r32"),
+                 .r32_pair = try tiles.function("tf_nv4_r32_pair"),
++                .r48 = try tiles.function("tf_nv4_r48"),
++                .r64 = try tiles.function("tf_nv4_r64"),
+                 .d64 = try tiles.function("tf_nv4_d64"),
+                 .d64_pair = try tiles.function("tf_nv4_d64_pair"),
+                 .d128 = try tiles.function("tf_nv4_d128"),
+@@ -115,7 +118,7 @@ pub const Kernels = struct {
+         // r16 runs 4 waves (128 threads); r32, r32_pair and DTVB1 wide kernels run 8 waves (256 threads)
+         const w: u32 = if (kind == .r16) r16_waves else waves;
+         const grid: u32 = switch (kind) {
+-            .r16, .r32 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
++            .r16, .r32, .r48, .r64 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
+             .r32_pair => ceilDiv(tiles, waves),
+             .d64 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 64),
+             .d64_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 64),
+@@ -180,8 +183,10 @@ test "records keep the checkpoint's byte count" {
+ test "the pick follows the measured table" {
+     try std.testing.expectEqual(Kind.r16, choose(16, .swiglu, 1248));
+     try std.testing.expectEqual(Kind.r32_pair, choose(17, .swiglu, 1248));
+-    try std.testing.expectEqual(Kind.d64, choose(64, .f32, 416));
+-    try std.testing.expectEqual(Kind.d64_pair, choose(64, .swiglu, 1248));
++    try std.testing.expectEqual(Kind.r48, choose(48, .f32, 416));
++    try std.testing.expectEqual(Kind.r48, choose(48, .swiglu, 1248));
++    try std.testing.expectEqual(Kind.r64, choose(64, .f32, 416));
++    try std.testing.expectEqual(Kind.r64, choose(64, .swiglu, 1248));
+     try std.testing.expectEqual(Kind.d128_pair, choose(65, .swiglu, 1248));
+     try std.testing.expectEqual(Kind.d128, choose(128, .bf16, 544));
+     try std.testing.expectEqual(Kind.d128, choose(129, .f32, 416));
+diff --git a/zig/src/hip/ops/nvfp4.zig b/zig/src/hip/ops/nvfp4.zig
+index 5b6cfe69e1..487bb645a9 100644
+--- a/zig/src/hip/ops/nvfp4.zig
++++ b/zig/src/hip/ops/nvfp4.zig
+@@ -37,10 +37,28 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
+     return narrow;
+ }
+ 
+-/// A records projection through hip.nvfp4_wmma: x (m, k) BF16 rows, out f32 or BF16 straight from the epilogue.
++/// Row threshold above which W4A8 FP8 WMMA beats exact BF16 r16/r32 (M <= 32 is already ~95% DRAM roof in BF16).
++const fp8_min_m: usize = 33;
++
++/// A records projection through hip.nvfp4_wmma (or hip.nvfp4_fp8 past 32 rows when col_fold is present).
+ fn records(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out: bool) Error!Tensor {
+     const kind: t.Kind = if (f32_out) .f32 else .bf16;
+     const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
++    if (m >= fp8_min_m and h.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
++        const f8 = @import("../launches/nvfp4_fp8.zig");
++        if (f8.fits(proj.n, proj.k)) {
++            const mark = o.arena.mark();
++            defer o.arena.release(mark);
++            const xq = try o.arena.take(m * proj.k);
++            const xsc = try o.arena.of(f32, m);
++            o.l.nvfp4_fp8.quantX(o.l.r, x.ptr, proj.k, m, proj.k, xq, xsc, o.stream) catch |err|
++                return if (err == error.Invalid) error.BadShape else error.HipFailed;
++            const part: f8.Part = .{ .pack = h.records, .cfold = h.col_fold, .out = out.ptr, .global = h.global, .n = proj.n, .ldo = proj.n };
++            o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, proj.k, &.{part}, if (f32_out) .f32 else .bf16, o.stream) catch |err|
++                return if (err == error.Invalid) error.BadShape else error.HipFailed;
++            return out;
++        }
++    }
+     const wm = @import("../launches/nvfp4_wmma.zig");
+     const part: wm.Part = .{ .pack = h.records, .out = out.ptr, .global = h.global, .n = proj.n, .ldo = proj.n };
+     o.l.nvfp4_wmma.go(o.l.r, x.ptr, proj.k, m, proj.k, &.{part}, if (f32_out) .f32 else .bf16, o.stream) catch |err|
+@@ -53,11 +71,31 @@ pub fn group(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: []Tensor
+     const wm = @import("../launches/nvfp4_wmma.zig");
+     if (ps.len < 2 or ps.len > wm.most_parts or outs.len < ps.len or m == 0 or x.kind != .bf16 or !o.bf16 or o.prefill) return false;
+     const k = ps[0].k;
++    var all_folded = m >= fp8_min_m;
+     for (ps) |pr| {
+         const h = pr.nvfp4 orelse return false;
+         if (h.records == 0 or h.globals != 0 or pr.k != k or !wm.fits(pr.n, k)) return false;
++        if (h.col_fold == 0) all_folded = false;
+     }
+     if (!o.fused() or !o.l.nvfp4_wmma.wmma12) return false;
++    if (all_folded and o.l.nvfp4_fp8.wmma12) {
++        const f8 = @import("../launches/nvfp4_fp8.zig");
++        var parts: [f8.most_parts]f8.Part = undefined;
++        for (ps, outs[0..ps.len], parts[0..ps.len]) |pr, *out, *part| {
++            const h = pr.nvfp4.?;
++            out.* = .{ .ptr = try o.arena.take(m * pr.n * 2), .kind = .bf16 };
++            part.* = .{ .pack = h.records, .cfold = h.col_fold, .out = out.ptr, .global = h.global, .n = pr.n, .ldo = pr.n };
++        }
++        const mark = o.arena.mark();
++        defer o.arena.release(mark);
++        const xq = try o.arena.take(m * k);
++        const xsc = try o.arena.of(f32, m);
++        o.l.nvfp4_fp8.quantX(o.l.r, x.ptr, k, m, k, xq, xsc, o.stream) catch |err|
++            return if (err == error.Invalid) error.BadShape else error.HipFailed;
++        o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, k, parts[0..ps.len], .bf16, o.stream) catch |err|
++            return if (err == error.Invalid) error.BadShape else error.HipFailed;
++        return true;
++    }
+     var parts: [wm.most_parts]wm.Part = undefined;
+     for (ps, outs[0..ps.len], parts[0..ps.len]) |pr, *out, *part| {
+         const h = pr.nvfp4.?;
+@@ -79,6 +117,22 @@ pub fn swiglu(o: Ops, x: Tensor, gate: Projection, up: Projection, m: usize) Err
+     if (gate.n != up.n or gate.k != up.k or !wm.fits(gate.n, gate.k)) return null;
+     if (!o.fused() or !o.l.nvfp4_wmma.wmma12) return null;
+     const out: Tensor = .{ .ptr = try o.arena.take(m * gate.n * 2), .kind = .bf16 };
++    if (m >= fp8_min_m and hg.col_fold != 0 and hu.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
++        const f8 = @import("../launches/nvfp4_fp8.zig");
++        const mark = o.arena.mark();
++        defer o.arena.release(mark);
++        const xq = try o.arena.take(m * gate.k);
++        const xsc = try o.arena.of(f32, m);
++        o.l.nvfp4_fp8.quantX(o.l.r, x.ptr, gate.k, m, gate.k, xq, xsc, o.stream) catch |err|
++            return if (err == error.Invalid) error.BadShape else error.HipFailed;
++        const parts = [_]f8.Part{
++            .{ .pack = hg.records, .cfold = hg.col_fold, .out = out.ptr, .global = hg.global, .n = gate.n, .ldo = gate.n },
++            .{ .pack = hu.records, .cfold = hu.col_fold, .out = out.ptr, .global = hu.global, .n = up.n, .ldo = up.n },
++        };
++        o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, gate.k, &parts, .swiglu, o.stream) catch |err|
++            return if (err == error.Invalid) error.BadShape else error.HipFailed;
++        return out;
++    }
+     const parts = [_]wm.Part{
+         .{ .pack = hg.records, .out = out.ptr, .global = hg.global, .n = gate.n, .ldo = gate.n },
+         .{ .pack = hu.records, .out = out.ptr, .global = hu.global, .n = up.n, .ldo = up.n },
+diff --git a/zig/src/hip/root.zig b/zig/src/hip/root.zig
+index a65b64525b..4a02d6d5ab 100644
+--- a/zig/src/hip/root.zig
++++ b/zig/src/hip/root.zig
+@@ -49,6 +49,7 @@ pub const Upload = @import("upload.zig").Upload;
+ pub const quant = @import("core").quant;
+ pub const nvfp4 = @import("launches/nvfp4.zig");
+ pub const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
++pub const nvfp4_fp8 = @import("launches/nvfp4_fp8.zig");
+ pub const mg_prefill = @import("launches/mg_prefill.zig");
+ pub const fp8 = @import("launches/fp8.zig");
+ pub const tfq6 = @import("launches/tfq6.zig");
+@@ -91,6 +92,7 @@ test {
+     _ = @import("ops/exl3.zig");
+     _ = moe_nemotron;
+     _ = reduce;
++    _ = nvfp4_fp8;
+     _ = mg_prefill;
+     _ = @import("comm/rccl.zig");
+     _ = @import("comm/link.zig");
+diff --git a/zig/src/hip_serve/draft/weights.zig b/zig/src/hip_serve/draft/weights.zig
+index bc82780928..8b7b2039b4 100644
+--- a/zig/src/hip_serve/draft/weights.zig
++++ b/zig/src/hip_serve/draft/weights.zig
+@@ -173,18 +173,21 @@ pub fn stored(ck: *const core.Checkpoint) Stored {
+     return if (ck.has("fc.weight_scale")) .modelopt else .bf16;
+ }
+ 
+-/// The load-time repack of NVFP4 projections into gfx12 WMMA records (hip.nvfp4_wmma), one copy on the device.
++/// The load-time repack of NVFP4 projections into gfx12 WMMA records (hip.nvfp4_wmma) and FP8 column folds.
+ pub const Packer = struct {
+     kernels: *const hip.nvfp4_wmma.Kernels,
++    fp8: *const hip.nvfp4_fp8.Kernels,
+     stream: hip.Stream,
+ 
++    pub const Packed = struct { records: u64, col_fold: u64 };
++
+     /// A packer when `lib` carries the WMMA bodies (gfx12), else null.
+     pub fn of(lib: *const hip.Launcher, stream: hip.Stream) ?Packer {
+-        return if (lib.nvfp4_wmma.wmma12) .{ .kernels = &lib.nvfp4_wmma, .stream = stream } else null;
++        return if (lib.nvfp4_wmma.wmma12) .{ .kernels = &lib.nvfp4_wmma, .fp8 = &lib.nvfp4_fp8, .stream = stream } else null;
+     }
+ 
+-    /// Codes (n, k / 2) and E4M3 scales (n, k / 16) on the host into a records buffer appended to `up`'s.
+-    pub fn records(p: Packer, up: *const hip.Upload, codes: []const u8, scales: []const u8, n: usize, k: usize) !u64 {
++    /// Codes (n, k / 2) and E4M3 scales (n, k / 16) on the host into records + FP8 column folds appended to `up`'s.
++    pub fn records(p: Packer, up: *const hip.Upload, codes: []const u8, scales: []const u8, n: usize, k: usize) !Packed {
+         var cb = try hip.DeviceBuffer.fromHost(up.r, codes);
+         defer cb.free();
+         var sb = try hip.DeviceBuffer.fromHost(up.r, scales);
+@@ -192,9 +195,19 @@ pub const Packer = struct {
+         var rb = try hip.DeviceBuffer.alloc(up.r, hip.nvfp4_wmma.packBytes(n, k));
+         errdefer rb.free();
+         try p.kernels.pack(up.r, cb.base(), sb.base(), rb.base(), n, k, p.stream.handle);
+-        try p.stream.synchronize();
++        var col_fold: u64 = 0;
++        if (p.fp8.wmma12) {
++            var cf = try hip.DeviceBuffer.alloc(up.r, n * @sizeOf(f32));
++            errdefer cf.free();
++            try p.fp8.colFold(up.r, rb.base(), n, k, cf.base(), p.stream.handle);
++            try p.stream.synchronize();
++            try up.buffers.append(up.gpa, cf);
++            col_fold = cf.base();
++        } else {
++            try p.stream.synchronize();
++        }
+         try up.buffers.append(up.gpa, rb);
+-        return rb.base();
++        return .{ .records = rb.base(), .col_fold = col_fold };
+     }
+ };
+ 
+@@ -233,8 +246,8 @@ const Loader = struct {
+             const g = try l.ck.get(try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{key}));
+             if (g.dtype != .f32 or g.bytes.len != 4) return error.UnexpectedTensor;
+             const global: f32 = @bitCast(std.mem.readInt(u32, g.bytes[0..4], .little));
+-            const at = try p.records(&l.up, codes.bytes, scales.bytes, n, k);
+-            return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = at } };
++            const packed_w = try p.records(&l.up, codes.bytes, scales.bytes, n, k);
++            return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = packed_w.records, .col_fold = packed_w.col_fold } };
+         };
+         var arena: std.heap.ArenaAllocator = .init(l.gpa);
+         defer arena.deinit();

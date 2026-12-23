@@ -1,0 +1,118 @@
+From bb2f0ed5228ce55254fe023bb01aa79061e7a516 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:01:48 +0700
+Subject: [PATCH 066/146] contract records: Muse Glimmer text records follow
+ the frozen base, after its vision records
+
+The text records sat in the families list inside base_records, which moved the frozen base's
+digest; they now append after the vision records and before the NVFP4 WMMA records, with their own
+table test. The gfx942 host test counts every record: 479 + 13 vision + 7 text + 6 WMMA.
+---
+ zig/hip_gfx942_records_host.zig               |  2 +-
+ zig/src/core/contract/hip_records.zig         |  2 +-
+ .../core/contract/hip_records_families.zig    |  1 -
+ .../core/contract/hip_records_table_test.zig  | 21 +++++++++++++++----
+ 4 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index 30c7aa40b3..9a207ae5f6 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 492), records.records.len);
++    try t.expectEqual(@as(usize, 505), records.records.len);
+     try t.expectEqual(@as(usize, 891), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+diff --git a/zig/src/core/contract/hip_records.zig b/zig/src/core/contract/hip_records.zig
+index 552c2d27c3..cf4435d2c9 100644
+--- a/zig/src/core/contract/hip_records.zig
++++ b/zig/src/core/contract/hip_records.zig
+@@ -499,7 +499,7 @@ pub const base_records = own_records ++ @import("hip_records_pair.zig").records
+     @import("hip_records_stream.zig").records ++ @import("hip_records_router.zig").records ++
+     @import("hip_records_item.zig").records ++ @import("hip_records_qwen3.zig").records ++ @import("hip_records_columns.zig").records ++
+     @import("hip_records_vision.zig").records ++ @import("hip_records_dense_text.zig").records ++ @import("hip_records_families.zig").all ++ @import("hip_records_skew.zig").records ++ @import("hip_records_gdn.zig").records ++ @import("hip_records_nvfp4.zig").records ++ @import("hip_records_flashnext_index.zig").records;
+-pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records ++ @import("hip_records_nvfp4.zig").wmma_records;
++pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records ++ @import("hip_records_muse_glimmer.zig").records ++ @import("hip_records_nvfp4.zig").wmma_records;
+ /// Gate 5's planted HIP controls: a launch past its __launch_bounds__, and 72 KiB of LDS where a workgroup has 64.
+ pub const controls = [_]Record{
+     .{
+diff --git a/zig/src/core/contract/hip_records_families.zig b/zig/src/core/contract/hip_records_families.zig
+index bed737f8d8..3bc8608e53 100644
+--- a/zig/src/core/contract/hip_records_families.zig
++++ b/zig/src/core/contract/hip_records_families.zig
+@@ -13,7 +13,6 @@ pub const records = .{
+     @import("hip_records_inkling2_norms.zig").records,
+     @import("hip_records_joint.zig").records,
+     @import("hip_records_lighton_ocr.zig").records,
+-    @import("hip_records_muse_glimmer.zig").records,
+     @import("hip_records_qwen_vision.zig").records,
+     @import("hip_records_relu2_widths.zig").records,
+     @import("hip_records_tfq6.zig").records,
+diff --git a/zig/src/core/contract/hip_records_table_test.zig b/zig/src/core/contract/hip_records_table_test.zig
+index ccede2e3c6..3dfb562a9b 100644
+--- a/zig/src/core/contract/hip_records_table_test.zig
++++ b/zig/src/core/contract/hip_records_table_test.zig
+@@ -1,11 +1,12 @@
+ const std = @import("std");
+ const hip = @import("hip_records.zig");
+ const mgv = @import("hip_records_muse_glimmer_vision.zig").records;
++const mgt = @import("hip_records_muse_glimmer.zig").records;
+ 
+ test "table rows: HIP base records retain all original values and order" {
+     try std.testing.expectEqual(@as(usize, 41), hip.own_count);
+     try std.testing.expectEqual(@as(usize, 446), hip.base_records.len);
+-    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
++    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + mgt.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
+     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, hip.records[0..hip.base_records.len], .{});
+     defer std.testing.allocator.free(bytes);
+     var digest: [32]u8 = undefined;
+@@ -22,7 +23,7 @@ test "table rows: EXL3 extensions follow the frozen base exactly once in symbol
+     };
+     try std.testing.expectEqual(symbols.len, extensions.len);
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+-    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
++    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + mgt.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (symbols, extensions, hip.records[hip.base_records.len..][0..extensions.len]) |symbol, expected, actual| {
+         try std.testing.expectEqualStrings(symbol, actual.launch.symbol);
+         try std.testing.expect(std.meta.eql(expected, actual));
+@@ -38,7 +39,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+     const routed = @import("hip_records_exl3.zig").routed_records;
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+     const start = hip.base_records.len + routed.len;
+-    try std.testing.expectEqual(start + fnd.len + mgv.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
++    try std.testing.expectEqual(start + fnd.len + mgv.len + mgt.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (fnd, hip.records[start..][0..fnd.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -50,7 +51,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+ }
+ 
+ test "table rows: Muse Glimmer vision records follow the flashnext decode records uniquely" {
+-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgv.len;
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgt.len - mgv.len;
+     for (mgv, hip.records[start..][0..mgv.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -61,6 +62,18 @@ test "table rows: Muse Glimmer vision records follow the flashnext decode record
+     }
+ }
+ 
++test "table rows: Muse Glimmer text records follow its vision records uniquely" {
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgt.len;
++    for (mgt, hip.records[start..][0..mgt.len]) |expected, actual| {
++        try std.testing.expect(std.meta.eql(expected, actual));
++        var count: usize = 0;
++        for (hip.records) |r| if (std.mem.eql(u8, r.launch.symbol, expected.launch.symbol)) {
++            count += 1;
++        };
++        try std.testing.expectEqual(@as(usize, 1), count);
++    }
++}
++
+ test "table rows: gfx12 NVFP4 WMMA records close the table uniquely" {
+     const wmma = @import("hip_records_nvfp4.zig").wmma_records;
+     const start = hip.records.len - wmma.len;

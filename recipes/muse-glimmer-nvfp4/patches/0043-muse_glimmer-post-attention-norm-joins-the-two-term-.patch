@@ -1,0 +1,334 @@
+From 2c05d07f4d3e6b9ecf4919aea5e8a165e45ff1fa Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:10:11 +0700
+Subject: [PATCH 043/146] muse_glimmer: post-attention norm joins the two-term
+ pre-FFN launch
+
+tf_mg4_rms_add_rms_quant2 runs tf_rms_rows_bf16 on the attention output
+(post_attn_norm), then tf_mg4_add_rms_quant2's add, pre-FFN norm and
+two-term rows, in one launch: the branch stays in registers, as
+tf_rms_add_rms_rows_bf16h_f32w keeps it on the other prompt modes, so
+TF_MG_MLP4=two keeps both fusions. Both kernels share add_rms_quant2<RMS>;
+tf_mg4_add_rms_quant2's code is unchanged. The contract compares h, codes,
+scales, inv (and y when stored) byte for byte with the three launches.
+---
+ zig/kernels/cuda/muse_glimmer_w4a4.cu         | 65 +++++++++++++++----
+ .../core/contract/muse_glimmer_records.zig    |  1 +
+ .../families/muse_glimmer/cuda_q/forward.zig  |  5 +-
+ .../families/muse_glimmer/cuda_q/kernels.zig  | 17 +++++
+ zig/tests/cuda/contract_muse_glimmer_fuse.zig | 42 ++++++++----
+ zig/tests/cuda/contract_muse_glimmer_gemm.zig |  8 +--
+ 6 files changed, 109 insertions(+), 29 deletions(-)
+
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4.cu b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+index 06c8962f3a..5156336e34 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4.cu
++++ b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+@@ -418,30 +418,54 @@ extern "C" __global__ void __launch_bounds__(256)
+     }
+ }
+ 
+-// tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
+-extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+-    tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
+-                          const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
+-                          int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+-                          float* __restrict__ inv) {
++namespace tf_mg4 {
++__device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {
++    const float4 a = reinterpret_cast<const float4*>(w)[0], b = reinterpret_cast<const float4*>(w)[1];
++    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
++}
++
++// RMS: x is the branch's input, first normed as tf_rms_rows_bf16 (wb, eps_b) stores it, its bf16 kept in registers.
++template <bool RMS>
++__device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
++                                               float eps_b, const __nv_bfloat16* __restrict__ r,
++                                               const float* __restrict__ w, __nv_bfloat16* __restrict__ h,
++                                               __nv_bfloat16* __restrict__ y, int width, float eps,
++                                               uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
++                                               float* __restrict__ inv) {
+     constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
+     tf_common::pdl_wait();  // the previous kernel's rows first
+     tf_common::pdl_launch();
+     const int row = blockIdx.x;
+     const int64_t at = static_cast<int64_t>(row) * width;
+     const int chunks = width / 8;
+-    float v[MOST][8], wv[MOST][8];
++    float v[MOST][8], wv[MOST][8], bv[RMS ? MOST : 1][8];
+     uint4 xp[MOST], rp[MOST];
+ #pragma unroll
+     for (int j = 0; j < MOST; ++j) {  // every load issued before any is used
+         const int c = threadIdx.x + j * NT;
+         if (c < chunks) {
+             xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
++            if constexpr (RMS) load8w(wb + 8 * c, bv[j]);
+             rp[j] = reinterpret_cast<const uint4*>(r + at)[c];
+-            const float4 a = reinterpret_cast<const float4*>(w + 8 * c)[0];
+-            const float4 b = reinterpret_cast<const float4*>(w + 8 * c)[1];
+-            wv[j][0] = a.x, wv[j][1] = a.y, wv[j][2] = a.z, wv[j][3] = a.w;
+-            wv[j][4] = b.x, wv[j][5] = b.y, wv[j][6] = b.z, wv[j][7] = b.w;
++            load8w(w + 8 * c, wv[j]);
++        }
++    }
++    if constexpr (RMS) {
++        float part = 0.f;
++#pragma unroll
++        for (int j = 0; j < MOST; ++j)
++            if (threadIdx.x + j * NT < chunks) {
++                tf_common::unpack8(xp[j], v[j]);
++#pragma unroll
++                for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
++            }
++        const float rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
++#pragma unroll
++        for (int j = 0; j < MOST; ++j) {
++            float b[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], rb), bv[j][i]);
++            xp[j] = tf_common::pack8(b);  // the branch as tf_rms_rows_bf16 stores it
+         }
+     }
+ #pragma unroll
+@@ -510,6 +534,25 @@ extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+         }
+     }
+ }
++}  // namespace tf_mg4
++
++// tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
++extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
++    tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
++                          const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
++                          int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
++                          float* __restrict__ inv) {
++    tf_mg4::add_rms_quant2<false>(x, nullptr, 0.f, r, w, h, y, width, eps, codes, scales, inv);
++}
++
++// tf_rms_rows_bf16 (o, wb, eps_b) ahead of tf_mg4_add_rms_quant2 in the same launch: the branch never reaches DRAM.
++extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
++    tf_mg4_rms_add_rms_quant2(const __nv_bfloat16* __restrict__ o, const float* __restrict__ wb, float eps_b,
++                              const __nv_bfloat16* __restrict__ r, const float* __restrict__ w,
++                              __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y, int width, float eps,
++                              uint8_t* __restrict__ codes, uint8_t* __restrict__ scales, float* __restrict__ inv) {
++    tf_mg4::add_rms_quant2<true>(o, wb, eps_b, r, w, h, y, width, eps, codes, scales, inv);
++}
+ 
+ #define TF_MG4_ARGS                                                                                                   \
+     const uint8_t *__restrict__ codes, const uint8_t *__restrict__ xs, const float *__restrict__ inv,                \
+diff --git a/zig/src/core/contract/muse_glimmer_records.zig b/zig/src/core/contract/muse_glimmer_records.zig
+index 56d46cc62b..861f2ffb5f 100644
+--- a/zig/src/core/contract/muse_glimmer_records.zig
++++ b/zig/src/core/contract/muse_glimmer_records.zig
+@@ -34,6 +34,7 @@ pub const cuda = [_]R{
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_narrow", .threads = 256, .dynamic = 80720, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu", .threads = 256, .dynamic = 73792, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_rms_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_rms_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 } } },
+     .{
+         .launch = .{ .name = "muse_glimmer norms tf_rms_add_rms_rows_bf16h_f32w", .image = "norms", .symbol = "tf_rms_add_rms_rows_bf16h_f32w", .threads = 256 },
+         .usage = .{
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index fb5bc02fa9..5a5410bd36 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -379,11 +379,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
+         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+         try p.attnProject(l.o, false, x.y, x.o, rows);
+-        // TF_MG_MLP4=two: the pre-FFN norm hands gate|up its two-term rows directly (addRmsQuant2, the same bytes)
++        // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
+         const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+         if (two != null) {
+-            try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
+-            try k.w4a4.?.addRmsQuant2(s, x.r, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
++            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+         } else {
+             // (rms(o) -> r, then addRmsH(r, h) -> h, x, in one launch with the same bits)
+             try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index dd20713959..b051ad5a70 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -222,6 +222,7 @@ pub const W4a4 = struct {
+     gemm_swiglu_decode: Function,
+     gemm2_swiglu: Function,
+     add_rms_quant2: Function,
++    rms_add_rms_quant2: Function,
+ 
+     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
+     pub const Scales = enum { static, token };
+@@ -264,6 +265,7 @@ pub const W4a4 = struct {
+             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
+             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
+             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
++            .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+         };
+         try q.gemm.allowDynamicShared(smem);
+         try q.gemm_narrow.allowDynamicShared(smem_narrow);
+@@ -328,6 +330,21 @@ pub const W4a4 = struct {
+         try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+     }
+ 
++    /// rms(o, wb, eps_b) as norms.rms stores it, then addRmsQuant2(that branch, r, ...) in one launch, the same bytes.
++    pub fn rmsAddRmsQuant2(q: *const W4a4, s: Stream, o: u64, wb: u64, eps_b: f32, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
++        if (width % 64 != 0 or width > 8192) return error.RowShape;
++        if (rows == 0) return;
++        var a: Args = .{};
++        a.add(o);
++        a.add(wb);
++        a.add(eps_b);
++        for ([_]u64{ r, w, h, y orelse 0 }) |v| a.add(v);
++        a.add(int(width));
++        a.add(eps);
++        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
++        try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
++    }
++
+     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
+     fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
+         return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);
+diff --git a/zig/tests/cuda/contract_muse_glimmer_fuse.zig b/zig/tests/cuda/contract_muse_glimmer_fuse.zig
+index cca0a9627c..528865bda7 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_fuse.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_fuse.zig
+@@ -1,4 +1,4 @@
+-//! Muse Glimmer's fused pre-FFN add, RMS norm and two-term rows, bit-equal to the two launches it replaces.
++//! Muse Glimmer's fused (post-attention norm,) pre-FFN add, RMS norm and two-term rows, bit-equal to the launches.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -8,7 +8,9 @@ const quant = @import("contract_muse_glimmer_quant.zig");
+ const c = core.contract.spec;
+ const g = core.contract.gates;
+ const eps: f32 = 1e-5; // config.zig default_rms_eps, the model's rms_norm_eps
++const eps_b: f32 = 1e-6; // the branch norm's eps (post_norm_eps)
+ const replaces = "tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2";
++const replaces_pre = "tf_rms_rows_bf16, tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2";
+ 
+ /// stored: y written, r its own input (in place on odd rows); served: y null and r in place over h, as decode calls it.
+ pub const Kind = enum { stored, served };
+@@ -29,18 +31,23 @@ const served = [_]c.Shape{
+     .{ .rows = 3, .n = 64, .k = 1 },
+ };
+ 
+-pub fn spec(kind: Kind, plant: Plant) c.Spec {
+-    const names = [3][]const u8{
++/// pre: tf_mg4_rms_add_rms_quant2, the branch normed from its input first.
++pub fn spec(kind: Kind, plant: Plant, pre: bool) c.Spec {
++    const names = [2][3][]const u8{ .{
+         if (kind == .stored) "cuda muse_glimmer tf_mg4_add_rms_quant2 (add, RMS norm, two-term rows; y stored)" else "cuda muse_glimmer tf_mg4_add_rms_quant2 (served: y null, r in place)",
+         "control: muse_glimmer tf_mg4_add_rms_quant2 told width - 64",
+         "control: muse_glimmer tf_mg4_add_rms_quant2 told one row fewer",
+-    };
++    }, .{
++        if (kind == .stored) "cuda muse_glimmer tf_mg4_rms_add_rms_quant2 (branch norm, add, RMS norm, two-term rows; y stored)" else "cuda muse_glimmer tf_mg4_rms_add_rms_quant2 (served: y null, r in place)",
++        "control: muse_glimmer tf_mg4_rms_add_rms_quant2 told width - 64",
++        "control: muse_glimmer tf_mg4_rms_add_rms_quant2 told one row fewer",
++    } };
+     return .{
+-        .name = names[@backingInt(plant)],
++        .name = names[@intFromBool(pre)][@backingInt(plant)],
+         .accum = .none,
+         .depth = noSums,
+         .out = .raw,
+-        .replaces = replaces,
++        .replaces = if (pre) replaces_pre else replaces,
+         .nan = .{ .stated = rule },
+         .tiles = .{ .{ .size = quant.bm }, .{ .size = 128, .step = 64, .min = 64 }, .{} },
+         .served = &served,
+@@ -56,10 +63,11 @@ pub const Fuse = struct {
+     norms: *const cuda.norms.Norms,
+     kind: Kind,
+     plant: Plant = .none,
++    pre: bool = false,
+     shape: c.Shape = undefined,
+     alias: bool = false,
+     r: []u16 = &.{},
+-    dev: [8]u64 = @splat(0), // x, r, w, h, y, codes, scales, inv
++    dev: [10]u64 = @splat(0), // x, r, w, h, y, codes, scales, inv; pre: wb, the baseline's branch row
+     base: [5]u64 = @splat(0), // h, y, codes, scales, inv
+     want: std.ArrayList(u8) = .empty,
+     msg: [240]u8 = undefined,
+@@ -67,7 +75,7 @@ pub const Fuse = struct {
+     const vt = g.hooks(Fuse);
+ 
+     pub fn kernel(self: *Fuse) g.Kernel {
+-        return .{ .spec = spec(self.kind, self.plant), .ctx = self, .vt = &vt, .control = if (self.plant != .none) .shapes else null };
++        return .{ .spec = spec(self.kind, self.plant, self.pre), .ctx = self, .vt = &vt, .control = if (self.plant != .none) .shapes else null };
+     }
+ 
+     pub fn deinit(self: *Fuse) void {
+@@ -132,6 +140,11 @@ pub const Fuse = struct {
+         self.dev[4] = if (self.stored()) try self.rig.output(sz[1]) else 0;
+         for (self.dev[5..8], sz[2..5]) |*p, len| p.* = try self.rig.output(len);
+         for (&self.base, sz) |*p, len| p.* = try self.rig.scratch(len);
++        if (self.pre) {
++            for (w) |*v| v.* = (0.5 + rng.float(f32) * 1.5) * @as(f32, if (rng.uintLessThan(u8, 8) == 0) -1 else 1);
++            self.dev[8] = try self.rig.input(std.mem.sliceAsBytes(w));
++            self.dev[9] = try self.rig.scratch(sz[0]);
++        }
+         return true;
+     }
+ 
+@@ -146,7 +159,12 @@ pub const Fuse = struct {
+         if (self.alias) try self.buffer(self.dev[3], self.sizes()[0]).upload(0, std.mem.sliceAsBytes(self.r));
+         if (rows > 0 and width > 0) {
+             var a: cuda.Args = .{};
+-            for ([_]u64{ self.dev[0], if (self.alias) self.dev[3] else self.dev[1], self.dev[2], self.dev[3], self.dev[4] }) |p| a.add(p);
++            a.add(self.dev[0]);
++            if (self.pre) {
++                a.add(self.dev[8]);
++                a.add(eps_b);
++            }
++            for ([_]u64{ if (self.alias) self.dev[3] else self.dev[1], self.dev[2], self.dev[3], self.dev[4] }) |p| a.add(p);
+             a.add(@as(c_int, @intCast(width)));
+             a.add(eps);
+             for (self.dev[5..8]) |p| a.add(p);
+@@ -175,7 +193,9 @@ pub const Fuse = struct {
+         for (self.base, sz) |p, len| try self.buffer(p, len).upload(0, poison[0..len]);
+         const rows = self.shape.rows;
+         const n = self.shape.n;
+-        try self.norms.addRmsH(self.rig.s, self.dev[0], self.dev[1], self.dev[2], .f32, self.base[0], self.base[1], null, rows, n, eps);
++        const branch = if (self.pre) self.dev[9] else self.dev[0];
++        if (self.pre) try self.norms.rms(self.rig.s, self.dev[0], .bf16, self.dev[8], branch, .bf16, rows, n, eps_b);
++        try self.norms.addRmsH(self.rig.s, branch, self.dev[1], self.dev[2], .f32, self.base[0], self.base[1], null, rows, n, eps);
+         var q: cuda.Args = .{};
+         q.add(self.base[1]);
+         q.add(@as(c_int, @intCast(n)));
+@@ -225,7 +245,7 @@ pub const Fuse = struct {
+         if (std.mem.indexOfDiff(u8, got, want)) |at| {
+             const where = try a.dupe(u8, try self.locate(at));
+             defer a.free(where);
+-            return try std.fmt.bufPrint(&self.msg, "byte {d} ({s}) differs from {s}'s", .{ at, where, replaces });
++            return try std.fmt.bufPrint(&self.msg, "byte {d} ({s}) differs from {s}'s", .{ at, where, if (self.pre) replaces_pre else replaces });
+         }
+         for (0..self.shape.rows * self.shape.n) |i| if (c.classOf(c.read(.bf16, got, i)) != .finite) return null;
+         return try std.fmt.bufPrint(&self.msg, "no h is non-finite: the plants prove nothing", .{});
+diff --git a/zig/tests/cuda/contract_muse_glimmer_gemm.zig b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+index c091ae1e8b..0a2fcb618b 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_gemm.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+@@ -537,7 +537,7 @@ pub const Set = struct {
+     quants: [6]quant.Quant = undefined,
+     gemms: [12]Gemm = undefined,
+     norms: ?cuda.norms.Norms = null,
+-    fuses: [4]fuse.Fuse = undefined,
++    fuses: [7]fuse.Fuse = undefined,
+     used: bool = false,
+ 
+     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
+@@ -558,10 +558,10 @@ pub const Set = struct {
+             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = b, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
+         }
+         self.norms = try cuda.norms.Norms.load(gpu.d);
+-        const plants = [4]struct { fuse.Kind, fuse.Plant }{ .{ .stored, .none }, .{ .served, .none }, .{ .served, .narrow }, .{ .stored, .short } };
++        const plants = [7]struct { fuse.Kind, fuse.Plant, bool }{ .{ .stored, .none, false }, .{ .served, .none, false }, .{ .served, .narrow, false }, .{ .stored, .short, false }, .{ .stored, .none, true }, .{ .served, .none, true }, .{ .served, .narrow, true } };
+         for (&self.fuses, plants) |*x, p| {
+-            const f = try m.function("tf_mg4_add_rms_quant2");
+-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .norms = &self.norms.?, .kind = p[0], .plant = p[1] };
++            const f = try m.function(if (p[2]) "tf_mg4_rms_add_rms_quant2" else "tf_mg4_add_rms_quant2");
++            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .norms = &self.norms.?, .kind = p[0], .plant = p[1], .pre = p[2] };
+         }
+         self.used = true;
+         for (&self.quants) |*q| try kernels.append(gpu.gpa, q.kernel());

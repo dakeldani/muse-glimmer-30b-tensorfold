@@ -1,0 +1,617 @@
+From 76d4b5a7e4b6ec32ec4ee2a19a69e863f13957ba Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:37:19 +0700
+Subject: [PATCH 136/146] muse_glimmer hip: prompt GEMMs take 512-row blocks
+ from 4,096 rows
+
+Sixteen waves share a block's unpacked weights, so each weight is dequantised once for 512 rows instead of 256. The
+contract holds the tall blocks to float64 and to the 256-row blocks' bytes, with three controls. The missing-barrier
+control now delays half its waves: it depended on timing and passed in some runs.
+---
+ docs/kernel-contract.md                       |  9 ++-
+ zig/hip_gfx942_records_host.zig               |  4 +-
+ zig/kernels/hip/contract_controls.hip         | 24 +++---
+ .../hip/muse_glimmer/nvfp4_prefill.hip        | 12 +++
+ .../hip/muse_glimmer/nvfp4_prefill.hpp        | 75 ++++++++++++-------
+ zig/src/core/contract/hip_gfx942_records.zig  |  4 +
+ .../core/contract/hip_records_mg_prefill.zig  |  3 +
+ zig/src/hip/launches/mg_prefill.zig           | 57 +++++++++++---
+ zig/tests/hip/contract_mg_prefill.zig         | 28 +++++--
+ 9 files changed, 157 insertions(+), 59 deletions(-)
+
+diff --git a/docs/kernel-contract.md b/docs/kernel-contract.md
+index c70000d601..d1a2a29d36 100644
+--- a/docs/kernel-contract.md
++++ b/docs/kernel-contract.md
+@@ -629,11 +629,14 @@ its rounding points (bf16 g and u, fp32 silu, bf16 silu, the bf16 product), and
+ weights' power-of-two fold replayed on the host), not to the exact arm; its fidelity is the KL gate's. Its default-off
+ path is pinned in bytes (CONTRIBUTING's opt-in lossy rule): the launch binding's `gemm` and `swiglu` reach only the
+ exact symbols (a host test), and the exact gemm (fp32 and bf16 out) and SwiGLU give the same bytes after
+-`tf_mg_pre_quant_rows` and the FP8 kernel run on the same inputs, and the same bytes on both layouts. Stress sums
++`tf_mg_pre_quant_rows` and the FP8 kernel run on the same inputs, and the same bytes on both layouts. The 512-row
++blocks that launches of 4,096 or more rows take (`tf_mg_pre_gemm_bf16_tall`, `tf_mg_pre_swiglu_bf16_tall`) are held to
++float64 at the same shapes and to the 256-row blocks' bytes. Stress sums
+ mirror K in reverse with one residual term, and SwiGLU's gate falls first, so a bf16 replay overshoots where silu
+-cannot hide it. Nine controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
++cannot hide it. Twelve controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
+ bf16 sums between K steps (`sums`), NaN stored as 0 (`nonfinite`), silu on the unrounded gate (against the
+-unfused bytes), bf16 sums in the exact re-run after FP8 and no last K step on records (against the byte checks). Gate 5 holds the five symbols on gfx1201; the other chips keep empty bodies.
++unfused bytes), bf16 sums in the exact re-run after FP8 and no last K step on records (against the byte checks), and no last K step
++in the tall gemm, the tall SwiGLU and the 256-row baseline. Gate 5 holds the seven symbols on gfx1201; the other chips keep empty bodies.
+ 
+ HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
+ (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index ca7ef12f06..cbc98924ea 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 531), records.records.len);
++    try t.expectEqual(@as(usize, 533), records.records.len);
+     try t.expectEqual(@as(usize, 899), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+@@ -13,7 +13,7 @@ test "gfx942 resources: every receiving main launch is measured and supported re
+         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
+         if (cdna.isUnserved(row.symbol)) unavailable += 1;
+     }
+-    try t.expectEqual(@as(usize, 43), unavailable);
++    try t.expectEqual(@as(usize, 45), unavailable);
+     var unmeasured = records.records[0];
+     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
+     unmeasured.launch.symbols = null;
+diff --git a/zig/kernels/hip/contract_controls.hip b/zig/kernels/hip/contract_controls.hip
+index b93409dc65..c2553ef5a6 100644
+--- a/zig/kernels/hip/contract_controls.hip
++++ b/zig/kernels/hip/contract_controls.hip
+@@ -575,22 +575,24 @@ struct Unrounded : mg_pre::Exact {
+ }  // namespace mg_pre_ctl
+ 
+ #if TF_DEVICE_WMMA_GFX12
+-#define TF_CTL_MG_PRE(name, PAIR, F8, Fault) \
+-    extern "C" __global__ __launch_bounds__(mg_pre::THREADS) void name(mg_pre::Args a) { mg_pre::gemm<PAIR, F8, Fault>(a); }
++#define TF_CTL_MG_PRE(name, PAIR, F8, Fault, W) \
++    extern "C" __global__ __launch_bounds__(32 * W) void name(mg_pre::Args a) { mg_pre::gemm<PAIR, F8, Fault, W>(a); }
+ #else
+-#define TF_CTL_MG_PRE(name, PAIR, F8, Fault) \
+-    extern "C" __global__ __launch_bounds__(mg_pre::THREADS) void name(mg_pre::Args) {}
++#define TF_CTL_MG_PRE(name, PAIR, F8, Fault, W) \
++    extern "C" __global__ __launch_bounds__(32 * W) void name(mg_pre::Args) {}
+ #endif
+ 
+ // Gate 3: the K loop without its LDS barriers, so a wave reads a step another wave has not staged.
+-TF_CTL_MG_PRE(tf_ctl_mg_pre_unordered, false, false, mg_pre_ctl::Unordered)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_unordered, false, false, mg_pre_ctl::Unordered, 8)
+ // Gate 3: the last K step left out; the exact SwiGLU and the FP8 product alike.
+-TF_CTL_MG_PRE(tf_ctl_mg_pre_short_tail, false, false, mg_pre_ctl::ShortTail)
+-TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_short_tail, true, false, mg_pre_ctl::ShortTail)
+-TF_CTL_MG_PRE(tf_ctl_mg_pre_fp8_short_tail, false, true, mg_pre_ctl::ShortTail)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_short_tail, false, false, mg_pre_ctl::ShortTail, 8)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_short_tail, true, false, mg_pre_ctl::ShortTail, 8)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_fp8_short_tail, false, true, mg_pre_ctl::ShortTail, 8)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_tall_short_tail, false, false, mg_pre_ctl::ShortTail, 16)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_tall_swiglu_short_tail, true, false, mg_pre_ctl::ShortTail, 16)
+ // Gate 4: the accumulators rounded to bf16 after every K step.
+-TF_CTL_MG_PRE(tf_ctl_mg_pre_bf16_sums, false, false, mg_pre_ctl::Bf16Sums)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_bf16_sums, false, false, mg_pre_ctl::Bf16Sums, 8)
+ // Gate 1: a NaN product stored as 0.
+-TF_CTL_MG_PRE(tf_ctl_mg_pre_drop_nan, false, false, mg_pre_ctl::DropNan)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_drop_nan, false, false, mg_pre_ctl::DropNan, 8)
+ // Gate 3 against gemm_bf16 then tf_silu_mul: silu on the unrounded gate product.
+-TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_unrounded, true, false, mg_pre_ctl::Unrounded)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_unrounded, true, false, mg_pre_ctl::Unrounded, 8)
+diff --git a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip
+index ccdc501f58..a3d64d4bd3 100644
+--- a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip
++++ b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hip
+@@ -22,6 +22,18 @@ extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_
+ #endif
+ }
+ 
++extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_gemm_bf16_tall(Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    gemm<false, false, Exact, TALL>(a);
++#endif
++}
++
++extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_bf16_tall(Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    gemm<true, false, Exact, TALL>(a);
++#endif
++}
++
+ extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_gemm_fp8(Args a) {
+ #if TF_DEVICE_WMMA_GFX12
+     gemm<false, true>(a);
+diff --git a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+index 1eea47bba1..68684b49a4 100644
+--- a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
++++ b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+@@ -45,8 +45,9 @@ static_assert(sizeof(Seg) == 48 && sizeof(Args) == 240, "launches/mg_prefill.zig
+ // 256 x 128 outputs a block of 8 waves, <=192 VGPRs and <=32 KiB LDS so 2 blocks fit per gfx12 CU (16 waves/CU).
+ // Weights: K steps of 64; each thread reads 16 code bytes (u32x4) + 2 scale bytes (u16) and dequantises 4 words into
+ // conflict-free fragment-order LDS ws[2][4][8][32] (BF16: 32 KiB, FP8: 16 KiB), interleaved with WMMA compute.
+-constexpr int BM = 256, BN = 128, NW = 8, THREADS = 32 * NW;
+-constexpr int KS = 64, NK = 4, BAND = 4;
++// The exact arm's tall blocks take 512 rows on 16 waves: twice the products a weight unpacked, 2 words a thread.
++constexpr int BN = 128, NW = 8, THREADS = 32 * NW, TALL = 16;
++constexpr int KS = 64, NK = 4;
+ 
+ __device__ __forceinline__ float e4m3f(uint32_t b) { return __builtin_amdgcn_cvt_f32_fp8(b, 0); }
+ 
+@@ -106,10 +107,13 @@ __device__ __forceinline__ void lds_sync() {
+         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+         __builtin_amdgcn_s_barrier();
+         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
++    } else if (threadIdx.x & 128) {
++        __builtin_amdgcn_s_sleep(127);  // half the waves stage late, so the control is red on every run
+     }
+ }
+ 
+ // Block (x, y) in launch order takes tile (bx, by): bands of BAND row blocks share each column block's weights.
++template <int BAND>
+ __device__ __forceinline__ void band(int& bx, int& by) {
+     const int cols = gridDim.x, rows = gridDim.y;
+     const int b = blockIdx.y * cols + blockIdx.x;
+@@ -133,12 +137,25 @@ struct Operand<true> {
+     using s_t = u32x2;
+ };
+ 
++// The code words a thread reads a step: both scale groups of its 32 K, or one (tall blocks).
++template <bool WHOLE>
++struct Codes {
++    using type = u32x4;
++};
++template <>
++struct Codes<false> {
++    using type = u32x2;
++};
++
+ // 8x1 waves (TM=2, TN=8): BF16 double-buffers X, FP8 single-buffers X; all 4 GEMMs <=192 VGPRs, 0 spills, 2 WG/CU.
+ // PAIR: seg[0] gate and seg[1] up of BN / 2 features a block, out = bf16(bf16(silu(g)) * u) with g and u the bf16
+ // products (ops/elementwise.hpp's tf_silu_mul on bf16 operands). F8: the FP8 arm.
+-template <bool PAIR, bool F8, bool REC, class Fault>
++template <bool PAIR, bool F8, bool REC, class Fault, int NW>
+ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s_t (*ws)[NK * 8 * 32]) {
++    static_assert(NW == 8 || (NW == TALL && !F8));
++    constexpr bool WHOLE = NW == 8;  // a thread unpacks both scale groups of its 32 K, or one of them
+     constexpr int WN = 1;
++    constexpr int BM = 32 * NW, BAND = WHOLE ? 4 : 1;
+     constexpr bool DBLX = !F8;
+     constexpr int WM = NW / WN;
+     constexpr int TM = BM / WM / 16;
+@@ -150,7 +167,7 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+     using BV = typename Operand<F8>::b_t;
+ 
+     int bx, by;
+-    band(bx, by);
++    band<BAND>(bx, by);
+     const int m0 = by * BM, n0 = bx * BN;
+     const int tid = threadIdx.x, lane = tid & 31;
+     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+@@ -170,7 +187,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+     // BU = 1: thread tid reads 16 code bytes (32 nibbles = 4 words) + 2 scale bytes for column c = tid & 127,
+     // half_k = tid >> 7 (0: k 0..31, 1: k 32..63). In REC mode sptr = wptr + sdelta avoids a second 64-bit pointer.
+     const int c = tid & 127;
+-    const int hk = tid >> 7;
++    const int hk = WHOLE ? tid >> 7 : (tid >> 7) & 1;
++    const int part = WHOLE ? 0 : tid >> 8;  // tall blocks: which 16 of the 32 K, a scale byte each
+     const Seg* wp = &sg;
+     int wcol = n0 - sg.n0 + c;
+     if constexpr (PAIR) {
+@@ -188,8 +206,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+         sptr = wp->s + static_cast<long long>(wcol) * (K / 16) + hk * 2;
+     }
+     const float cfold = F8 ? (1.0f / wp->c[wcol]) : 1.0f;
+-    // Fragment-order LDS index for word 0: (kk=2*hk)*256 + (nb=c>>4)*32 + (cn=c&15); zero bank conflicts on store & load.
+-    const int w_lds0 = (2 * hk) * 256 + ((c >> 4) * 32) + (c & 15);
++    // Fragment-order LDS index of word 0: (kk=2*hk+part)*256 + (nb=c>>4)*32 + (cn=c&15); no bank conflicts either way.
++    const int w_lds0 = (2 * hk + part) * 256 + ((c >> 4) * 32) + (c & 15);
+     auto nb_of = [&](int j) -> int {
+         if constexpr (PAIR && WN == 2) return (j & 1) + wn * 2 + (j >= 2 ? 4 : 0);
+         else return wn * TN + j;
+@@ -202,7 +220,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+         xrow[i] = a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * a.ldx * E + (KK / 2) * (lane >> 4);
+     }
+ 
+-    u32x4 rw;
++    using RW = typename Codes<WHOLE>::type;
++    RW rw;
+     uint32_t rs;
+     auto wfetch_rel = [&](int rel) {
+         if constexpr (REC) {
+@@ -210,10 +229,10 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+             const int sub = rel & 3;
+             const int wo = (sub == 0) ? 0 : (sub == 1) ? 1024 : (sub == 2) ? 256 : 1280;
+             const int so = (sub == 0) ? 0 : (sub == 1) ? 4 : (sub == 2) ? 128 : 132;
+-            rw = *reinterpret_cast<const u32x4*>(wptr + rb + wo);
++            rw = *reinterpret_cast<const RW*>(wptr + rb + wo + 8 * part);
+             rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + so);
+         } else {
+-            rw = *reinterpret_cast<const u32x4*>(wptr + static_cast<long long>(rel) * 32);
++            rw = *reinterpret_cast<const RW*>(wptr + static_cast<long long>(rel) * 32 + 8 * part);
+             rs = *reinterpret_cast<const uint16_t*>(sptr + static_cast<long long>(rel) * 4);
+         }
+     };
+@@ -221,6 +240,12 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+         if constexpr (F8) ws[buf][idx] = dq8_fp8(word, sc);
+         else ws[buf][idx] = dq8_bf16(word, sc);
+     };
++    auto scale0 = [&]() { return e4m3f((WHOLE ? rs : rs >> (8 * part)) & 0xffu) * cfold; };
++    auto scale1 = [&]() { return WHOLE ? e4m3f(rs >> 8) * cfold : 0.f; };
++    // word h of the thread's second scale group; tall blocks leave it to the other 256 threads
++    auto stash_hi = [&](int buf, int h, float sc) {
++        if constexpr (WHOLE) stash_w(buf, w_lds0 + 256 + 16 * h, rw[2 + h], sc);
++    };
+ 
+     f32x8 acc[TM][TN];
+ #pragma unroll
+@@ -232,12 +257,12 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+     if (steps > 0) {
+         wfetch_rel(0);
+         {
+-            const float s0 = e4m3f(rs & 0xffu) * cfold;
+-            const float s1 = e4m3f(rs >> 8) * cfold;
++            const float s0 = scale0();
++            const float s1 = scale1();
+             stash_w(0, w_lds0, rw[0], s0);
+             stash_w(0, w_lds0 + 16, rw[1], s0);
+-            stash_w(0, w_lds0 + 256, rw[2], s1);
+-            stash_w(0, w_lds0 + 272, rw[3], s1);
++            stash_hi(0, 0, s1);
++            stash_hi(0, 1, s1);
+         }
+         lds_sync<Fault>();
+         if (1 < steps) wfetch_rel(1);
+@@ -267,8 +292,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+             for (int kk = 0; kk < NK; ++kk) {
+                 const int cur = DBLX ? (kk & 1) : 0;
+                 if (kk == 1 && has_next) {
+-                    s0 = e4m3f(rs & 0xffu) * cfold;
+-                    s1 = e4m3f(rs >> 8) * cfold;
++                    s0 = scale0();
++                    s1 = scale1();
+                 }
+                 BV bv[2];
+ #pragma unroll
+@@ -277,10 +302,10 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+                     bv[1] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
+                     if (jb == 0 && has_next) {
+                         if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
+-                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
++                        else if (kk == 2) stash_hi(buf ^ 1, 0, s1);
+                     } else if (jb == 2 && has_next) {
+                         if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+-                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
++                        else if (kk == 2) stash_hi(buf ^ 1, 1, s1);
+                     }
+ #pragma unroll
+                     for (int i = 0; i < TM; ++i) {
+@@ -329,8 +354,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+             const bool hw2 = (s + t + 2 < steps);
+             float s0 = 0.f, s1 = 0.f;
+             if (hn) {
+-                s0 = e4m3f(rs & 0xffu) * cfold;
+-                s1 = e4m3f(rs >> 8) * cfold;
++                s0 = scale0();
++                s1 = scale1();
+             }
+             for (int kk = 0; kk < NK; ++kk) {
+                 const int cur = DBLX ? (kk & 1) : 0;
+@@ -361,8 +386,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+             if (hn) {
+                 stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                 stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+-                stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
+-                stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
++                stash_hi(buf ^ 1, 0, s1);
++                stash_hi(buf ^ 1, 1, s1);
+                 if (hw2) wfetch_rel(t + 2);
+                 lds_sync<Fault>();
+             }
+@@ -423,11 +448,11 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
+ }
+ 
+ // The layout is a launch argument; each layout gets its own loop, both on the same LDS.
+-template <bool PAIR, bool F8, class Fault = Exact>
++template <bool PAIR, bool F8, class Fault = Exact, int NW = mg_pre::NW>
+ __device__ __forceinline__ void gemm(const Args& a) {
+     __shared__ __attribute__((aligned(16))) typename Operand<F8>::s_t ws[2][NK * 8 * 32];
+-    if (a.rec) gemm_body<PAIR, F8, true, Fault>(a, ws);
+-    else gemm_body<PAIR, F8, false, Fault>(a, ws);
++    if (a.rec) gemm_body<PAIR, F8, true, Fault, NW>(a, ws);
++    else gemm_body<PAIR, F8, false, Fault, NW>(a, ws);
+ }
+ 
+ // The FP8 arm's activations: row r's e4m3 codes q = rne(x / sc[r]) with sc[r] = amax / 448 (1 for a zero row).
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index 60955c9a25..f058bf8c0f 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -41,6 +41,8 @@ const mg_prefill_traps = [_]Row{
+     affineTrap("tf_mg_pre_gemm_fp8", 256),
+     affineTrap("tf_mg_pre_swiglu_fp8", 256),
+     affineTrap("tf_mg_pre_quant_rows", 256),
++    affineTrap("tf_mg_pre_gemm_bf16_tall", 512),
++    affineTrap("tf_mg_pre_swiglu_bf16_tall", 512),
+ };
+ 
+ fn affineTrap(symbol: []const u8, bound: u32) Row {
+@@ -138,6 +140,8 @@ pub const unserved = [_][]const u8{
+     mg_prefill_traps[2].symbol,
+     mg_prefill_traps[3].symbol,
+     mg_prefill_traps[4].symbol,
++    mg_prefill_traps[5].symbol,
++    mg_prefill_traps[6].symbol,
+     "tf_tfq6_moe_prep_gu_a8",
+     "tf_tfq6_moe_gu_a8_wmma_fused",
+     "tf_tfq6_moe_down_a8_wmma_fused",
+diff --git a/zig/src/core/contract/hip_records_mg_prefill.zig b/zig/src/core/contract/hip_records_mg_prefill.zig
+index 2c750d7995..c5611ee715 100644
+--- a/zig/src/core/contract/hip_records_mg_prefill.zig
++++ b/zig/src/core/contract/hip_records_mg_prefill.zig
+@@ -15,6 +15,9 @@ pub const records = [_]Record{
+     // 256 x 128 outputs a 256-thread block, <=192 VGPRs, conflict-free LDS (32 KiB BF16 / 16 KiB FP8), 2 WG/CU
+     launch("tf_mg_pre_gemm_bf16", 256, .{ 192, 33, 32768, 256 }),
+     launch("tf_mg_pre_swiglu_bf16", 256, .{ 192, 40, 32768, 256 }),
++    // the exact arm's 512 rows on 16 waves, a block a WGP
++    launch("tf_mg_pre_gemm_bf16_tall", 512, .{ 186, 33, 32768, 512 }),
++    launch("tf_mg_pre_swiglu_bf16_tall", 512, .{ 192, 40, 32768, 512 }),
+     launch("tf_mg_pre_gemm_fp8", 256, .{ 187, 32, 16384, 256 }),
+     launch("tf_mg_pre_swiglu_fp8", 256, .{ 191, 42, 16384, 256 }),
+     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
+diff --git a/zig/src/hip/launches/mg_prefill.zig b/zig/src/hip/launches/mg_prefill.zig
+index 28d0bb5a49..b01745185b 100644
+--- a/zig/src/hip/launches/mg_prefill.zig
++++ b/zig/src/hip/launches/mg_prefill.zig
+@@ -53,6 +53,10 @@ comptime {
+ pub const block_n: c_int = 128;
+ pub const block_m: c_int = 256;
+ pub const threads: c_int = 256;
++/// The exact arm's tall block, for launches of `tall_from` rows or more in whole blocks: the same bytes, fewer unpacks.
++pub const tall_m: c_int = 512;
++pub const tall_threads: c_int = 512;
++pub const tall_from: c_int = 4096;
+ /// Threads a row of `quantRows`.
+ pub const quant_threads: c_int = 256;
+ /// K a staged step, both arms; the decode lane's records hold 256 K a column tile.
+@@ -60,15 +64,21 @@ pub const k_step: c_int = 64;
+ pub const k_record: c_int = 256;
+ 
+ /// Which arm and epilogue a launch runs; the default is the exact arm, and FP8 is reached only by asking for it.
+-pub const Mode = struct { pair: bool = false, fp8: bool = false };
++pub const Mode = struct { pair: bool = false, fp8: bool = false, tall: bool = false };
+ 
+-/// The modes of the exact launchers `gemm` and `swiglu`.
++/// The modes of the exact launchers `gemm` and `swiglu`, below `tall_from` rows.
+ pub const gemm_mode: Mode = .{};
+ pub const swiglu_mode: Mode = .{ .pair = true };
+ 
++/// The exact mode of a launch of `m` rows.
++pub fn exactMode(pair: bool, m: c_int) Mode {
++    return .{ .pair = pair, .tall = m >= tall_from and @rem(m, tall_m) == 0 };
++}
++
+ /// The symbol a mode launches, which `Kernels.load` resolves it from.
+ pub fn symbol(mode: Mode) [:0]const u8 {
+     if (mode.fp8) return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
++    if (mode.tall) return if (mode.pair) "tf_mg_pre_swiglu_bf16_tall" else "tf_mg_pre_gemm_bf16_tall";
+     return if (mode.pair) "tf_mg_pre_swiglu_bf16" else "tf_mg_pre_gemm_bf16";
+ }
+ 
+@@ -88,10 +98,12 @@ pub const Refusal = error{
+     ActivationStride,
+     Fp8Scales,
+     Fp8RowsOdd,
++    Fp8Tall,
+ };
+ 
+ /// Every rule of the kernel's shapes, before a launch.
+ pub fn validate(a: Args, mode: Mode) Refusal!void {
++    if (mode.fp8 and mode.tall) return error.Fp8Tall;
+     if (a.m < 1) return error.RowsBelowOne;
+     if (a.n < block_n or @rem(a.n, block_n) != 0) return error.ColumnsNotTiles;
+     if (a.k < k_step or @rem(a.k, k_step) != 0) return error.KNotSteps;
+@@ -121,14 +133,17 @@ pub fn validate(a: Args, mode: Mode) Refusal!void {
+     if (n0 != a.n) return error.SegmentsNotContiguous;
+ }
+ 
+-/// The launch's grid: a block a 128 columns (64 features of SwiGLU) by 256 rows.
+-pub fn grid(a: Args) hl.Dim3 {
+-    return .{ .x = @intCast(@divTrunc(a.n, block_n)), .y = @intCast(@divTrunc(a.m + block_m - 1, block_m)) };
++/// The launch's grid: a block a 128 columns (64 features of SwiGLU) by 256 rows, or 512 of a tall mode.
++pub fn grid(a: Args, mode: Mode) hl.Dim3 {
++    const rows = if (mode.tall) tall_m else block_m;
++    return .{ .x = @intCast(@divTrunc(a.n, block_n)), .y = @intCast(@divTrunc(a.m + rows - 1, rows)) };
+ }
+ 
+ pub const Kernels = struct {
+     gemm_bf16: Function,
+     swiglu_bf16: Function,
++    gemm_tall: Function,
++    swiglu_tall: Function,
+     gemm_fp8: Function,
+     swiglu_fp8: Function,
+     quant_rows: Function,
+@@ -141,6 +156,8 @@ pub const Kernels = struct {
+         return .{
+             .gemm_bf16 = try mod.function(symbol(gemm_mode)),
+             .swiglu_bf16 = try mod.function(symbol(swiglu_mode)),
++            .gemm_tall = try mod.function(symbol(.{ .tall = true })),
++            .swiglu_tall = try mod.function(symbol(.{ .pair = true, .tall = true })),
+             .gemm_fp8 = try mod.function(symbol(.{ .fp8 = true })),
+             .swiglu_fp8 = try mod.function(symbol(.{ .pair = true, .fp8 = true })),
+             .quant_rows = try mod.function("tf_mg_pre_quant_rows"),
+@@ -151,17 +168,20 @@ pub const Kernels = struct {
+     /// The function `symbol(mode)` loaded as.
+     pub fn function(k: *const Kernels, mode: Mode) Function {
+         if (mode.fp8) return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
++        if (mode.tall) return if (mode.pair) k.swiglu_tall else k.gemm_tall;
+         return if (mode.pair) k.swiglu_bf16 else k.gemm_bf16;
+     }
+ 
+     /// Exact arm: up to four projections of the rows, each into its own `Seg.y`.
+     pub fn gemm(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+-        return k.with(r, k.function(gemm_mode), a, gemm_mode, s);
++        const mode = exactMode(false, a.m);
++        return k.with(r, k.function(mode), a, mode, s);
+     }
+ 
+     /// Exact arm: SwiGLU of seg[0] (gate) and seg[1] (up), `n` their columns together, bf16 out into seg[0].y.
+     pub fn swiglu(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+-        return k.with(r, k.function(swiglu_mode), a, swiglu_mode, s);
++        const mode = exactMode(true, a.m);
++        return k.with(r, k.function(mode), a, mode, s);
+     }
+ 
+     /// Opt-in, lossy: `gemm` on `quantRows`' e4m3 rows (`x`, `xsc`, ldx = k) and e4m3-folded weights (`Seg.c`).
+@@ -195,7 +215,8 @@ pub const Kernels = struct {
+         try validate(a, mode);
+         var args: hl.Args = .{};
+         try args.add(a);
+-        try go(r, f, grid(a), .{ .x = @intCast(threads) }, s, &args);
++        const block = if (mode.tall) tall_threads else threads;
++        try go(r, f, grid(a, mode), .{ .x = @intCast(block) }, s, &args);
+     }
+ 
+     /// Launches on `s`; the counting stream runs nothing.
+@@ -249,7 +270,8 @@ test "mg_prefill's SwiGLU takes gate and up of equal width, bf16 out" {
+     var a = testArgs(&.{ 19968, 19968 }, 8192, 6656);
+     for (&a.seg) |*s| s.n0 = 0;
+     try validate(a, .{ .pair = true });
+-    try std.testing.expectEqual(hl.Dim3{ .x = 312, .y = 32 }, grid(a));
++    try std.testing.expectEqual(hl.Dim3{ .x = 312, .y = 32 }, grid(a, .{ .pair = true }));
++    try std.testing.expectEqual(hl.Dim3{ .x = 312, .y = 16 }, grid(a, exactMode(true, a.m)));
+     a.y_f32 = 1;
+     try std.testing.expectError(error.PairOutputNotBf16, validate(a, .{ .pair = true }));
+     a.y_f32 = 0;
+@@ -259,7 +281,17 @@ test "mg_prefill's SwiGLU takes gate and up of equal width, bf16 out" {
+ 
+ test "mg_prefill's grid is a block a 128 columns by 256 rows" {
+     const a = testArgs(&.{ 4096, 256, 256, 4096 }, 8191, 6656);
+-    try std.testing.expectEqual(hl.Dim3{ .x = 68, .y = 32 }, grid(a));
++    try std.testing.expectEqual(hl.Dim3{ .x = 68, .y = 32 }, grid(a, .{}));
++}
++
++test "mg_prefill's tall block takes whole 512-row launches from 4096 rows, exact arm only" {
++    for ([_]c_int{ 1, 512, 3584, 4095, 4097, 4352 }) |m| try std.testing.expect(!exactMode(false, m).tall);
++    for ([_]c_int{ 4096, 4608, 8192 }) |m| try std.testing.expect(exactMode(true, m).tall and !exactMode(true, m).fp8);
++    var a = testArgs(&.{128}, 4096, 256);
++    a.xsc = 1;
++    a.seg[0].c = 1;
++    try validate(a, .{ .tall = true });
++    try std.testing.expectError(error.Fp8Tall, validate(a, .{ .fp8 = true, .tall = true }));
+ }
+ 
+ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an explicit opt-in" {
+@@ -269,6 +301,7 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
+     try std.testing.expectEqualStrings("tf_mg_pre_swiglu_bf16", symbol(swiglu_mode));
+     for ([_]bool{ false, true }) |pair| {
+         try std.testing.expect(std.mem.indexOf(u8, symbol(.{ .pair = pair }), "fp8") == null);
++        try std.testing.expect(std.mem.indexOf(u8, symbol(exactMode(pair, tall_from)), "fp8") == null);
+         try std.testing.expect(std.mem.indexOf(u8, symbol(.{ .pair = pair, .fp8 = true }), "fp8") != null);
+     }
+     // function(mode) and load agree field for field, so a launcher's mode is the symbol it runs
+@@ -277,6 +310,10 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
+     k.swiglu_bf16.handle = @ptrFromInt(2);
+     k.gemm_fp8.handle = @ptrFromInt(3);
+     k.swiglu_fp8.handle = @ptrFromInt(4);
++    k.gemm_tall.handle = @ptrFromInt(5);
++    k.swiglu_tall.handle = @ptrFromInt(6);
++    try std.testing.expectEqual(k.gemm_tall.handle, k.function(exactMode(false, tall_from)).handle);
++    try std.testing.expectEqual(k.swiglu_tall.handle, k.function(exactMode(true, tall_from)).handle);
+     try std.testing.expectEqual(k.gemm_bf16.handle, k.function(gemm_mode).handle);
+     try std.testing.expectEqual(k.swiglu_bf16.handle, k.function(swiglu_mode).handle);
+     try std.testing.expectEqual(k.gemm_fp8.handle, k.function(.{ .fp8 = true }).handle);
+diff --git a/zig/tests/hip/contract_mg_prefill.zig b/zig/tests/hip/contract_mg_prefill.zig
+index 0e4fed9eee..4d305c27be 100644
+--- a/zig/tests/hip/contract_mg_prefill.zig
++++ b/zig/tests/hip/contract_mg_prefill.zig
+@@ -12,14 +12,16 @@ const g = core.contract.gates;
+ const mg = hip.mg_prefill;
+ 
+ pub const Layout = enum { native, records };
+-/// The default-off byte checks: the exact bytes again after an opt-in FP8 run, or from the records layout.
+-pub const Check = enum { untouched, layouts };
++/// The byte checks: the exact bytes again after an opt-in FP8 run, from the records layout, or from 256-row blocks.
++pub const Check = enum { untouched, layouts, short };
+ 
+ /// A registration: arm, epilogue, layout, output, a byte baseline, and a control's symbol and gate.
+ pub const Reg = struct {
+     name: []const u8,
+     arm: ref.Arm = .exact,
+     pair: bool = false,
++    /// The 512-row block, which `gemm` and `swiglu` launch from 4096 rows; here at every shape.
++    tall: bool = false,
+     layout: Layout = .native,
+     f32_out: bool = false,
+     bytes: bool = false,
+@@ -45,6 +47,12 @@ pub const registrations = [_]Reg{
+     .{ .name = base ++ "tf_mg_pre_gemm_bf16 (fp32 out): checkpoint layout == records bytes", .f32_out = true, .check = .layouts },
+     .{ .name = base ++ "tf_mg_pre_gemm_bf16 (bf16 out): checkpoint layout == records bytes", .check = .layouts },
+     .{ .name = base ++ "tf_mg_pre_swiglu_bf16: checkpoint layout == records bytes", .pair = true, .check = .layouts },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall (checkpoint layout, fp32 out)", .tall = true, .f32_out = true },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall (records, bf16 out)", .tall = true, .layout = .records },
++    .{ .name = base ++ "tf_mg_pre_swiglu_bf16_tall (records)", .tall = true, .pair = true, .layout = .records },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall == gemm_bf16 bytes (records, fp32 out)", .tall = true, .layout = .records, .f32_out = true, .check = .short },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall == gemm_bf16 bytes (checkpoint layout, bf16 out)", .tall = true, .check = .short },
++    .{ .name = base ++ "tf_mg_pre_swiglu_bf16_tall == swiglu_bf16 bytes (records)", .tall = true, .pair = true, .layout = .records, .check = .short },
+     .{ .name = "control: mg_prefill gemm without its LDS barriers", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_unordered", .gate = .shapes } },
+     .{ .name = "control: mg_prefill gemm without its last K step", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
+     .{ .name = "control: mg_prefill gemm summed in bf16", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .sums } },
+@@ -54,6 +62,9 @@ pub const registrations = [_]Reg{
+     .{ .name = "control: mg_prefill FP8 gemm without its last K step", .arm = .fp8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_fp8_short_tail", .gate = .shapes } },
+     .{ .name = "control: mg_prefill exact gemm summing in bf16 after an FP8 run", .f32_out = true, .check = .untouched, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .shapes } },
+     .{ .name = "control: mg_prefill records gemm without its last K step", .check = .layouts, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
++    .{ .name = "control: mg_prefill tall gemm without its last K step", .tall = true, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_tall_short_tail", .gate = .shapes } },
++    .{ .name = "control: mg_prefill tall swiglu without its last K step", .tall = true, .pair = true, .layout = .records, .control = .{ .symbol = "tf_ctl_mg_pre_tall_swiglu_short_tail", .gate = .shapes } },
++    .{ .name = "control: mg_prefill 256-row baseline without its last K step", .tall = true, .layout = .records, .check = .short, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
+ };
+ 
+ /// The `mg_prefill` contract entry (contract_families.zig): every registration, then the controls.
+@@ -130,6 +141,7 @@ fn spec(reg: Reg, profile: Profile) c.Spec {
+         .replaces = if (reg.check) |ch| switch (ch) {
+             .untouched => "its re-run (after tf_mg_pre_quant_rows and the FP8 kernel on the same inputs)",
+             .layouts => "its run (records layout)",
++            .short => "tf_mg_pre_gemm_bf16 or tf_mg_pre_swiglu_bf16 (256-row blocks)",
+         } else if (reg.bytes) "tf_mg_pre_gemm_bf16 (gate, up) then tf_silu_mul (bf16)" else null,
+         .served = served(reg, profile),
+         .tiles = .{ .{ .size = 256 }, .{ .size = n_unit, .step = n_unit, .min = n_unit }, k_tile },
+@@ -164,7 +176,7 @@ pub const Case = struct {
+     }
+ 
+     fn mode(t: *const Case) mg.Mode {
+-        return .{ .pair = t.reg.pair, .fp8 = t.reg.arm == .fp8 };
++        return .{ .pair = t.reg.pair, .fp8 = t.reg.arm == .fp8, .tall = t.reg.tall };
+     }
+ 
+     pub fn prepare(t: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+@@ -215,10 +227,7 @@ pub const Case = struct {
+         const fns = t.fns;
+         const a = t.args;
+         if (t.reg.arm == .fp8) try fns.quantRows(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
+-        const served_f = if (t.reg.pair)
+-            (if (t.reg.arm == .fp8) fns.swiglu_fp8 else fns.swiglu_bf16)
+-        else
+-            (if (t.reg.arm == .fp8) fns.gemm_fp8 else fns.gemm_bf16);
++        const served_f = fns.function(t.mode());
+         // a byte check's control is planted in its baseline run (again)
+         const f = if (t.reg.check != null) served_f else t.planted orelse served_f;
+         try fns.with(t.rig.r, f, a, t.mode(), h);
+@@ -294,9 +303,12 @@ pub const Case = struct {
+                 a.rec = 1;
+                 for (a.seg[0..nseg], t.rec_w[0..nseg]) |*sg, w| sg.* = .{ .w = w, .s2 = sg.s2, .y = 0, .ldy = sg.ldy, .n0 = sg.n0, .n = sg.n };
+             },
++            .short => {},
+         }
++        var base_mode = t.mode();
++        if (check == .short) base_mode.tall = false;
+         try t.scratchOutputs(&a);
+-        try fns.with(t.rig.r, t.planted orelse fns.function(t.mode()), a, t.mode(), h);
++        try fns.with(t.rig.r, t.planted orelse fns.function(base_mode), a, base_mode, h);
+         var out: std.ArrayList(u8) = .empty;
+         for (a.seg[0..if (t.reg.pair) 1 else nseg]) |sg| try out.appendSlice(t.arena.allocator(), try t.rig.bytes(sg.y, t.outLen(sg)));
+         return out.items;

@@ -1,0 +1,382 @@
+From 841596a46d5d82fa400bfc290b5996722ffddb24 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:35:40 +0700
+Subject: [PATCH 086/146] hip_serve draft: run Muse Glimmer's NVFP4 DFlash-2
+ assistant
+
+Blocks of 8 to 16; a dflash_config that scales or caps draft logits is
+refused (the frame uses the head's own); a ModelOpt drafter loads as stored,
+NVFP4 where it carries group scales and BF16 where ModelOpt left a projection
+out. draft-parity-hip-gpu-test runs a reference's first round (its taps, the
+anchor) through the drafter and compares candidates and the selector walk.
+---
+ zig/build/hip.zig                           |  13 ++
+ zig/src/hip_serve/draft/config.zig          |  15 +-
+ zig/src/hip_serve/draft/config_test.zig     |  40 +++++-
+ zig/src/hip_serve/draft/parity_gpu_test.zig | 150 ++++++++++++++++++++
+ zig/src/hip_serve/draft/weights.zig         |  37 ++++-
+ 5 files changed, 248 insertions(+), 7 deletions(-)
+ create mode 100644 zig/src/hip_serve/draft/parity_gpu_test.zig
+
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index 9b278d59c8..26bdf004e3 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -265,6 +265,17 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+     qwen3_run.has_side_effects = true; // the checkpoints and oracle files named by TF_QWEN3_* are not cached inputs
+     b.step("qwen3-hip-gpu-build", "Compile the Qwen3 dense GPU checks without running them").dependOn(&qwen3_gpu.step);
+     b.step("qwen3-hip-gpu-test", "Qwen3 lastRows on the GPU against transformers (TF_QWEN3_EMBED_*, TF_QWEN3_RERANK_*)").dependOn(&qwen3_run.step);
++    const draft_parity = b.addTest(.{ .root_module = b.createModule(.{
++        .root_source_file = b.path("zig/src/hip_serve/draft/parity_gpu_test.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .imports = &.{ .{ .name = "hip", .module = gpu.hip }, .{ .name = "core", .module = gpu.core }, .{ .name = "lanes", .module = gpu.lanes }, .{ .name = "hip_serve", .module = gpu.serve } },
++    }) });
++    const draft_parity_run = b.addRunArtifact(draft_parity);
++    draft_parity_run.has_side_effects = true; // the checkpoints and cases TF_DRAFT_PARITY_* name are not cached inputs
++    b.step("draft-parity-hip-gpu-build", "Compile the DFlash2 drafter's first-round parity check without running it").dependOn(&draft_parity.step);
++    b.step("draft-parity-hip-gpu-test", "The DFlash2 drafter's first round against reference taps (TF_DRAFT_PARITY_*)").dependOn(&draft_parity_run.step);
+     @import("flashnext_gpu.zig").draftBatch(b, target, optimize, gpu);
+     const parse_object = compile(b, .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = device_lib }, hip_arch, b.path("zig/kernels/hip/ops/vision.hip"), "parse-vision.hsaco");
+     @import("nemotron_parse_gpu.zig").gpuTests(b, target, host.hip, parse_object);
+@@ -348,6 +359,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+ const checksExe = hip_tools.checksExe;
+ const clefExe = hip_tools.clefExe;
+ pub const Engine = struct {
++    core: *std.Build.Module,
+     hip: *std.Build.Module,
+     lanes: *std.Build.Module,
+     api: *std.Build.Module,
+@@ -473,6 +485,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
+         },
+     });
+     return .{
++        .core = core,
+         .hip = hip,
+         .lanes = lanes,
+         .api = api,
+diff --git a/zig/src/hip_serve/draft/config.zig b/zig/src/hip_serve/draft/config.zig
+index 02fe4ce302..689bac5834 100644
+--- a/zig/src/hip_serve/draft/config.zig
++++ b/zig/src/hip_serve/draft/config.zig
+@@ -7,6 +7,8 @@ pub const tap_window = 2048;
+ pub const max_top = 20;
+ /// Most drafter layers and taps the engine runs.
+ pub const max_layers = 8;
++/// The widest block a frame runs: a stream holds its drafts after the pending row (context.most_held).
++pub const max_block = 16;
+ 
+ /// A drafter's tapped layers and ring depth, shared by every HIP family that fills a tap ring.
+ pub const Taps = struct {
+@@ -133,10 +135,13 @@ pub const Config = struct {
+             if (std.mem.indexOfScalar(u32, c.taps[0..i], c.taps[i]) != null) return error.BadDraftConfig;
+         }
+         c.n_taps = taps.array.items.len;
+-        // what the kernels fix: the head width, two-tap convolutions, a block of 8, the selector's top-k within a row
++        // what the kernels fix: the head width, two-tap convolutions, a block of 8 to 16, the selector's top-k within a row
+         const kernel = try int(d.object, "conv_kernel_size");
+-        if (c.head_dim != 128 or kernel != 2 or c.block != 8 or c.topk > max_top or c.mask >= c.vocab)
++        if (c.head_dim != 128 or kernel != 2 or c.block < 8 or c.block > max_block or c.topk > max_top or c.mask >= c.vocab)
+             return error.UnsupportedDraftConfig;
++        // draft logits are the head's own: a drafter that scales or caps them is one the frame does not run
++        if (d.object.get("output_multiplier")) |v| if ((try number(v)) != 1.0) return error.UnsupportedDraftConfig;
++        if (d.object.get("final_logit_softcapping")) |v| if (v != .null) return error.UnsupportedDraftConfig;
+         if (c.hidden != target.hidden or c.vocab != target.vocab or c.hidden % 256 != 0 or c.hidden % c.group != 0)
+             return error.UnsupportedDraftConfig;
+         if (c.heads % c.kv_heads != 0 or c.layers > max_layers) return error.UnsupportedDraftConfig;
+@@ -173,7 +178,11 @@ fn positive(o: std.json.ObjectMap, key: []const u8) !f32 {
+ }
+ 
+ fn num(o: std.json.ObjectMap, key: []const u8) !f64 {
+-    return switch (o.get(key) orelse return error.BadDraftConfig) {
++    return number(o.get(key) orelse return error.BadDraftConfig);
++}
++
++fn number(v: std.json.Value) !f64 {
++    return switch (v) {
+         .integer => |i| @floatFromInt(i),
+         .float => |f| f,
+         else => error.BadDraftConfig,
+diff --git a/zig/src/hip_serve/draft/config_test.zig b/zig/src/hip_serve/draft/config_test.zig
+index fed412f6dc..a13bed08f3 100644
+--- a/zig/src/hip_serve/draft/config_test.zig
++++ b/zig/src/hip_serve/draft/config_test.zig
+@@ -90,7 +90,8 @@ test "the ring holds the window and a whole block more" {
+ test "shapes the kernels do not run are refused" {
+     try refused(error.UnsupportedDraftConfig, "\"head_dim\": 128", "\"head_dim\": 64");
+     try refused(error.UnsupportedDraftConfig, "\"conv_kernel_size\": 2", "\"conv_kernel_size\": 3");
+-    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 16");
++    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 17");
++    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 4");
+     try refused(error.UnsupportedDraftConfig, "\"selector_top_k\": 16", "\"selector_top_k\": 21");
+     try refused(error.UnsupportedDraftConfig, "\"mask_token_id\": 248070", "\"mask_token_id\": 248320");
+     try refused(error.UnsupportedDraftConfig, "\"conv_group_size\": 16", "\"conv_group_size\": 3");
+@@ -142,3 +143,40 @@ test "is_causal defaults to false, accepts booleans, and refuses non-boolean val
+     try refused(error.BadDraftConfig, "\"vocab_size\": 248320}", "\"is_causal\": \"true\", \"vocab_size\": 248320}");
+     try refused(error.BadDraftConfig, "\"vocab_size\": 248320}", "\"is_causal\": null, \"vocab_size\": 248320}");
+ }
++
++/// Muse Glimmer 1.5 30B's geometry and its NVFP4 assistant's config.json, the fields the parser reads.
++const muse: config.Target = .{ .hidden = 6656, .layers = 52, .vocab = 202048 };
++const muse_assistant =
++    \\{"dflash_config": {"block_size": 16, "mask_token_id": 201818, "target_layer_ids": [1, 13, 25, 37, 49],
++    \\  "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16},
++    \\ "head_dim": 128, "hidden_size": 6656, "intermediate_size": 19968, "num_attention_heads": 32,
++    \\ "num_hidden_layers": 5, "num_key_value_heads": 8, "rms_norm_eps": 1e-05, "is_causal": false,
++    \\ "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "sliding_window": 2048,
++    \\ "vocab_size": 202048}
++;
++
++test "Muse Glimmer's assistant parses with its block of 16 and its taps" {
++    const c = try Config.parse(gpa, muse_assistant, muse);
++    try std.testing.expectEqual(@as(usize, 16), c.block);
++    try std.testing.expectEqual(@as(u32, 201818), c.mask);
++    try std.testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, c.tapLayers());
++    try std.testing.expectEqual(@as(usize, 1664), c.dynamic());
++    try std.testing.expectEqual(@as(f32, 5e5), c.theta);
++    try std.testing.expect(c.ringRows() >= c.window + c.block);
++}
++
++test "a drafter that scales or caps its logits is refused; the defaults written out are not" {
++    const at = "\"block_size\": 16,";
++    for ([_][]const u8{ "\"output_multiplier\": 0.196,", "\"final_logit_softcapping\": 20.0," }) |extra| {
++        const i = std.mem.indexOf(u8, muse_assistant, at).? + at.len;
++        const bytes = try std.mem.concat(gpa, u8, &.{ muse_assistant[0..i], extra, muse_assistant[i..] });
++        defer gpa.free(bytes);
++        try std.testing.expectError(error.UnsupportedDraftConfig, Config.parse(gpa, bytes, muse));
++    }
++    for ([_][]const u8{ "\"output_multiplier\": 1.0,", "\"final_logit_softcapping\": null," }) |extra| {
++        const i = std.mem.indexOf(u8, muse_assistant, at).? + at.len;
++        const bytes = try std.mem.concat(gpa, u8, &.{ muse_assistant[0..i], extra, muse_assistant[i..] });
++        defer gpa.free(bytes);
++        _ = try Config.parse(gpa, bytes, muse);
++    }
++}
+diff --git a/zig/src/hip_serve/draft/parity_gpu_test.zig b/zig/src/hip_serve/draft/parity_gpu_test.zig
+new file mode 100644
+index 0000000000..c3996f6427
+--- /dev/null
++++ b/zig/src/hip_serve/draft/parity_gpu_test.zig
+@@ -0,0 +1,150 @@
++//! The HIP drafter's first round against a reference's: its taps absorbed, one block held, candidates and walk compared.
++//! TF_DRAFT_PARITY_TARGET (the target checkpoint: embedding and head), TF_DRAFT_PARITY_DRAFTER (the drafter) and
++//! TF_DRAFT_PARITY_CASES (a directory of `<name>.taps`, the reference's BF16 tap rows, and `<name>.json`: prompt_len,
++//! anchor, draft, cand, unary of its first round) name the inputs; without them the check skips.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const lanes = @import("lanes");
++const serve = @import("hip_serve");
++
++/// No per-thread alternate signal stack: its thread-local leaves HIP's threads too little stack to start.
++pub const std_options: std.Options = .{ .signal_stack_size = null };
++
++const t = std.testing;
++const gpa = t.allocator;
++const draft = serve.draft;
++const dr = lanes.drafter;
++
++/// Tap ring rows the check uploads: every case's prompt fits.
++const ring_rows = 1024;
++
++fn env(a: std.mem.Allocator, key: []const u8) !?[]u8 {
++    return t.environ.getAlloc(a, key) catch |err| switch (err) {
++        error.EnvironmentVariableMissing => null,
++        else => err,
++    };
++}
++
++const Case = struct {
++    prompt_len: usize,
++    anchor: u32,
++    draft: []const u32,
++    cand: []const []const u32,
++    unary: []const []const f64,
++};
++
++/// The target's embedding or head as stored (ModelOpt NVFP4).
++fn projection(up: *const hip.Upload, ck: *core.Checkpoint, key: []const u8) !hip.quant.Projection {
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const h = try hip.quant.nvfp4.read(arena.allocator(), ck, key);
++    const v = try hip.quant.nvfp4.view(try hip.quant.nvfp4.upload(up.uploader(), h), false);
++    return .{ .n = v.n, .k = v.k, .nvfp4 = v.matrix };
++}
++
++test "the drafter's first round matches the reference's candidates and walk" {
++    var arena_state: std.heap.ArenaAllocator = .init(gpa);
++    defer arena_state.deinit();
++    const a = arena_state.allocator();
++    const target_dir = (try env(a, "TF_DRAFT_PARITY_TARGET")) orelse return error.SkipZigTest;
++    const drafter_dir = (try env(a, "TF_DRAFT_PARITY_DRAFTER")) orelse return error.SkipZigTest;
++    const cases_dir = (try env(a, "TF_DRAFT_PARITY_CASES")) orelse return error.SkipZigTest;
++
++    var r = try hip.Runtime.open();
++    defer r.close();
++    var ctx = try hip.Context.init(&r, 0);
++    defer ctx.deinit();
++    var stream = try hip.Stream.init(&r);
++    defer stream.deinit();
++    var lib = try hip.Launcher.load(&r, .{ .products = .{ .gfx12 = true } }, hip.kernels.images);
++    defer lib.unload();
++    if (hip.caps.Caps.of(hip.kernels.arch).?.act != .bf16) return error.SkipZigTest;
++
++    var buffers: std.ArrayList(hip.DeviceBuffer) = .empty;
++    defer {
++        for (buffers.items) |*b| b.free();
++        buffers.deinit(gpa);
++    }
++    const up: hip.Upload = .{ .r = &r, .buffers = &buffers, .gpa = gpa };
++    var ck = try core.Checkpoint.openModelPrefixes(gpa, t.io, target_dir, &.{ "lm_head", "model.language_model.embed_tokens" });
++    defer ck.close();
++    const embed = try projection(&up, &ck, "model.language_model.embed_tokens");
++    const head = try projection(&up, &ck, "lm_head");
++
++    const c0 = try serve.draft_config.Config.read(gpa, t.io, drafter_dir, .{ .hidden = embed.k, .layers = 52, .vocab = embed.n });
++    var taps: serve.draft_config.Taps = .{ .rows = ring_rows };
++    for (c0.tapLayers(), 0..) |l, i| taps.layers[i] = l;
++    taps.n = c0.n_taps;
++    const target: draft.Target = .{
++        .driver = &r,
++        .lib = &lib,
++        .stream = stream,
++        .act = .bf16,
++        .spec = .{ .hidden = embed.k, .layers = 52, .vocab = embed.n },
++        .embed = embed,
++        .head = head,
++        .taps = &taps,
++    };
++    const d = try draft.Draft.init(gpa, t.io, target, drafter_dir, 1);
++    defer d.deinit();
++    const drafter = d.drafter();
++    const c = d.c;
++    const row_bytes = c.n_taps * c.hidden * 2;
++    var ring = try hip.DeviceBuffer.alloc(&r, ring_rows * row_bytes);
++    defer ring.free();
++
++    var dir = try std.Io.Dir.cwd().openDir(t.io, cases_dir, .{ .iterate = true });
++    defer dir.close(t.io);
++    var names: std.ArrayList([]const u8) = .empty;
++    var it = dir.iterate();
++    while (try it.next(t.io)) |e| if (std.mem.endsWith(u8, e.name, ".json")) try names.append(a, try a.dupe(u8, e.name[0 .. e.name.len - 5]));
++    std.mem.sort([]const u8, names.items, {}, struct {
++        fn lt(_: void, x: []const u8, y: []const u8) bool {
++            return std.mem.lessThan(u8, x, y);
++        }
++    }.lt);
++    if (names.items.len == 0) return error.NoCases;
++
++    var failed = false;
++    for (names.items) |name| {
++        const json = try dir.readFileAlloc(t.io, try std.fmt.allocPrint(a, "{s}.json", .{name}), a, .limited(1 << 22));
++        const case = try std.json.parseFromSliceLeaky(Case, a, json, .{ .ignore_unknown_fields = true });
++        const n = case.prompt_len;
++        const tap_bytes = try dir.readFileAlloc(t.io, try std.fmt.allocPrint(a, "{s}.taps", .{name}), a, .limited(ring_rows * row_bytes));
++        if (tap_bytes.len != n * row_bytes or n > ring_rows) return error.BadCase;
++        try ring.upload(0, tap_bytes);
++
++        var s: lanes.Stream = undefined;
++        try drafter.vtable.open(drafter.ptr, &s);
++        defer drafter.vtable.release(drafter.ptr, &s);
++        const features: lanes.backend.Features = .{ .buffer = ring.base(), .rows = @intCast(n), .row_bytes = @intCast(row_bytes), .space = .device, .dtype = .bf16 };
++        try drafter.vtable.absorb(drafter.ptr, &.{.{ .stream = &s, .features = features, .start = 0, .follow = &.{} }});
++        const per = c.block - 1;
++        // the anchor sits at position n, the context's end; a hold names the position after it
++        try drafter.vtable.hold(drafter.ptr, &.{.{ .stream = &s, .pending = case.anchor, .position = n + 1, .depth = @intCast(per) }});
++        const held = try a.alloc(u32, per);
++        try drafter.vtable.held(drafter.ptr, &.{&s}, &.{held});
++
++        const top_ids = std.mem.bytesAsSlice(u32, d.scalars.bytes[d.layout.top_ids..][0 .. 4 * per * c.topk]);
++        var top1: usize = 0;
++        var overlap: usize = 0;
++        var worst: f64 = 0;
++        for (0..per) |step| {
++            const ids = top_ids[step * c.topk ..][0..c.topk];
++            const vals = d.logits[step * c.topk ..][0..c.topk];
++            // the device's top-k comes unsorted: compare each side's best logit
++            if (ids[std.mem.indexOfMax(f32, vals)] == case.cand[step][std.mem.indexOfMax(f64, case.unary[step])]) top1 += 1;
++            for (ids, vals) |id, v| for (case.cand[step], case.unary[step]) |rid, rv| if (id == rid) {
++                overlap += 1;
++                worst = @max(worst, @abs(@as(f64, v) - rv));
++            };
++        }
++        var walk: usize = 0;
++        while (walk < per and held[walk] == case.draft[walk]) walk += 1;
++        std.debug.print("parity {s}: n={d} anchor={d} top1={d}/{d} overlap={d}/{d} unary_maxabs={d:.4} walk_prefix={d}/{d} held={any}\n", .{ name, n, case.anchor, top1, per, overlap, per * c.topk, worst, walk, per, held });
++        // the walk is what verify sees; bf16 drift flips near-tied unary top-1s deep in the block, which the selector settles
++        if (walk < per or overlap * 16 < per * c.topk * 14) failed = true;
++    }
++    if (failed) return error.ParityMismatch;
++}
+diff --git a/zig/src/hip_serve/draft/weights.zig b/zig/src/hip_serve/draft/weights.zig
+index 1858d07bfd..e2b13a0bfd 100644
+--- a/zig/src/hip_serve/draft/weights.zig
++++ b/zig/src/hip_serve/draft/weights.zig
+@@ -1,4 +1,5 @@
+-//! The DFlash2 drafter's weights on the HIP device: projections quantized to MLX affine-4 g64 on the host.
++//! The DFlash2 drafter's weights on the HIP device: a BF16 checkpoint's projections quantized to MLX affine-4 g64 on
++//! the host, a ModelOpt checkpoint's as stored (NVFP4 where it quantized them, BF16 where it left them out).
+ const std = @import("std");
+ const hip = @import("hip");
+ const core = @import("core");
+@@ -165,19 +166,49 @@ pub fn quantize(gpa: std.mem.Allocator, w: []align(1) const u16, n: usize, k: us
+     return .{ .words = words, .scales = scales, .biases = biases, .n = n, .k = k };
+ }
+ 
++/// How a checkpoint keeps its projections: BF16 the loader quantizes, or ModelOpt's as it wrote them.
++pub const Stored = enum { bf16, modelopt };
++
++/// A ModelOpt checkpoint quantizes fc, which every DFlash2 drafter has: its group scales name the format.
++pub fn stored(ck: *const core.Checkpoint) Stored {
++    return if (ck.has("fc.weight_scale")) .modelopt else .bf16;
++}
++
+ const Loader = struct {
+     gpa: std.mem.Allocator,
+     up: hip.Upload,
+     ck: *core.Checkpoint,
++    stored: Stored,
+ 
+-    /// A bf16 (n, k) tensor quantized on the host and uploaded as an MLX projection.
++    /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
+     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
++        if (l.stored == .modelopt) return l.kept(name, n, k);
+         const t = try l.ck.expect(name, .bf16, &.{ n, k });
+         var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
+         defer q.deinit(l.gpa);
+         return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
+     }
+ 
++    /// A ModelOpt projection as stored: NVFP4 where `name`'s group scales sit beside it, else its BF16 rows.
++    fn kept(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
++        const suffix = ".weight";
++        if (!std.mem.endsWith(u8, name, suffix)) return error.BadDraftWeights;
++        const key = name[0 .. name.len - suffix.len];
++        var buf: [96]u8 = undefined;
++        if (!l.ck.has(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}))) {
++            const t = try l.ck.expect(name, .bf16, &.{ n, k });
++            return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .dense = .{ .weight = t } }), false);
++        }
++        var arena: std.heap.ArenaAllocator = .init(l.gpa);
++        defer arena.deinit();
++        const h = try quant.nvfp4.read(arena.allocator(), l.ck, key);
++        const w = h.weight;
++        if (w.rank != 2 or w.shape[0] != n or w.shape[1] * 2 != k or h.scale.shape[1] * quant.nvfp4.group != k)
++            return error.UnexpectedTensor;
++        const v = try quant.nvfp4.view(try quant.nvfp4.upload(l.up.uploader(), h), false);
++        return .{ .n = v.n, .k = v.k, .nvfp4 = v.matrix };
++    }
++
+     /// A bf16 vector widened to fp32 on the device, as the target keeps its norms.
+     fn vector(l: Loader, name: []const u8, shape: []const usize) !u64 {
+         const t = try l.ck.expect(name, .bf16, shape);
+@@ -200,7 +231,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []co
+     defer ck.close();
+     var w: Weights = .{ .gpa = gpa };
+     errdefer w.deinit();
+-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck };
++    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck) };
+     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
+     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
+     w.final_norm = try l.vector("norm.weight", &.{s.hidden});

@@ -1,0 +1,205 @@
+From b7cd398d16225ce0d7f5d465dd0249ead1c41a25 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:49:12 +0700
+Subject: [PATCH 038/146] muse_glimmer: pre-FFN add and RMS norm hand gate|up
+ its two-term rows
+
+With TF_MG_MLP4=two the prompt pass ran tf_add_rms_rows_bf16h_f32w and then
+tf_mg4_quant_row2 over the same normed rows. tf_mg4_add_rms_quant2 does both
+in one launch: the add and norm exactly as add_rms_h, then the per-token
+amax, g = 2688/amax and the hi and lo NVFP4 blocks of quant_row2 from the
+packed bf16 values in registers, so h, codes, scales and inv are the same
+bytes and the normed rows are never stored (y stays optional).
+
+The forward takes it only on the two-term gate|up path; gateUp2Rows is the
+product half of gateUp2. Every other mode keeps the two launches.
+---
+ zig/kernels/cuda/muse_glimmer_w4a4.cu         | 94 +++++++++++++++++++
+ .../families/muse_glimmer/cuda_q/forward.zig  |  9 +-
+ .../families/muse_glimmer/cuda_q/kernels.zig  | 19 ++++
+ 3 files changed, 119 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4.cu b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+index 0692fa2e00..d358d6cb0e 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4.cu
++++ b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+@@ -8,6 +8,7 @@
+ #include "common/l2_policy.cuh"
+ #include "common/qmm_frag.cuh"
+ #include "common/act.cuh"
++#include "norms_tail.cuh"
+ 
+ namespace tf_mg4 {
+ 
+@@ -401,6 +402,99 @@ extern "C" __global__ void __launch_bounds__(256)
+     }
+ }
+ 
++// tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
++extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
++    tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
++                          const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
++                          int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
++                          float* __restrict__ inv) {
++    constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
++    tf_common::pdl_wait();  // the previous kernel's rows first
++    tf_common::pdl_launch();
++    const int row = blockIdx.x;
++    const int64_t at = static_cast<int64_t>(row) * width;
++    const int chunks = width / 8;
++    float v[MOST][8], wv[MOST][8];
++    uint4 xp[MOST], rp[MOST];
++#pragma unroll
++    for (int j = 0; j < MOST; ++j) {  // every load issued before any is used
++        const int c = threadIdx.x + j * NT;
++        if (c < chunks) {
++            xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
++            rp[j] = reinterpret_cast<const uint4*>(r + at)[c];
++            const float4 a = reinterpret_cast<const float4*>(w + 8 * c)[0];
++            const float4 b = reinterpret_cast<const float4*>(w + 8 * c)[1];
++            wv[j][0] = a.x, wv[j][1] = a.y, wv[j][2] = a.z, wv[j][3] = a.w;
++            wv[j][4] = b.x, wv[j][5] = b.y, wv[j][6] = b.z, wv[j][7] = b.w;
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < MOST; ++j) {
++        const int c = threadIdx.x + j * NT;
++        if (c < chunks) {
++            float rv[8];
++            tf_common::unpack8(xp[j], v[j]);
++            tf_common::unpack8(rp[j], rv);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(v[j][i], rv[i]);
++            const uint4 hp = tf_common::pack8(v[j]);
++            reinterpret_cast<uint4*>(h + at)[c] = hp;
++            tf_common::unpack8(hp, v[j]);  // the norm reads h as stored
++        }
++    }
++    float part = 0.f;
++#pragma unroll
++    for (int j = 0; j < MOST; ++j)
++        if (threadIdx.x + j * NT < chunks)
++#pragma unroll
++            for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
++    const float rs = tf_rms_tail::inv_rms<true>(part, width, eps);
++    float amax = 0.0f;
++#pragma unroll
++    for (int j = 0; j < MOST; ++j) {
++        const int c = threadIdx.x + j * NT;
++        float o[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) o[i] = __fmul_rn(__fmul_rn(v[j][i], rs), wv[j][i]);
++        const uint4 yp = tf_common::pack8(o);
++        if (c < chunks) {
++            if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
++            tf_common::unpack8(yp, v[j]);  // the quantizer reads y as stored
++#pragma unroll
++            for (int i = 0; i < 8; ++i) amax = tf_mg4::max_nan(amax, fabsf(v[j][i]));
++        }
++    }
++#pragma unroll
++    for (int o = 16; o; o >>= 1) amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++    __shared__ float red[NT / 32];
++    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
++    __syncthreads();
++    amax = red[0];
++#pragma unroll
++    for (int k = 1; k < NT / 32; ++k) amax = tf_mg4::max_nan(amax, red[k]);
++    const float g = 2688.0f / fmaxf(amax, 1e-12f);
++    if (threadIdx.x == 0) inv[row] = 1.0f / g;
++    // a 16-input block is chunks 2b and 2b + 1: this lane's and its odd neighbour's, at the same j
++#pragma unroll
++    for (int j = 0; j < MOST; ++j) {
++        const int c = threadIdx.x + j * NT;
++        float f[16];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            f[i] = v[j][i];
++            f[8 + i] = __shfl_xor_sync(0xffffffffu, v[j][i], 1);
++        }
++        if (c < chunks && (c & 1) == 0) {
++            const int blk = c / 2, at2 = (blk >> 2) * 8 + (blk & 3);
++            uint2 q;
++            uint32_t sf = tf_mg4::block4f<true>(f, g, q);
++            tf_mg4::put(codes, scales, row, at2, 2 * width, q, sf);
++            sf = tf_mg4::block4f<false>(f, g, q);
++            tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
++        }
++    }
++}
++
+ #define TF_MG4_ARGS                                                                                                   \
+     const uint8_t *__restrict__ codes, const uint8_t *__restrict__ xs, const float *__restrict__ inv,                \
+         const uint32_t *__restrict__ w, const uint8_t *__restrict__ ws, float alpha, const uint32_t *__restrict__ w2, \
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index d5970c2495..ef926e5d97 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -380,14 +380,17 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+         try p.attnProject(l.o, false, x.y, x.o, rows);
+         try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
+-        try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++        // TF_MG_MLP4=two: the pre-FFN norm hands gate|up its two-term rows directly (addRmsQuant2, the same bytes)
++        const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
++        if (two != null) {
++            try k.w4a4.?.addRmsQuant2(s, x.r, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
++        } else try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+ 
+         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+         const w4a4 = if (mlp4) mlpW4a4(l) else null;
+-        const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+         if (two) |gu| {
+             // two-term gate|up rows with the SwiGLU epilogue, then down as TF_MG_DOWN4 takes it
+-            try k.w4a4.?.gateUp2(s, x.x, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
++            try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+             try p.mlpDown(l, rows);
+         } else if (w4a4) |ws| {
+             if (k.mlp4 == .gate_up) {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 519b108292..4a7299e25d 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -219,6 +219,7 @@ pub const W4a4 = struct {
+     gemm2_narrow: Function,
+     gemm_swiglu_decode: Function,
+     gemm2_swiglu: Function,
++    add_rms_quant2: Function,
+ 
+     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
+     pub const Scales = enum { static, token };
+@@ -260,6 +261,7 @@ pub const W4a4 = struct {
+             .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
+             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
+             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
++            .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
+         };
+         try q.gemm.allowDynamicShared(smem);
+         try q.gemm_narrow.allowDynamicShared(smem_narrow);
+@@ -304,9 +306,26 @@ pub const W4a4 = struct {
+     /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
+     pub fn gateUp2(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+         try q.quantize2(s, x, gate.k, gate.k, rows, codes, sf, inv);
++        try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
++    }
++
++    /// gateUp2 on rows already quantized (addRmsQuant2): the GEMM alone.
++    pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+         try product(s, q.gemm2_swiglu, smem2, 128, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows);
+     }
+ 
++    /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
++    pub fn addRmsQuant2(q: *const W4a4, s: Stream, x: u64, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
++        if (width % 64 != 0 or width > 8192) return error.RowShape;
++        if (rows == 0) return;
++        var a: Args = .{};
++        for ([_]u64{ x, r, w, h, y orelse 0 }) |v| a.add(v);
++        a.add(int(width));
++        a.add(eps);
++        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
++        try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
++    }
++
+     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
+     fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
+         return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);

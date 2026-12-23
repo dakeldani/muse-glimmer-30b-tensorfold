@@ -1,0 +1,357 @@
+From d2a58110519fa0b32effa8b036d53e07b484fbe6 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:20:46 +0700
+Subject: [PATCH 088/146] hip: the DFlash-2 drafter's NVFP4 projections and
+ Muse Glimmer's head on gfx12 WMMA records
+
+quant.nvfp4.Matrix gains records (hip.nvfp4_wmma's load-time layout, the
+same bytes): hip.ops project routes such a projection to the WMMA kernel
+with an f32 or BF16 epilogue. The HIP DFlash-2 drafter packs its ModelOpt
+NVFP4 projections into records on gfx12 and reads Muse Glimmer's head
+records in place: a 16-row drafter block falls from 140.8 ms to 7.7 ms on
+gfx1201. Verify windows are timed after a warm spin; Draft.init logs its
+timed holds. The parity build steps move to zig/build/draft_hip_gpu.zig.
+---
+ zig/build/draft_hip_gpu.zig                 | 18 +++++++++
+ zig/build/hip.zig                           | 14 +------
+ zig/src/core/contract/hip_records_embed.zig |  3 +-
+ zig/src/core/quant/nvfp4.zig                |  2 +
+ zig/src/families/muse_glimmer/hip/draft.zig | 23 ++++++-----
+ zig/src/hip/ops/project.zig                 | 12 ++++++
+ zig/src/hip_serve/draft/config.zig          |  2 +-
+ zig/src/hip_serve/draft/draft.zig           |  3 +-
+ zig/src/hip_serve/draft/parity_gpu_test.zig |  8 ++--
+ zig/src/hip_serve/draft/weights.zig         | 42 +++++++++++++++++++--
+ 10 files changed, 92 insertions(+), 35 deletions(-)
+ create mode 100644 zig/build/draft_hip_gpu.zig
+
+diff --git a/zig/build/draft_hip_gpu.zig b/zig/build/draft_hip_gpu.zig
+new file mode 100644
+index 0000000000..4df92ba415
+--- /dev/null
++++ b/zig/build/draft_hip_gpu.zig
+@@ -0,0 +1,18 @@
++//! The HIP DFlash2 drafter's GPU checks: reference checkpoints and cases come from the environment, not the cache.
++const std = @import("std");
++const hydrox = @import("hip.zig");
++
++/// The drafter's first round against reference taps (TF_DRAFT_PARITY_*), built and run on a device.
++pub fn parity(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, gpu: hydrox.Engine) void {
++    const draft_parity = b.addTest(.{ .root_module = b.createModule(.{
++        .root_source_file = b.path("zig/src/hip_serve/draft/parity_gpu_test.zig"),
++        .target = target,
++        .optimize = optimize,
++        .link_libc = true,
++        .imports = &.{ .{ .name = "hip", .module = gpu.hip }, .{ .name = "core", .module = gpu.hip.import_table.get("core").? }, .{ .name = "lanes", .module = gpu.lanes }, .{ .name = "hip_serve", .module = gpu.serve } },
++    }) });
++    const draft_parity_run = b.addRunArtifact(draft_parity);
++    draft_parity_run.has_side_effects = true; // the checkpoints and cases TF_DRAFT_PARITY_* name are not cached inputs
++    b.step("draft-parity-hip-gpu-build", "Compile the DFlash2 drafter's first-round parity check without running it").dependOn(&draft_parity.step);
++    b.step("draft-parity-hip-gpu-test", "The DFlash2 drafter's first round against reference taps (TF_DRAFT_PARITY_*)").dependOn(&draft_parity_run.step);
++}
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index 26bdf004e3..6c191242ed 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -265,17 +265,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+     qwen3_run.has_side_effects = true; // the checkpoints and oracle files named by TF_QWEN3_* are not cached inputs
+     b.step("qwen3-hip-gpu-build", "Compile the Qwen3 dense GPU checks without running them").dependOn(&qwen3_gpu.step);
+     b.step("qwen3-hip-gpu-test", "Qwen3 lastRows on the GPU against transformers (TF_QWEN3_EMBED_*, TF_QWEN3_RERANK_*)").dependOn(&qwen3_run.step);
+-    const draft_parity = b.addTest(.{ .root_module = b.createModule(.{
+-        .root_source_file = b.path("zig/src/hip_serve/draft/parity_gpu_test.zig"),
+-        .target = target,
+-        .optimize = optimize,
+-        .link_libc = true,
+-        .imports = &.{ .{ .name = "hip", .module = gpu.hip }, .{ .name = "core", .module = gpu.core }, .{ .name = "lanes", .module = gpu.lanes }, .{ .name = "hip_serve", .module = gpu.serve } },
+-    }) });
+-    const draft_parity_run = b.addRunArtifact(draft_parity);
+-    draft_parity_run.has_side_effects = true; // the checkpoints and cases TF_DRAFT_PARITY_* name are not cached inputs
+-    b.step("draft-parity-hip-gpu-build", "Compile the DFlash2 drafter's first-round parity check without running it").dependOn(&draft_parity.step);
+-    b.step("draft-parity-hip-gpu-test", "The DFlash2 drafter's first round against reference taps (TF_DRAFT_PARITY_*)").dependOn(&draft_parity_run.step);
++    @import("draft_hip_gpu.zig").parity(b, target, optimize, gpu);
+     @import("flashnext_gpu.zig").draftBatch(b, target, optimize, gpu);
+     const parse_object = compile(b, .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = device_lib }, hip_arch, b.path("zig/kernels/hip/ops/vision.hip"), "parse-vision.hsaco");
+     @import("nemotron_parse_gpu.zig").gpuTests(b, target, host.hip, parse_object);
+@@ -359,7 +349,6 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+ const checksExe = hip_tools.checksExe;
+ const clefExe = hip_tools.clefExe;
+ pub const Engine = struct {
+-    core: *std.Build.Module,
+     hip: *std.Build.Module,
+     lanes: *std.Build.Module,
+     api: *std.Build.Module,
+@@ -485,7 +474,6 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
+         },
+     });
+     return .{
+-        .core = core,
+         .hip = hip,
+         .lanes = lanes,
+         .api = api,
+diff --git a/zig/src/core/contract/hip_records_embed.zig b/zig/src/core/contract/hip_records_embed.zig
+index 455a6b0bbb..218236d387 100644
+--- a/zig/src/core/contract/hip_records_embed.zig
++++ b/zig/src/core/contract/hip_records_embed.zig
+@@ -1,5 +1,4 @@
+-//! Gate 5's records of the embedding gathers: elementwise.hpp's tf_embed_dense (fp32 or bf16 tables) and
+-//! tf_embed_nvfp4 (ModelOpt NVFP4 rows).
++//! Gate 5's records of elementwise.hpp's embedding gathers: tf_embed_dense (fp32/bf16 tables) and tf_embed_nvfp4.
+ const limits = @import("limits.zig");
+ const Record = @import("hip_records.zig").Record;
+ 
+diff --git a/zig/src/core/quant/nvfp4.zig b/zig/src/core/quant/nvfp4.zig
+index 187ac2b6c3..3d754ea4f3 100644
+--- a/zig/src/core/quant/nvfp4.zig
++++ b/zig/src/core/quant/nvfp4.zig
+@@ -134,6 +134,8 @@ pub const Matrix = struct {
+     globals: u64 = 0,
+     split_globals: bool = false,
+     experts: u32 = 0,
++    /// The same bytes repacked as HIP gfx12 WMMA records (hip.nvfp4_wmma); when set, codes and scale are unused.
++    records: u64 = 0,
+ };
+ 
+ pub const View = struct { n: u32, k: u32, matrix: Matrix };
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index 32cea5f45a..c1a397d3f6 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -1,5 +1,4 @@
+-//! DFlash-2 on Muse Glimmer's HIP engine: a tap ring a cache slot the forward fills, the drafter's view of it, and the
+-//! target handles the drafter (hip_serve/draft) shares: the embedding and head as the shared NVFP4 product reads them.
++//! DFlash-2 on Muse Glimmer's HIP engine: per-slot tap rings, their features, and the embedding and head it shares.
+ const std = @import("std");
+ const hip = @import("hip");
+ const core = @import("core");
+@@ -31,14 +30,13 @@ pub fn spec() dcfg.Target {
+     return .{ .hidden = c.hidden, .layers = c.layers, .vocab = c.vocab };
+ }
+ 
+-/// Device bytes the drafter in `dir` takes before any stream: its checkpoint as stored (the NVFP4 group tables
+-/// widened to bf16, one sixteenth of the codes), the embedding's and head's widened tables, and its scratch.
++/// Device bytes the drafter in `dir` takes before any stream: its checkpoint, the widened embedding table, scratch.
+ pub fn spareBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !usize {
+     const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors" });
+     defer gpa.free(path);
+     const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+     const file: usize = @intCast(stat.size);
+-    const tables = 2 * c.vocab * (c.hidden / quant.nvfp4.group) * 2;
++    const tables = c.vocab * (c.hidden / quant.nvfp4.group) * 2;
+     return file + file / 8 + tables + (512 << 20);
+ }
+ 
+@@ -51,8 +49,7 @@ pub const Taps = struct {
+     embed: hip.quant.Projection,
+     head: hip.quant.Projection,
+ 
+-    /// Rings for `e`'s cache slots at `layers`, and the embedding and head (codes shared with the engine) for the
+-    /// drafter: their group tables widened to bf16 from the target checkpoint in `dir`.
++    /// Rings for `e`'s slots at `layers`; the engine's embedding codes (table widened from `dir`) and head records.
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *eng.Engine, dir: []const u8, layers: []const u32) !*Taps {
+         if (layers.len == 0 or layers.len > dcfg.max_layers) return error.BadTaps;
+         const t = try gpa.create(Taps);
+@@ -67,10 +64,12 @@ pub const Taps = struct {
+         const pre = if (e.w.config.text_prefix) "model.language_model." else "model.";
+         var buf: [96]u8 = undefined;
+         const embed_key = try std.fmt.bufPrint(&buf, "{s}embed_tokens", .{pre});
+-        var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{ "lm_head", embed_key });
++        var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{embed_key});
+         defer ck.close();
+         t.embed = try widened(&up, &ck, embed_key, e.w.embed.codes);
+-        t.head = try widened(&up, &ck, "lm_head", e.w.head.codes);
++        // the head is the engine's own WMMA records, read in place
++        const h = e.w.head;
++        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack } };
+         t.rings = try gpa.alloc(hip.DeviceBuffer, e.streams());
+         var made: usize = 0;
+         errdefer {
+@@ -172,9 +171,15 @@ const Rig = struct {
+     }
+ };
+ 
++/// Milliseconds of verify rounds run before the first timing.
++const warm_ms = 1500;
++
+ /// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
+ pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
+     var r: Rig = .{ .e = e };
++    // the card idles at low clocks after the load: widest-row rounds first, so the first window timed reads steady
++    const t0 = std.Io.Clock.awake.now(e.io).toNanoseconds();
++    while (std.Io.Clock.awake.now(e.io).toNanoseconds() - t0 < warm_ms * std.time.ns_per_ms) _ = try r.time(&.{widest});
+     try serve.costs.forwards(&r, widest, @min(e.streams(), serve.costs.most_streams), eng.round_rows, out);
+ }
+ 
+diff --git a/zig/src/hip/ops/project.zig b/zig/src/hip/ops/project.zig
+index 04a5cf467f..a7f789026d 100644
+--- a/zig/src/hip/ops/project.zig
++++ b/zig/src/hip/ops/project.zig
+@@ -478,6 +478,7 @@ fn nvfp4Project(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: u
+     if (proj.n == 0 or proj.k == 0 or proj.k % 32 != 0) {
+         return error.BadShape;
+     }
++    if (h.records != 0) return nvfp4Records(o, x, proj, h, m, f32_out);
+     const wide: Tensor = .{ .ptr = try o.arena.take(m * proj.n * 4), .kind = .f32 };
+     // the counting stream sizes the arena: no product runs on its addresses, and its kind is the one stored
+     if (o.stream == counting) return .{ .ptr = try o.arena.take(m * proj.n * (if (f32_out) 4 else x.kind.size())), .kind = if (f32_out) .f32 else x.kind };
+@@ -501,6 +502,17 @@ fn nvfp4Project(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: u
+     return narrow;
+ }
+ 
++/// A records projection through hip.nvfp4_wmma: x (m, k) BF16 rows, out f32 or BF16 straight from the epilogue.
++fn nvfp4Records(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: usize, f32_out: bool) Error!Tensor {
++    const kind: t.Kind = if (f32_out) .f32 else .bf16;
++    const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
++    const wm = @import("../launches/nvfp4_wmma.zig");
++    const part: wm.Part = .{ .pack = h.records, .out = out.ptr, .global = h.global, .n = proj.n, .ldo = proj.n };
++    o.l.nvfp4_wmma.go(o.l.r, x.ptr, proj.k, m, proj.k, &.{part}, if (f32_out) .f32 else .bf16, o.stream) catch |err|
++        return if (err == error.Invalid) error.BadShape else error.HipFailed;
++    return out;
++}
++
+ /// Routed NVFP4 experts over hip.moe (items, members); out (pairs, N) fp32.
+ fn nvfp4Routed(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, items: u64, count: usize, members: u64, pairs: usize, x_div: usize, rows: usize) Error!u64 {
+     if (pairs == 0 or count == 0 or rows == 0 or x_div == 0 or x.kind != .bf16 or !o.bf16 or
+diff --git a/zig/src/hip_serve/draft/config.zig b/zig/src/hip_serve/draft/config.zig
+index 689bac5834..4a19e52d88 100644
+--- a/zig/src/hip_serve/draft/config.zig
++++ b/zig/src/hip_serve/draft/config.zig
+@@ -135,7 +135,7 @@ pub const Config = struct {
+             if (std.mem.indexOfScalar(u32, c.taps[0..i], c.taps[i]) != null) return error.BadDraftConfig;
+         }
+         c.n_taps = taps.array.items.len;
+-        // what the kernels fix: the head width, two-tap convolutions, a block of 8 to 16, the selector's top-k within a row
++        // what the kernels fix: head width, two-tap convolutions, a block of 8 to 16, the selector's top-k in a row
+         const kernel = try int(d.object, "conv_kernel_size");
+         if (c.head_dim != 128 or kernel != 2 or c.block < 8 or c.block > max_block or c.topk > max_top or c.mask >= c.vocab)
+             return error.UnsupportedDraftConfig;
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 5ea65dbc73..9a2aa67263 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -144,7 +144,7 @@ pub const Draft = struct {
+             .shortlist_on = shortlist.headSlices(t.head) != null and c.topk <= 64,
+             .graphs = frame.Graphs.init(gpa),
+         };
+-        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c));
++        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream));
+         errdefer d.w.deinit();
+         const drafts = streams * (c.block - 1);
+         d.logits = try gpa.alloc(f32, drafts * c.topk);
+@@ -181,6 +181,7 @@ pub const Draft = struct {
+             q.* = @min(q.*, ms(io, t0));
+         };
+         d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else stepMs(quickest[0], quickest[1], c.block);
++        std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
+         owned.ctx.clear();
+         try d.pool.append(gpa, owned);
+         d.times = .{};
+diff --git a/zig/src/hip_serve/draft/parity_gpu_test.zig b/zig/src/hip_serve/draft/parity_gpu_test.zig
+index c3996f6427..37a38572d8 100644
+--- a/zig/src/hip_serve/draft/parity_gpu_test.zig
++++ b/zig/src/hip_serve/draft/parity_gpu_test.zig
+@@ -1,7 +1,4 @@
+-//! The HIP drafter's first round against a reference's: its taps absorbed, one block held, candidates and walk compared.
+-//! TF_DRAFT_PARITY_TARGET (the target checkpoint: embedding and head), TF_DRAFT_PARITY_DRAFTER (the drafter) and
+-//! TF_DRAFT_PARITY_CASES (a directory of `<name>.taps`, the reference's BF16 tap rows, and `<name>.json`: prompt_len,
+-//! anchor, draft, cand, unary of its first round) name the inputs; without them the check skips.
++//! The HIP drafter's first round vs a reference's (TF_DRAFT_PARITY_TARGET/_DRAFTER/_CASES; skips without them).
+ const std = @import("std");
+ const hip = @import("hip");
+ const core = @import("core");
+@@ -49,6 +46,7 @@ test "the drafter's first round matches the reference's candidates and walk" {
+     const a = arena_state.allocator();
+     const target_dir = (try env(a, "TF_DRAFT_PARITY_TARGET")) orelse return error.SkipZigTest;
+     const drafter_dir = (try env(a, "TF_DRAFT_PARITY_DRAFTER")) orelse return error.SkipZigTest;
++    // <name>.taps: the reference's BF16 tap rows; <name>.json: prompt_len, anchor, draft, cand, unary of round 0
+     const cases_dir = (try env(a, "TF_DRAFT_PARITY_CASES")) orelse return error.SkipZigTest;
+ 
+     var r = try hip.Runtime.open();
+@@ -143,7 +141,7 @@ test "the drafter's first round matches the reference's candidates and walk" {
+         var walk: usize = 0;
+         while (walk < per and held[walk] == case.draft[walk]) walk += 1;
+         std.debug.print("parity {s}: n={d} anchor={d} top1={d}/{d} overlap={d}/{d} unary_maxabs={d:.4} walk_prefix={d}/{d} held={any}\n", .{ name, n, case.anchor, top1, per, overlap, per * c.topk, worst, walk, per, held });
+-        // the walk is what verify sees; bf16 drift flips near-tied unary top-1s deep in the block, which the selector settles
++        // the walk is what verify sees: bf16 drift flips near-tied unary top-1s deep in the block, the selector settles
+         if (walk < per or overlap * 16 < per * c.topk * 14) failed = true;
+     }
+     if (failed) return error.ParityMismatch;
+diff --git a/zig/src/hip_serve/draft/weights.zig b/zig/src/hip_serve/draft/weights.zig
+index e2b13a0bfd..4a1162ba61 100644
+--- a/zig/src/hip_serve/draft/weights.zig
++++ b/zig/src/hip_serve/draft/weights.zig
+@@ -1,5 +1,4 @@
+-//! The DFlash2 drafter's weights on the HIP device: a BF16 checkpoint's projections quantized to MLX affine-4 g64 on
+-//! the host, a ModelOpt checkpoint's as stored (NVFP4 where it quantized them, BF16 where it left them out).
++//! The DFlash2 drafter's weights on HIP: BF16 projections as MLX affine-4 g64, a ModelOpt checkpoint's as stored.
+ const std = @import("std");
+ const hip = @import("hip");
+ const core = @import("core");
+@@ -174,11 +173,37 @@ pub fn stored(ck: *const core.Checkpoint) Stored {
+     return if (ck.has("fc.weight_scale")) .modelopt else .bf16;
+ }
+ 
++/// The load-time repack of NVFP4 projections into gfx12 WMMA records (hip.nvfp4_wmma), one copy on the device.
++pub const Packer = struct {
++    kernels: *const hip.nvfp4_wmma.Kernels,
++    stream: hip.Stream,
++
++    /// A packer when `lib` carries the WMMA bodies (gfx12), else null.
++    pub fn of(lib: *const hip.Launcher, stream: hip.Stream) ?Packer {
++        return if (lib.nvfp4_wmma.wmma12) .{ .kernels = &lib.nvfp4_wmma, .stream = stream } else null;
++    }
++
++    /// Codes (n, k / 2) and E4M3 scales (n, k / 16) on the host into a records buffer appended to `up`'s.
++    pub fn records(p: Packer, up: *const hip.Upload, codes: []const u8, scales: []const u8, n: usize, k: usize) !u64 {
++        var cb = try hip.DeviceBuffer.fromHost(up.r, codes);
++        defer cb.free();
++        var sb = try hip.DeviceBuffer.fromHost(up.r, scales);
++        defer sb.free();
++        var rb = try hip.DeviceBuffer.alloc(up.r, hip.nvfp4_wmma.packBytes(n, k));
++        errdefer rb.free();
++        try p.kernels.pack(up.r, cb.base(), sb.base(), rb.base(), n, k, p.stream.handle);
++        try p.stream.synchronize();
++        try up.buffers.append(up.gpa, rb);
++        return rb.base();
++    }
++};
++
+ const Loader = struct {
+     gpa: std.mem.Allocator,
+     up: hip.Upload,
+     ck: *core.Checkpoint,
+     stored: Stored,
++    packer: ?Packer = null,
+ 
+     /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
+     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
+@@ -199,6 +224,15 @@ const Loader = struct {
+             const t = try l.ck.expect(name, .bf16, &.{ n, k });
+             return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .dense = .{ .weight = t } }), false);
+         }
++        if (l.packer) |p| if (hip.nvfp4_wmma.fits(n, k)) {
++            const codes = try l.ck.expect(name, .u8, &.{ n, k / 2 });
++            const scales = try l.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}), .f8_e4m3, &.{ n, k / quant.nvfp4.group });
++            const g = try l.ck.get(try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{key}));
++            if (g.dtype != .f32 or g.bytes.len != 4) return error.UnexpectedTensor;
++            const global: f32 = @bitCast(std.mem.readInt(u32, g.bytes[0..4], .little));
++            const at = try p.records(&l.up, codes.bytes, scales.bytes, n, k);
++            return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = at } };
++        };
+         var arena: std.heap.ArenaAllocator = .init(l.gpa);
+         defer arena.deinit();
+         const h = try quant.nvfp4.read(arena.allocator(), l.ck, key);
+@@ -226,12 +260,12 @@ const Loader = struct {
+ };
+ 
+ /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
+-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape) !Weights {
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer) !Weights {
+     var ck = try Checkpoint.openModel(gpa, io, dir);
+     defer ck.close();
+     var w: Weights = .{ .gpa = gpa };
+     errdefer w.deinit();
+-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck) };
++    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer };
+     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
+     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
+     w.final_norm = try l.vector("norm.weight", &.{s.hidden});

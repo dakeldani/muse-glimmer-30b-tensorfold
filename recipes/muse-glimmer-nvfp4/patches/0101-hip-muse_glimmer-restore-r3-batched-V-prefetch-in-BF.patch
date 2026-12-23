@@ -1,0 +1,249 @@
+From 8681570a4a400d909907e5ae78745c88c6e80293 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:19:43 +0700
+Subject: [PATCH 101/146] hip(muse_glimmer): restore r3 batched V prefetch in
+ BF16 attention; keep 2-buf sK in f8mm
+
+On-device gfx1201 microbench racing showed interleaving vc[j]=vf(b+1,j) inside the WMMA loop serialized VMEM latency and regressed BF16 131K global attention (118.5 -> 80.5 TF) and f8mm (172.4 -> 78.0 TF). Restore r3 batched V prefetch + 16 KiB sK for BF16/FP8-KV attention (118.5 TF global 131K, 91.5 TF SWA) while keeping double-buffered sK[2]/sS[2] (halving barriers) in attention_f8mm.hpp (173.3 TF global 131K, 141.3 TF SWA 8K, beating r3 across all 6 cells). Refresh gfx1201 f8mm record (V=240 S=70 LDS=17440 priv=112).
+---
+ zig/kernels/hip/contract_controls.hip         |  2 +-
+ zig/kernels/hip/muse_glimmer/attention.hip    |  2 +-
+ zig/kernels/hip/muse_glimmer/attention.hpp    | 55 +++++++------------
+ .../hip/muse_glimmer/attention_f8mm.hpp       | 33 ++++++-----
+ .../contract/hip_records_mg_attention.zig     | 10 ++--
+ 5 files changed, 46 insertions(+), 56 deletions(-)
+
+diff --git a/zig/kernels/hip/contract_controls.hip b/zig/kernels/hip/contract_controls.hip
+index 2655b7f1a6..705b87687a 100644
+--- a/zig/kernels/hip/contract_controls.hip
++++ b/zig/kernels/hip/contract_controls.hip
+@@ -486,7 +486,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
+ struct TfCtlMgDropPScale : mg_attn::ExactF8 {
+     static constexpr bool drop_p_scale = true;
+ };
+-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ctl_mg_prefill_f8mm_drop_p_scale(
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_f8mm_drop_p_scale(
+     mg_attn::PrefillArgs a) {
+ #if TF_DEVICE_WMMA_GFX12
+     mg_attn::prefill_f8mm<TfCtlMgDropPScale>(a);
+diff --git a/zig/kernels/hip/muse_glimmer/attention.hip b/zig/kernels/hip/muse_glimmer/attention.hip
+index 7dbb68df0c..f4b555739c 100644
+--- a/zig/kernels/hip/muse_glimmer/attention.hip
++++ b/zig/kernels/hip/muse_glimmer/attention.hip
+@@ -53,7 +53,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_fp8(KvWriteArgs
+ }
+ 
+ // FP8 products over the FP8 cache (muse_glimmer/attention_f8mm.hpp): opt-in, lossy, needs the KL gate.
+-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_mg_attn_prefill_f8mm(PrefillArgs a) {
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_f8mm(PrefillArgs a) {
+ #if TF_DEVICE_WMMA_GFX12
+     prefill_f8mm<ExactF8>(a);
+ #endif
+diff --git a/zig/kernels/hip/muse_glimmer/attention.hpp b/zig/kernels/hip/muse_glimmer/attention.hpp
+index 3144715641..0f4999b047 100644
+--- a/zig/kernels/hip/muse_glimmer/attention.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention.hpp
+@@ -168,31 +168,21 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8],
+         } else {
+             pf = pack8(s[b]);
+         }
+-        if constexpr (KM == kDs) {
++        decltype(vf(0, 0)) vn[8];
++        if (b < 3) {
+ #pragma unroll
+-            for (int j = 0; j < 8; ++j) {
+-                bf16x8 v = as_bf16(vc[j]);
+-                if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+-                o[j] = mma(v, pf, o[j]);
+-                if (b < 3) vc[j] = vf(b + 1, j);
+-            }
+-        } else {
+-            decltype(vf(0, 0)) vn[8];
+-            if (b < 3) {
++            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
++        }
++        __builtin_amdgcn_sched_barrier(0);
+ #pragma unroll
+-                for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
+-            }
+-            __builtin_amdgcn_sched_barrier(0);
++        for (int j = 0; j < 8; ++j) {
++            bf16x8 v = as_bf16(vc[j]);
++            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
++            o[j] = mma(v, pf, o[j]);
++        }
++        if (b < 3) {
+ #pragma unroll
+-            for (int j = 0; j < 8; ++j) {
+-                bf16x8 v = as_bf16(vc[j]);
+-                if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+-                o[j] = mma(v, pf, o[j]);
+-            }
+-            if (b < 3) {
+-#pragma unroll
+-                for (int j = 0; j < 8; ++j) vc[j] = vn[j];
+-            }
++            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
+         }
+     }
+ }
+@@ -339,8 +329,8 @@ __device__ __forceinline__ void store_row(__bf16* out, int o_ld, const __bf16* g
+ // grid (ceil(rows / 8), 2), 256 threads: a wave a row's 16 heads, each K page staged once for the block's 8 rows.
+ template <class F, bool Q8>
+ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
+-    __shared__ u32x4 sK[2][1024];
+-    __shared__ u32x4 sS[2][Q8 ? 32 : 1];
++    __shared__ u32x4 sK[1024];
++    __shared__ u32x4 sS[Q8 ? 32 : 1];
+     constexpr int W = kPrefillWaves;
+     const int kvh = blockIdx.y;
+     const int r0 = (gridDim.x - 1 - blockIdx.x) * W;  // longest rows first
+@@ -360,23 +350,18 @@ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
+     typename StageOf<Q8, W * 32>::type st;
+     long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
+     fetch_tile<Q8>(st, a, base);
+-    stash_tile<Q8>(st, sK[0], sS[0]);
+-    __syncthreads();
+-    int buf = 0;
+     for (int t = t0; t <= t1; ++t) {
++        __syncthreads();
++        stash_tile<Q8>(st, sK, sS);
++        __syncthreads();
+         const long long vbase = base;
+-        const bool has_next = t < t1;
+-        if (has_next) {
++        if (t < t1) {
+             base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
+             fetch_tile<Q8>(st, a, base);
+         }
+         const int k0 = t * 64;
+-        if (live && k0 + 63 >= lo && t <= tl) lds_tile<Q8, F>(a, qf, o, m, l, k0, lo, P, sK[buf], vbase, sS[buf]);
+-        if (has_next) {
+-            stash_tile<Q8>(st, sK[buf ^ 1], sS[buf ^ 1]);
+-            __syncthreads();
+-        }
+-        buf ^= 1;
++        if (!live || k0 + 63 < lo || t > tl) continue;
++        lds_tile<Q8, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
+     }
+     if (live) store_row(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
+ }
+diff --git a/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp b/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp
+index 872aee2cfa..0389e421b6 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp
+@@ -94,6 +94,10 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8],
+                                            int P, float sl, const float* ss, KF kf, VF vf) {
+     const int hi = (threadIdx.x & 31) >> 4;
+     const auto vsc = [&](int b) { return *reinterpret_cast<const f32x8*>(ss + 64 + 16 * b + 8 * hi); };
++    uint2 vc[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
++    __builtin_amdgcn_sched_barrier(0);
+     f32x8 s[4];
+ #pragma unroll
+     for (int b = 0; b < 4; ++b) s[b] = f32x8{};
+@@ -117,17 +121,12 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8],
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) {
+                 const int key = k0 + 16 * b + 8 * hi + i;
+-                const bool ok = key >= lo && key <= P;
+-                s[b][i] = ok ? s[b][i] : -INFINITY;
+-                vmax = fmaxf(vmax, ok ? vs[i] : 0.f);
++                if (key < lo || key > P) s[b][i] = -INFINITY;
++                else vmax = fmaxf(vmax, vs[i]);
+             }
+         }
+         if constexpr (!F::drop_p_scale) lct = p_log2(fmaxf(vmax, swap16(vmax)));
+     }
+-    uint2 vc[8];
+-#pragma unroll
+-    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
+-    __builtin_amdgcn_sched_barrier(0);
+     float tm = -INFINITY;
+ #pragma unroll
+     for (int b = 0; b < 4; ++b)
+@@ -161,22 +160,28 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8],
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) {
+                 const int key = k0 + 16 * b + 8 * hi + i;
+-                const bool ok = key >= lo && key <= P;
+-                pv[i] = ok ? pv[i] : 0.f;  // an unwritten key's scale may be NaN
+-                if constexpr (!F::keep_masked_v) {
+-                    const unsigned clr = ok ? 0u : (0xffu << (8 * (i & 3)));
+-                    if (i < 4) mlo &= ~clr;
+-                    else mhi &= ~clr;
++                if (key < lo || key > P) {
++                    pv[i] = 0.f;  // an unwritten key's scale may be NaN
++                    if constexpr (!F::keep_masked_v) (i < 4 ? mlo : mhi) &= ~(0xffu << (8 * (i & 3)));
+                 }
+             }
+         }
+         const uint2 pf = to_fp8(pv);
++        uint2 vn[8];
++        if (b < 3) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
++        }
++        __builtin_amdgcn_sched_barrier(0);
+ #pragma unroll
+         for (int j = 0; j < 8; ++j) {
+             uint2 v = vc[j];
+             if constexpr (PART) v = uint2{v.x & mlo, v.y & mhi};
+             o[j] = mma8(v, pf, o[j]);
+-            if (b < 3) vc[j] = vf(b + 1, j);
++        }
++        if (b < 3) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
+         }
+     }
+ }
+diff --git a/zig/src/core/contract/hip_records_mg_attention.zig b/zig/src/core/contract/hip_records_mg_attention.zig
+index 8afbe2d4d0..0f421a3909 100644
+--- a/zig/src/core/contract/hip_records_mg_attention.zig
++++ b/zig/src/core/contract/hip_records_mg_attention.zig
+@@ -19,7 +19,7 @@ pub const records = [_]Record{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 235, .sgprs = 73, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 240, .sgprs = 71, .lds = 16384, .private = 20, .bound = 256, .wave = 32 },
+     }),
+     gfx12("tf_mg_attn_decode_bf16", 128, .{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
+@@ -31,7 +31,7 @@ pub const records = [_]Record{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+-        .{ .vgprs = 236, .sgprs = 71, .lds = 16384, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 256, .sgprs = 71, .lds = 16384, .private = 8, .bound = 512, .wave = 32 },
+     }),
+     launch("tf_mg_attn_merge", 512, .{
+         .{ .vgprs = 14, .sgprs = 28, .lds = 2080, .private = 0, .bound = 512, .wave = 32 },
+@@ -49,7 +49,7 @@ pub const records = [_]Record{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 234, .sgprs = 83, .lds = 33792, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 235, .sgprs = 78, .lds = 16896, .private = 0, .bound = 256, .wave = 32 },
+     }),
+     gfx12("tf_mg_attn_decode_fp8", 128, .{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
+@@ -61,7 +61,7 @@ pub const records = [_]Record{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
+-        .{ .vgprs = 246, .sgprs = 82, .lds = 16896, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 236, .sgprs = 98, .lds = 16896, .private = 0, .bound = 512, .wave = 32 },
+     }),
+     gfx12("tf_mg_kv_write_fp8", 256, .{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+@@ -73,6 +73,6 @@ pub const records = [_]Record{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 192, .sgprs = 70, .lds = 17440, .private = 24, .bound = 256, .wave = 32 },
++        .{ .vgprs = 240, .sgprs = 70, .lds = 17440, .private = 112, .bound = 256, .wave = 32 },
+     }),
+ };

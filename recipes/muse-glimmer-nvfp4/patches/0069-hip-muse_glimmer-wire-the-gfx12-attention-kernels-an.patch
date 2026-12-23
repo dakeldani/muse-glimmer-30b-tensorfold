@@ -1,0 +1,1603 @@
+From 1b058362be7f25fd3e1bd7e14d1637b7f3ab799b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:51:31 +0700
+Subject: [PATCH 069/146] hip(muse_glimmer): wire the gfx12 attention kernels
+ and their contract
+
+Build muse_glimmer/attention.hip as the mg_attention group and bind its
+BF16 entries in launches/mg_attention.zig: ABI mirrors with size and
+offset asserts, validated prefill, decode, verify, merge and kv_write
+launches (refused off gfx12), and host helpers for chunk counts, verify
+supers and groups, ring pages and workspace sizes.
+
+Register the mg_attention contract entry: prefill (full and window 2048,
+gate on and off), decode then merge, verify then merge (bit-equal to
+decode then merge) and kv_write, with a float64 reference, non-finite
+values planted at masked keys, cancelling stress sums, and eight planted
+controls built from attention.hpp's Exact faults. Add gate-5 records
+for the four RDNA chips and the gfx942 measurements of the new symbols.
+---
+ zig/build/hip.zig                             |   4 +-
+ zig/build/muse_glimmer_hip.zig                |   5 +
+ zig/hip_gfx942_records_host.zig               |   6 +-
+ zig/kernels/hip/contract_controls.hip         |  55 +++
+ zig/src/core/contract/hip_gfx942_records.zig  |  11 +-
+ zig/src/core/contract/hip_records.zig         |   2 +-
+ .../core/contract/hip_records_families.zig    |   1 +
+ .../contract/hip_records_mg_attention.zig     |  48 ++
+ .../core/contract/hip_records_table_test.zig  |  23 +-
+ .../contract/measurements/gfx942-clang24.tsv  |   5 +
+ zig/src/hip/admission_tests.zig               |   1 +
+ zig/src/hip/kernels.zig                       |   1 +
+ zig/src/hip/launches.zig                      |   4 +
+ zig/src/hip/launches/mg_attention.zig         | 445 ++++++++++++++++++
+ zig/src/hip/root.zig                          |   1 +
+ zig/tests/hip/contract_families.zig           |   1 +
+ zig/tests/hip/contract_mg_attn.zig            | 378 +++++++++++++++
+ zig/tests/hip/contract_mg_attn_ref.zig        | 315 +++++++++++++
+ 18 files changed, 1290 insertions(+), 16 deletions(-)
+ create mode 100644 zig/src/core/contract/hip_records_mg_attention.zig
+ create mode 100644 zig/src/hip/launches/mg_attention.zig
+ create mode 100644 zig/tests/hip/contract_mg_attn.zig
+ create mode 100644 zig/tests/hip/contract_mg_attn_ref.zig
+
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index ef4ac66bca..9b278d59c8 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -521,9 +521,7 @@ const groups = [_]Source{
+     .{ .path = "inkling2/norms.hip", .strict = true },
+     .{ .path = "deepseek_v41/route.hip", .strict = true },
+     .{ .path = "tiles/affine_pair.hip" },
+-    .{ .path = "muse_glimmer/text.hip", .strict = true },
+-    .{ .path = "muse_glimmer/vision.hip", .strict = true },
+-};
++} ++ @import("muse_glimmer_hip.zig").groups(Source);
+ /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
+ const headers = @import("hip_headers.zig");
+ /// The flags of the kernels' first build: no contraction, wave32 on RDNA, C++20.
+diff --git a/zig/build/muse_glimmer_hip.zig b/zig/build/muse_glimmer_hip.zig
+index 45cc75727a..9524e59d1f 100644
+--- a/zig/build/muse_glimmer_hip.zig
++++ b/zig/build/muse_glimmer_hip.zig
+@@ -17,6 +17,11 @@ pub fn ops(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
+     });
+ }
+ 
++/// The family's kernel groups after the shared ones, in zig/src/hip/kernels.zig's Group order.
++pub fn groups(comptime Source: type) [3]Source {
++    return .{ .{ .path = "muse_glimmer/text.hip", .strict = true }, .{ .path = "muse_glimmer/vision.hip", .strict = true }, .{ .path = "muse_glimmer/attention.hip" } };
++}
++
+ /// The family module, its kernels the `muse_glimmer` group of `hip.kernels` and its config shared with CUDA.
+ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, hip: *Module, core: *Module, lanes: *Module, api: *Module, serve: *Module) *Module {
+     const config = b.createModule(.{ .root_source_file = b.path("zig/src/families/muse_glimmer/cuda_q/config.zig"), .target = target, .optimize = optimize });
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index 9a207ae5f6..23b50d0d57 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,15 +5,15 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 505), records.records.len);
+-    try t.expectEqual(@as(usize, 891), cdna.rows.len);
++    try t.expectEqual(@as(usize, 510), records.records.len);
++    try t.expectEqual(@as(usize, 896), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+     for (records.records) |r| {
+         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
+         if (cdna.isUnserved(row.symbol)) unavailable += 1;
+     }
+-    try t.expectEqual(@as(usize, 23), unavailable);
++    try t.expectEqual(@as(usize, 26), unavailable);
+     var unmeasured = records.records[0];
+     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
+     unmeasured.launch.symbols = null;
+diff --git a/zig/kernels/hip/contract_controls.hip b/zig/kernels/hip/contract_controls.hip
+index b8d75e4c36..53f2f74474 100644
+--- a/zig/kernels/hip/contract_controls.hip
++++ b/zig/kernels/hip/contract_controls.hip
+@@ -414,3 +414,58 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_ctl_tfq6_moe_down_a8_bm8
+ extern "C" __global__ void __launch_bounds__(32) tf_ctl_dense_dec1_fold64(tf::rocm::Affine a) {
+     tf::rocm::dense_decode_wave_impl<tf::rocm::DotBF16, 1, true>(a);
+ }
++
++// Muse Glimmer attention's controls: each turns on one of muse_glimmer/attention.hpp's Exact faults.
++#include "muse_glimmer/attention.hpp"
++
++struct TfCtlMgKeepV : mg_attn::Exact {
++    static constexpr bool keep_masked_v = true;
++};
++struct TfCtlMgDropTile : mg_attn::Exact {
++    static constexpr bool drop_last_tile = true;
++};
++struct TfCtlMgMergeDrop : mg_attn::Exact {
++    static constexpr bool merge_drop_last = true;
++};
++struct TfCtlMgPlainV : mg_attn::Exact {
++    static constexpr bool kv_plain_v = true;
++};
++
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_keep_masked_v(
++    mg_attn::PrefillArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::prefill<TfCtlMgKeepV, false>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_drop_last_tile(
++    mg_attn::PrefillArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::prefill<TfCtlMgDropTile, false>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_keep_masked_v(mg_attn::DecodeArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::decode<TfCtlMgKeepV, false>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_drop_last_tile(mg_attn::DecodeArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::decode<TfCtlMgDropTile, false>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_keep_masked_v(mg_attn::DecodeArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::verify<TfCtlMgKeepV, false>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_drop_last_tile(mg_attn::DecodeArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::verify<TfCtlMgDropTile, false>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_merge_drop_last(mg_attn::MergeArgs a) {
++    mg_attn::merge<TfCtlMgMergeDrop>(a);
++}
++extern "C" __global__ __launch_bounds__(256) void tf_ctl_mg_kv_write_plain_v(mg_attn::KvWriteArgs a) {
++    mg_attn::kv_write<TfCtlMgPlainV>(a);
++}
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index 4de8a38d61..c72a69ab57 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -4,13 +4,13 @@ const limits = @import("limits.zig");
+ pub const compiler = @embedFile("measurements/gfx942-compiler.txt");
+ pub const measured = @embedFile("measurements/gfx942-clang24.tsv");
+ pub const compiler_sha256 = "c8afd5470294b9ad1146739d9f9773e390a56dc32a0ef86cf7b5cc689b9f612f";
+-pub const source_sha256 = "19ea61be22785f0b6f2ee746f51bcd4614ce2f022144ea84930c5334180736a6";
++pub const source_sha256 = "5f8ffb0ea3b7da2471888009a5dfcf3f0bf6a37dc5006777785a9e89df66b409";
+ pub const Row = struct { symbol: []const u8, usage: limits.HipUsage, agprs: u32 };
+ pub const rows = parse();
+ 
+-fn parse() [891]Row {
++fn parse() [896]Row {
+     @setEvalBranchQuota(2_000_000);
+-    var result: [891]Row = undefined;
++    var result: [896]Row = undefined;
+     var count: usize = 0;
+     var lines = std.mem.splitScalar(u8, measured, '\n');
+     while (lines.next()) |line| {
+@@ -79,7 +79,7 @@ pub fn find(symbol: []const u8) ?*const Row {
+ 
+ pub fn validate() !void {
+     const t = std.testing;
+-    try t.expectEqual(@as(usize, 891), rows.len);
++    try t.expectEqual(@as(usize, 896), rows.len);
+     try t.expect(std.mem.indexOf(u8, compiler, "bdc35841c97ff51400273b91d7bc05c96e19c2d9") != null);
+     var hash: [32]u8 = undefined;
+     std.crypto.hash.sha2.Sha256.hash(measured, &hash, .{});
+@@ -126,6 +126,9 @@ pub const unserved = [_][]const u8{
+     nv4_rows[2].symbol,
+     nv4_rows[3].symbol,
+     nv4_rows[4].symbol,
++    "tf_mg_attn_prefill_bf16",
++    "tf_mg_attn_decode_bf16",
++    "tf_mg_attn_verify_bf16",
+ };
+ 
+ pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };
+diff --git a/zig/src/core/contract/hip_records.zig b/zig/src/core/contract/hip_records.zig
+index cf4435d2c9..a245907b84 100644
+--- a/zig/src/core/contract/hip_records.zig
++++ b/zig/src/core/contract/hip_records.zig
+@@ -499,7 +499,7 @@ pub const base_records = own_records ++ @import("hip_records_pair.zig").records
+     @import("hip_records_stream.zig").records ++ @import("hip_records_router.zig").records ++
+     @import("hip_records_item.zig").records ++ @import("hip_records_qwen3.zig").records ++ @import("hip_records_columns.zig").records ++
+     @import("hip_records_vision.zig").records ++ @import("hip_records_dense_text.zig").records ++ @import("hip_records_families.zig").all ++ @import("hip_records_skew.zig").records ++ @import("hip_records_gdn.zig").records ++ @import("hip_records_nvfp4.zig").records ++ @import("hip_records_flashnext_index.zig").records;
+-pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records ++ @import("hip_records_muse_glimmer.zig").records ++ @import("hip_records_nvfp4.zig").wmma_records;
++pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records ++ @import("hip_records_muse_glimmer.zig").records ++ @import("hip_records_mg_attention.zig").records ++ @import("hip_records_nvfp4.zig").wmma_records;
+ /// Gate 5's planted HIP controls: a launch past its __launch_bounds__, and 72 KiB of LDS where a workgroup has 64.
+ pub const controls = [_]Record{
+     .{
+diff --git a/zig/src/core/contract/hip_records_families.zig b/zig/src/core/contract/hip_records_families.zig
+index 3bc8608e53..490f29b73b 100644
+--- a/zig/src/core/contract/hip_records_families.zig
++++ b/zig/src/core/contract/hip_records_families.zig
+@@ -69,6 +69,7 @@ test "HIP record counts stay pinned in their owning files" {
+         @import("hip_records_tap.zig").records.len,
+         @import("hip_records_tfq6.zig").records.len,
+         @import("hip_records_vision.zig").records.len,
++        @import("hip_records_mg_attention.zig").records.len,
+     };
+     var expected: usize = hip.own_count;
+     inline for (counts) |count| expected += count;
+diff --git a/zig/src/core/contract/hip_records_mg_attention.zig b/zig/src/core/contract/hip_records_mg_attention.zig
+new file mode 100644
+index 0000000000..dabb8ec05e
+--- /dev/null
++++ b/zig/src/core/contract/hip_records_mg_attention.zig
+@@ -0,0 +1,48 @@
++//! Gate 5's records of Muse Glimmer's gfx12 attention (muse_glimmer/attention.hip); other chips compile empty bodies.
++const limits = @import("limits.zig");
++const Record = @import("hip_records.zig").Record;
++
++/// A launch of the mg_attention image; `usage` is its RECORD line from hip-kernel-contract-limits, pasted.
++fn launch(comptime symbol: []const u8, threads: u32, usage: [limits.rdna.len]limits.HipUsage) Record {
++    return .{ .launch = .{ .name = "mg_attention " ++ symbol, .symbol = symbol, .image = "mg_attention", .threads = threads, .dynamic = 0 }, .usage = usage };
++}
++
++/// A gfx12-only launch: its body is empty elsewhere, so only gfx1201's usage is checked.
++fn gfx12(comptime symbol: []const u8, threads: u32, usage: [limits.rdna.len]limits.HipUsage) Record {
++    var r = launch(symbol, threads, usage);
++    for (r.usage[0 .. limits.rdna.len - 1]) |*u| u.served = false;
++    return r;
++}
++
++pub const records = [_]Record{
++    gfx12("tf_mg_attn_prefill_bf16", 256, .{
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 233, .sgprs = 34, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
++    }),
++    gfx12("tf_mg_attn_decode_bf16", 128, .{
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
++        .{ .vgprs = 256, .sgprs = 38, .lds = 0, .private = 20, .bound = 128, .wave = 32 },
++    }),
++    gfx12("tf_mg_attn_verify_bf16", 512, .{
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 239, .sgprs = 42, .lds = 32768, .private = 0, .bound = 512, .wave = 32 },
++    }),
++    launch("tf_mg_attn_merge", 512, .{
++        .{ .vgprs = 14, .sgprs = 28, .lds = 2080, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 14, .sgprs = 28, .lds = 2080, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 14, .sgprs = 26, .lds = 2080, .private = 0, .bound = 512, .wave = 32 },
++        .{ .vgprs = 14, .sgprs = 26, .lds = 2080, .private = 0, .bound = 512, .wave = 32 },
++    }),
++    launch("tf_mg_kv_write_bf16", 256, .{
++        .{ .vgprs = 16, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 17, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 16, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 16, .sgprs = 21, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++    }),
++};
+diff --git a/zig/src/core/contract/hip_records_table_test.zig b/zig/src/core/contract/hip_records_table_test.zig
+index 3dfb562a9b..5853e954e5 100644
+--- a/zig/src/core/contract/hip_records_table_test.zig
++++ b/zig/src/core/contract/hip_records_table_test.zig
+@@ -2,11 +2,12 @@ const std = @import("std");
+ const hip = @import("hip_records.zig");
+ const mgv = @import("hip_records_muse_glimmer_vision.zig").records;
+ const mgt = @import("hip_records_muse_glimmer.zig").records;
++const mg = @import("hip_records_mg_attention.zig").records;
+ 
+ test "table rows: HIP base records retain all original values and order" {
+     try std.testing.expectEqual(@as(usize, 41), hip.own_count);
+     try std.testing.expectEqual(@as(usize, 446), hip.base_records.len);
+-    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + mgt.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
++    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + mgt.len + mg.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
+     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, hip.records[0..hip.base_records.len], .{});
+     defer std.testing.allocator.free(bytes);
+     var digest: [32]u8 = undefined;
+@@ -23,7 +24,7 @@ test "table rows: EXL3 extensions follow the frozen base exactly once in symbol
+     };
+     try std.testing.expectEqual(symbols.len, extensions.len);
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+-    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + mgt.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
++    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + mgt.len + mg.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (symbols, extensions, hip.records[hip.base_records.len..][0..extensions.len]) |symbol, expected, actual| {
+         try std.testing.expectEqualStrings(symbol, actual.launch.symbol);
+         try std.testing.expect(std.meta.eql(expected, actual));
+@@ -39,7 +40,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+     const routed = @import("hip_records_exl3.zig").routed_records;
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+     const start = hip.base_records.len + routed.len;
+-    try std.testing.expectEqual(start + fnd.len + mgv.len + mgt.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
++    try std.testing.expectEqual(start + fnd.len + mgv.len + mgt.len + mg.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (fnd, hip.records[start..][0..fnd.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -51,7 +52,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+ }
+ 
+ test "table rows: Muse Glimmer vision records follow the flashnext decode records uniquely" {
+-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgt.len - mgv.len;
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mg.len - mgt.len - mgv.len;
+     for (mgv, hip.records[start..][0..mgv.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -63,7 +64,7 @@ test "table rows: Muse Glimmer vision records follow the flashnext decode record
+ }
+ 
+ test "table rows: Muse Glimmer text records follow its vision records uniquely" {
+-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgt.len;
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mg.len - mgt.len;
+     for (mgt, hip.records[start..][0..mgt.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -74,6 +75,18 @@ test "table rows: Muse Glimmer text records follow its vision records uniquely"
+     }
+ }
+ 
++test "table rows: Muse Glimmer attention records follow its text records uniquely" {
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mg.len;
++    for (mg, hip.records[start..][0..mg.len]) |expected, actual| {
++        try std.testing.expect(std.meta.eql(expected, actual));
++        var count: usize = 0;
++        for (hip.records) |r| if (std.mem.eql(u8, r.launch.symbol, expected.launch.symbol)) {
++            count += 1;
++        };
++        try std.testing.expectEqual(@as(usize, 1), count);
++    }
++}
++
+ test "table rows: gfx12 NVFP4 WMMA records close the table uniquely" {
+     const wmma = @import("hip_records_nvfp4.zig").wmma_records;
+     const start = hip.records.len - wmma.len;
+diff --git a/zig/src/core/contract/measurements/gfx942-clang24.tsv b/zig/src/core/contract/measurements/gfx942-clang24.tsv
+index d96d5550c1..c1c6cbb25a 100644
+--- a/zig/src/core/contract/measurements/gfx942-clang24.tsv
++++ b/zig/src/core/contract/measurements/gfx942-clang24.tsv
+@@ -780,8 +780,13 @@ tf_mamba_gnorm	24	43	0	16	0	64	128
+ tf_mamba_scan	88	60	0	20544	0	64	128
+ tf_mamba_scan_snap	90	68	0	20544	0	64	128
+ tf_mg_attend	100	34	0	45056	0	64	256
++tf_mg_attn_decode_bf16	0	6	0	0	0	64	128
++tf_mg_attn_merge	16	30	0	2080	0	64	512
++tf_mg_attn_prefill_bf16	0	6	0	0	0	64	256
++tf_mg_attn_verify_bf16	0	6	0	0	0	64	512
+ tf_mg_combine_gate	13	22	0	0	0	64	128
+ tf_mg_embed_norm	32	30	0	32	0	64	256
++tf_mg_kv_write_bf16	18	26	0	0	0	64	256
+ tf_mg_post_add_rms	22	29	0	32	0	64	256
+ tf_mg_qk	23	33	0	528	0	64	128
+ tf_mg_rms	12	26	0	32	0	64	256
+diff --git a/zig/src/hip/admission_tests.zig b/zig/src/hip/admission_tests.zig
+index abb0e91359..fe3c6bdd3b 100644
+--- a/zig/src/hip/admission_tests.zig
++++ b/zig/src/hip/admission_tests.zig
+@@ -17,6 +17,7 @@ test {
+     _ = @import("launches/planes.zig");
+     _ = @import("launches/planes_test.zig");
+     _ = @import("launches/tfq6.zig");
++    _ = @import("launches/mg_attention.zig");
+     _ = @import("launches/flashnext_wmma.zig");
+     _ = @import("ops/ops.zig");
+     _ = @import("context.zig").Context.init;
+diff --git a/zig/src/hip/kernels.zig b/zig/src/hip/kernels.zig
+index dbd58b5703..20d3c44dfc 100644
+--- a/zig/src/hip/kernels.zig
++++ b/zig/src/hip/kernels.zig
+@@ -34,6 +34,7 @@ pub const Group = enum {
+     affine_pair,
+     muse_glimmer,
+     muse_glimmer_vision,
++    mg_attention,
+ };
+ pub const group_count = @typeInfo(Group).@"enum".field_names.len;
+ 
+diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
+index 611c0448c0..fa9df7bb07 100644
+--- a/zig/src/hip/launches.zig
++++ b/zig/src/hip/launches.zig
+@@ -58,6 +58,7 @@ pub const draft = @import("launches/draft.zig");
+ pub const exl3 = @import("launches/exl3.zig");
+ pub const dsv41 = @import("launches/dsv41.zig");
+ pub const tfq6 = @import("launches/tfq6.zig");
++pub const mg_attention = @import("launches/mg_attention.zig");
+ 
+ pub const ConvArgs = conv.ConvArgs;
+ pub const PlanArgs = plan.PlanArgs;
+@@ -146,6 +147,8 @@ pub const Launcher = struct {
+     dsv41: dsv41.Fns,
+     /// TFQ v6 wave32 A8 Hadamard MoE kernels (quant/tfq6_moe.hip).
+     tfq6: tfq6.Fns,
++    /// Muse Glimmer's gfx12 GQA-16 attention (muse_glimmer/attention.hip).
++    mg_attention: mg_attention.Kernels,
+ 
+     const PlanFns = struct {
+         kv_write: Function,
+@@ -402,6 +405,7 @@ pub const Launcher = struct {
+         const chip = caps.Caps.of(kernels.arch) orelse return error.Invalid;
+         l.tfq6 = try tfq6.Fns.load(l.mods[@backingInt(kernels.Group.tfq6)]);
+         l.tfq6.configureWmma(chip, choices.products.matrix != .off);
++        l.mg_attention = try mg_attention.Kernels.load(l.mods[@backingInt(kernels.Group.mg_attention)]);
+         const tiles = l.mods[@backingInt(kernels.Group.affine_tiles)];
+         const dot2 = l.mods[@backingInt(kernels.Group.affine_dot2)];
+         l.affine = try affine.Kernels.load(tiles, dot2, chip, choices.products);
+diff --git a/zig/src/hip/launches/mg_attention.zig b/zig/src/hip/launches/mg_attention.zig
+new file mode 100644
+index 0000000000..3dffebaf2d
+--- /dev/null
++++ b/zig/src/hip/launches/mg_attention.zig
+@@ -0,0 +1,445 @@
++//! Muse Glimmer GQA-16 attention on gfx12 (muse_glimmer/attention.hip): 32 query heads over 2 KV heads at d 128.
++
++const std = @import("std");
++const caps = @import("../caps.zig");
++const kernels = @import("../kernels.zig");
++const Launcher = @import("../launches.zig").Launcher;
++const Module = @import("../module.zig").Module;
++const Function = @import("../module.zig").Function;
++const util = @import("util.zig");
++const S = util.S;
++const Args = util.Args;
++const Error = util.Error;
++const dim = util.dim;
++const invalid = util.invalid;
++
++pub const heads = 32;
++pub const kv_heads = 2;
++pub const d = 128;
++/// Keys a page: a K page is [64 keys][128 d] bf16, a V page d-major [128 d][64 keys] bf16.
++pub const page = 64;
++/// Bf16 elements of one page of one KV head, K or V.
++pub const page_elems = page * d;
++/// A q, gate or out row's least stride: head h at h * 128 bf16 (k and v rows: KV head h at h * 128).
++pub const q_width = heads * d;
++pub const kv_width = kv_heads * d;
++/// Rows a verify group holds at most: consecutive rows of one sequence.
++pub const group_rows = 16;
++const long_pos = 65536;
++
++/// attention.hpp's PrefillArgs: one sequence's rows at positions p0 .. p0 + rows - 1 over its page table.
++pub const PrefillArgs = extern struct {
++    q: u64,
++    kpool: u64,
++    vpool: u64,
++    kscale: u64 = 0,
++    vscale: u64 = 0,
++    table: u64,
++    gate: u64 = 0,
++    out: u64,
++    q_ld: c_int,
++    g_ld: c_int,
++    o_ld: c_int,
++    wrap: c_int,
++    count: c_uint,
++    rows: c_int,
++    p0: c_int,
++    window: c_int,
++    scale_log2: f32,
++    pad: c_int = 0,
++};
++
++/// A decode or verify row: its position and the row of `tables` its sequence's pages are in.
++pub const RowMeta = extern struct { pos: c_int, seq: c_int };
++
++/// A verify group: `rows` consecutive rows of one sequence from `first`, at most group_rows.
++pub const Group = extern struct { first: c_int, rows: c_int };
++
++/// attention.hpp's DecodeArgs, for decode and verify: partials of each row's chunks into part_o and part_ml.
++pub const DecodeArgs = extern struct {
++    q: u64,
++    kpool: u64,
++    vpool: u64,
++    kscale: u64 = 0,
++    vscale: u64 = 0,
++    tables: u64,
++    meta: u64,
++    groups: u64 = 0,
++    part_o: u64,
++    part_ml: u64,
++    q_ld: c_int,
++    table_ld: c_int,
++    wrap: c_int,
++    count: c_uint,
++    window: c_int,
++    max_chunks: c_int,
++    scale_log2: f32,
++    pad: c_int = 0,
++};
++
++/// attention.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
++pub const MergeArgs = extern struct {
++    part_o: u64,
++    part_ml: u64,
++    meta: u64,
++    gate: u64 = 0,
++    out: u64,
++    g_ld: c_int,
++    o_ld: c_int,
++    window: c_int,
++    max_chunks: c_int,
++};
++
++/// attention.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's page, V d-major.
++pub const KvWriteArgs = extern struct {
++    k: u64,
++    v: u64,
++    meta: u64,
++    tables: u64,
++    kpool: u64,
++    vpool: u64,
++    kscale: u64 = 0,
++    vscale: u64 = 0,
++    ld: c_int,
++    table_ld: c_int,
++    wrap: c_int,
++    count: c_uint,
++    rows: c_int,
++    pad: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(PrefillArgs) == 104);
++    std.debug.assert(@sizeOf(DecodeArgs) == 112);
++    std.debug.assert(@sizeOf(MergeArgs) == 56);
++    std.debug.assert(@sizeOf(KvWriteArgs) == 88);
++    std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
++    std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96);
++    std.debug.assert(@offsetOf(DecodeArgs, "q_ld") == 80 and @offsetOf(DecodeArgs, "scale_log2") == 104);
++    std.debug.assert(@offsetOf(KvWriteArgs, "ld") == 64 and @offsetOf(KvWriteArgs, "rows") == 80);
++}
++
++/// The five entry points; `served` is false off gfx12, whose bodies are empty, and every launch then refuses.
++pub const Kernels = struct {
++    prefill: Function,
++    decode: Function,
++    verify: Function,
++    merge: Function,
++    kv_write: Function,
++    served: bool,
++
++    pub fn load(m: Module) Error!Kernels {
++        return .{
++            .prefill = try m.function("tf_mg_attn_prefill_bf16"),
++            .decode = try m.function("tf_mg_attn_decode_bf16"),
++            .verify = try m.function("tf_mg_attn_verify_bf16"),
++            .merge = try m.function("tf_mg_attn_merge"),
++            .kv_write = try m.function("tf_mg_kv_write_bf16"),
++            .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
++        };
++    }
++};
++
++/// Pools [2 KV heads][count][page] for K and V; p's page is table[p / 64], in a ring table[(p / 64) % wrap].
++pub const Pool = struct { k: u64, v: u64, count: u32, wrap: u32 = 0 };
++
++/// The keys a row at `pos` sees: from rowLo(pos, window) to pos (window 0: every key from 0).
++pub fn rowLo(pos: u32, window: u32) u32 {
++    return if (window > 0 and pos + 1 > window) pos + 1 - window else 0;
++}
++
++/// A row's chunk: 1,024 keys on full layers from position 65,536, else 256.
++pub fn chunkKeys(pos: u32, window: u32) u32 {
++    return if (window == 0 and pos >= long_pos) 1024 else 256;
++}
++
++/// The keys a verify block covers: a whole number of chunks.
++pub fn superKeys(window: u32) u32 {
++    return if (window == 0) 1024 else 256;
++}
++
++/// The chunks a row at `pos` splits into, each at fixed absolute positions.
++pub fn rowChunks(pos: u32, window: u32) u32 {
++    const c = chunkKeys(pos, window);
++    return pos / c - rowLo(pos, window) / c + 1;
++}
++
++/// The workspace's chunk stride: the most chunks of any row; decode, verify and merge take the same value.
++pub fn maxChunks(meta: []const RowMeta, window: u32) u32 {
++    var most: u32 = 0;
++    for (meta) |m| most = @max(most, rowChunks(@intCast(m.pos), window));
++    return most;
++}
++
++/// part_o's bytes: [rows][32][max_chunks][128] f32.
++pub fn partOBytes(rows: usize, max_chunks: usize) usize {
++    return rows * heads * max_chunks * d * 4;
++}
++
++/// part_ml's bytes: [rows][32][max_chunks][2] f32 (the max times scale_log2, then the sum).
++pub fn partMlBytes(rows: usize, max_chunks: usize) usize {
++    return rows * heads * max_chunks * 2 * 4;
++}
++
++/// Verify's grid x: one more than the most super-chunks any row spans.
++pub fn verifySupers(meta: []const RowMeta, window: u32) u32 {
++    const sk = superKeys(window);
++    var most: u32 = 0;
++    for (meta) |m| {
++        const p: u32 = @intCast(m.pos);
++        most = @max(most, p / sk - rowLo(p, window) / sk + 1);
++    }
++    return most + 1;
++}
++
++/// Splits rows into verify groups (consecutive rows of one sequence, at most 16 each) and returns how many.
++pub fn buildGroups(meta: []const RowMeta, out: []Group) error{NoSpaceLeft}!usize {
++    var n: usize = 0;
++    var r: usize = 0;
++    while (r < meta.len) {
++        var k: usize = 1;
++        while (r + k < meta.len and k < group_rows and meta[r + k].seq == meta[r].seq and
++            meta[r + k].pos == meta[r + k - 1].pos + 1) k += 1;
++        if (n == out.len) return error.NoSpaceLeft;
++        out[n] = .{ .first = @intCast(r), .rows = @intCast(k) };
++        n += 1;
++        r += k;
++    }
++    return n;
++}
++
++/// Ring pages a launch needs when its rows span `rows` consecutive positions: every visible key on its own page.
++pub fn ringPages(window: u32, rows: u32) u32 {
++    return (window + rows - 2) / page + 2;
++}
++
++/// Softmax scale times log2(e) in fp32, as the kernels take it.
++pub fn scaleLog2(scale: f32) f32 {
++    return scale * @as(f32, std.math.log2e);
++}
++
++fn aligned(p: u64, by: u64) bool {
++    return p != 0 and p % by == 0;
++}
++
++fn rowsOk(p: u64, ld: u32, width: u32) bool {
++    return aligned(p, 16) and ld >= width and ld % 8 == 0 and ld <= std.math.maxInt(c_int);
++}
++
++fn poolOk(pool: Pool, window: u32, rows: u32) bool {
++    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0) return false;
++    if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
++    return pool.wrap == 0 or (window > 0 and pool.wrap >= ringPages(window, rows) and pool.wrap <= std.math.maxInt(c_int));
++}
++
++/// A prompt chunk of one sequence: q rows at positions p0 .. p0 + rows - 1, out = attention (x sigmoid(gate)).
++pub const Chunk = struct {
++    q: u64,
++    gate: u64 = 0,
++    out: u64,
++    q_ld: u32 = q_width,
++    g_ld: u32 = q_width,
++    o_ld: u32 = q_width,
++    table: u64,
++    rows: u32,
++    p0: u32,
++    window: u32 = 0,
++};
++
++fn chunkOk(pool: Pool, c: Chunk) bool {
++    if (c.rows == 0 or @as(u64, c.p0) + c.rows > std.math.maxInt(c_int) or c.window > std.math.maxInt(c_int)) return false;
++    if (!rowsOk(c.q, c.q_ld, q_width) or !rowsOk(c.out, c.o_ld, q_width) or c.table == 0 or c.table % 4 != 0) return false;
++    if (c.gate != 0 and !rowsOk(c.gate, c.g_ld, q_width)) return false;
++    return poolOk(pool, c.window, c.rows);
++}
++
++/// Prefill of one sequence's chunk with its keys already in the pool: grid (ceil(rows / 8), 2), 256 threads.
++pub fn prefill(l: *const Launcher, pool: Pool, c: Chunk, scale: f32, s: S) Error!void {
++    if (!l.mg_attention.served or !chunkOk(pool, c)) return invalid("mg_attention prefill");
++    try prefillWith(l, l.mg_attention.prefill, pool, c, scale, s);
++}
++
++/// `prefill` on another kernel of the same ABI (the contract's planted controls).
++pub fn prefillWith(l: *const Launcher, f: Function, pool: Pool, c: Chunk, scale: f32, s: S) Error!void {
++    if (!chunkOk(pool, c)) return invalid("mg_attention prefill");
++    var a: Args = .{};
++    try a.add(PrefillArgs{
++        .q = c.q,
++        .kpool = pool.k,
++        .vpool = pool.v,
++        .table = c.table,
++        .gate = c.gate,
++        .out = c.out,
++        .q_ld = @intCast(c.q_ld),
++        .g_ld = @intCast(c.g_ld),
++        .o_ld = @intCast(c.o_ld),
++        .wrap = @intCast(pool.wrap),
++        .count = pool.count,
++        .rows = @intCast(c.rows),
++        .p0 = @intCast(c.p0),
++        .window = @intCast(c.window),
++        .scale_log2 = scaleLog2(scale),
++    });
++    try l.go(f, dim(util.cdiv(c.rows, 8), kv_heads, 1), dim(256, 1, 1), 0, s, &a);
++}
++
++/// Decode or verify rows: meta [rows] on the device, `tables` [seqs][table_ld] u32, partials into part_o and part_ml.
++pub const Rows = struct {
++    q: u64,
++    q_ld: u32 = q_width,
++    meta: u64,
++    tables: u64,
++    table_ld: u32,
++    rows: u32,
++    window: u32 = 0,
++    max_chunks: u32,
++    part_o: u64,
++    part_ml: u64,
++};
++
++fn decodeOk(pool: Pool, r: Rows, span: u32) bool {
++    if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > std.math.maxInt(c_int)) return false;
++    if (r.window > std.math.maxInt(c_int) or r.table_ld == 0 or r.table_ld > std.math.maxInt(c_int)) return false;
++    if (!rowsOk(r.q, r.q_ld, q_width) or !aligned(r.meta, 8) or !aligned(r.tables, 4)) return false;
++    return aligned(r.part_o, 32) and aligned(r.part_ml, 8) and poolOk(pool, r.window, span);
++}
++
++fn decodeArgs(pool: Pool, r: Rows, groups: u64, scale: f32) DecodeArgs {
++    return .{
++        .q = r.q,
++        .kpool = pool.k,
++        .vpool = pool.v,
++        .tables = r.tables,
++        .meta = r.meta,
++        .groups = groups,
++        .part_o = r.part_o,
++        .part_ml = r.part_ml,
++        .q_ld = @intCast(r.q_ld),
++        .table_ld = @intCast(r.table_ld),
++        .wrap = @intCast(pool.wrap),
++        .count = pool.count,
++        .window = @intCast(r.window),
++        .max_chunks = @intCast(r.max_chunks),
++        .scale_log2 = scaleLog2(scale),
++    };
++}
++
++/// Each row's chunks straight from the pages: grid (ceil(max_chunks / 4), 2, rows), 128 threads; then `merge`.
++pub fn decode(l: *const Launcher, pool: Pool, r: Rows, scale: f32, s: S) Error!void {
++    if (!l.mg_attention.served) return invalid("mg_attention decode");
++    try decodeWith(l, l.mg_attention.decode, pool, r, scale, s);
++}
++
++/// `decode` on another kernel of the same ABI.
++pub fn decodeWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, scale: f32, s: S) Error!void {
++    if (!decodeOk(pool, r, 1)) return invalid("mg_attention decode");
++    var a: Args = .{};
++    try a.add(decodeArgs(pool, r, 0, scale));
++    try l.go(f, dim(util.cdiv(r.max_chunks, 4), kv_heads, r.rows), dim(128, 1, 1), 0, s, &a);
++}
++
++/// Groups of draft rows (buildGroups) on one read of their keys: grid (supers, 2, groups), 512 threads; then `merge`.
++pub fn verify(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
++    if (!l.mg_attention.served) return invalid("mg_attention verify");
++    try verifyWith(l, l.mg_attention.verify, pool, r, groups, group_count, supers, scale, s);
++}
++
++/// `verify` on another kernel of the same ABI; `supers` is verifySupers of the rows.
++pub fn verifyWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
++    if (!decodeOk(pool, r, group_rows) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
++        return invalid("mg_attention verify");
++    if (supers < 2 or supers > std.math.maxInt(c_int)) return invalid("mg_attention verify");
++    var a: Args = .{};
++    try a.add(decodeArgs(pool, r, groups, scale));
++    try l.go(f, dim(supers, kv_heads, group_count), dim(512, 1, 1), 0, s, &a);
++}
++
++/// The rows' partials merged in chunk order: out [rows][o_ld] bf16 (x sigmoid(gate)); grid (32, rows), 512 threads.
++pub const Merge = struct { gate: u64 = 0, g_ld: u32 = q_width, out: u64, o_ld: u32 = q_width };
++
++pub fn merge(l: *const Launcher, r: Rows, m: Merge, s: S) Error!void {
++    if (!l.mg_attention.served) return invalid("mg_attention merge");
++    try mergeWith(l, l.mg_attention.merge, r, m, s);
++}
++
++/// `merge` on another kernel of the same ABI.
++pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error!void {
++    if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > std.math.maxInt(c_int)) return invalid("mg_attention merge");
++    if (!aligned(r.part_o, 32) or !aligned(r.part_ml, 8) or !aligned(r.meta, 8) or r.window > std.math.maxInt(c_int)) return invalid("mg_attention merge");
++    if (!rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
++    var a: Args = .{};
++    try a.add(MergeArgs{
++        .part_o = r.part_o,
++        .part_ml = r.part_ml,
++        .meta = r.meta,
++        .gate = m.gate,
++        .out = m.out,
++        .g_ld = @intCast(m.g_ld),
++        .o_ld = @intCast(m.o_ld),
++        .window = @intCast(r.window),
++        .max_chunks = @intCast(r.max_chunks),
++    });
++    try l.go(f, dim(heads, r.rows, 1), dim(512, 1, 1), 0, s, &a);
++}
++
++/// New rows' keys and values [rows][ld] bf16 into their pages: grid ceil(rows * 32 / 256), 256 threads.
++pub const Write = struct { k: u64, v: u64, ld: u32 = kv_width, meta: u64, tables: u64, table_ld: u32, rows: u32 };
++
++pub fn kvWrite(l: *const Launcher, pool: Pool, w: Write, s: S) Error!void {
++    if (!l.mg_attention.served) return invalid("mg_attention kv_write");
++    try kvWriteWith(l, l.mg_attention.kv_write, pool, w, s);
++}
++
++/// `kvWrite` on another kernel of the same ABI.
++pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) Error!void {
++    if (w.rows == 0 or w.rows > std.math.maxInt(c_int) / 32 or w.table_ld == 0 or w.table_ld > std.math.maxInt(c_int)) return invalid("mg_attention kv_write");
++    if (!rowsOk(w.k, w.ld, kv_width) or !rowsOk(w.v, w.ld, kv_width) or !aligned(w.meta, 8) or !aligned(w.tables, 4)) return invalid("mg_attention kv_write");
++    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or pool.wrap > std.math.maxInt(c_int)) return invalid("mg_attention kv_write");
++    var a: Args = .{};
++    try a.add(KvWriteArgs{
++        .k = w.k,
++        .v = w.v,
++        .meta = w.meta,
++        .tables = w.tables,
++        .kpool = pool.k,
++        .vpool = pool.v,
++        .ld = @intCast(w.ld),
++        .table_ld = @intCast(w.table_ld),
++        .wrap = @intCast(pool.wrap),
++        .count = pool.count,
++        .rows = @intCast(w.rows),
++    });
++    try l.go(f, dim(util.cdiv(@as(usize, w.rows) * 32, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
++}
++
++test "mg attention chunks: 256 keys at fixed positions, 1,024 on full layers from 64K" {
++    try std.testing.expectEqual(@as(u32, 1), rowChunks(0, 0));
++    try std.testing.expectEqual(@as(u32, 12), rowChunks(2999, 0));
++    try std.testing.expectEqual(@as(u32, 65), rowChunks(65536, 0));
++    try std.testing.expectEqual(@as(u32, 9), rowChunks(5000, 2048));
++    try std.testing.expectEqual(@as(u32, 3), rowLo(2050, 2048));
++    const meta = [_]RowMeta{ .{ .pos = 65530, .seq = 0 }, .{ .pos = 65545, .seq = 0 } };
++    try std.testing.expectEqual(@as(u32, 256), maxChunks(&meta, 0));
++    try std.testing.expectEqual(@as(u32, 66), verifySupers(&meta, 0));
++}
++
++test "mg attention groups: consecutive rows of one sequence, at most 16" {
++    var meta: [40]RowMeta = undefined;
++    for (&meta, 0..) |*m, i| m.* = .{ .pos = @intCast(100 + i), .seq = if (i < 20) 0 else if (i < 21) 1 else 2 };
++    var out: [8]Group = undefined;
++    const n = try buildGroups(&meta, &out);
++    try std.testing.expectEqual(@as(usize, 5), n);
++    try std.testing.expectEqual(Group{ .first = 0, .rows = 16 }, out[0]);
++    try std.testing.expectEqual(Group{ .first = 16, .rows = 4 }, out[1]);
++    try std.testing.expectEqual(Group{ .first = 20, .rows = 1 }, out[2]);
++    try std.testing.expectEqual(Group{ .first = 21, .rows = 16 }, out[3]);
++    try std.testing.expectEqual(Group{ .first = 37, .rows = 3 }, out[4]);
++    try std.testing.expectError(error.NoSpaceLeft, buildGroups(&meta, out[0..2]));
++}
++
++test "mg attention workspace and ring sizes" {
++    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 128 * 4), partOBytes(16, 12));
++    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
++    try std.testing.expectEqual(@as(u32, 33), ringPages(2048, 1));
++    try std.testing.expectEqual(@as(u32, 34), ringPages(2048, 16));
++}
+diff --git a/zig/src/hip/root.zig b/zig/src/hip/root.zig
+index f8c052d8cd..5fde2bf647 100644
+--- a/zig/src/hip/root.zig
++++ b/zig/src/hip/root.zig
+@@ -51,6 +51,7 @@ pub const nvfp4 = @import("launches/nvfp4.zig");
+ pub const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
+ pub const fp8 = @import("launches/fp8.zig");
+ pub const tfq6 = @import("launches/tfq6.zig");
++pub const mg_attention = @import("launches/mg_attention.zig");
+ pub const registry = @import("core").registry;
+ pub const collective = @import("collective.zig");
+ pub const moe = @import("moe.zig");
+diff --git a/zig/tests/hip/contract_families.zig b/zig/tests/hip/contract_families.zig
+index 66b1ebaea5..1ed4530e2a 100644
+--- a/zig/tests/hip/contract_families.zig
++++ b/zig/tests/hip/contract_families.zig
+@@ -17,6 +17,7 @@ pub const entries = [_]Entry{
+     .{ .group = .muse_glimmer_vision, .run = @import("contract_muse_glimmer_vision.zig").run },
+     .{ .group = .qwen_vision, .run = @import("contract_qwen_vision.zig").run },
+     .{ .group = .tfq6, .run = @import("contract_tfq6.zig").run },
++    .{ .group = .mg_attention, .run = @import("contract_mg_attn.zig").run },
+ };
+ 
+ comptime { // one entry a group, so `image <group>` never has to choose
+diff --git a/zig/tests/hip/contract_mg_attn.zig b/zig/tests/hip/contract_mg_attn.zig
+new file mode 100644
+index 0000000000..d75a0d347c
+--- /dev/null
++++ b/zig/tests/hip/contract_mg_attn.zig
+@@ -0,0 +1,378 @@
++//! Muse Glimmer's gfx12 attention under the contract: prefill, decode and verify each through merge, and kv_write.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const controls = @import("hip_controls");
++const rig_ = @import("contract_rig.zig");
++const Profile = @import("contract_entry.zig").Profile;
++const ref = @import("contract_mg_attn_ref.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const mg = hip.mg_attention;
++
++pub const Path = enum { prefill, decode, verify };
++/// The launch of a path a planted control takes the place of: the attention kernel or the merge.
++pub const Slot = enum { attend, merge };
++pub const Plant = struct { symbol: [:0]const u8, slot: Slot, gate: g.Gate };
++pub const Case = struct { name: []const u8, path: Path, window: u32, gated: bool, plant: ?Plant = null };
++
++/// Each path at full and 2,048-key windows, then the controls: each turns on one of attention.hpp's Exact faults.
++pub const cases = [_]Case{
++    .{ .name = "hip mg_attn prefill (full)", .path = .prefill, .window = 0, .gated = false },
++    .{ .name = "hip mg_attn prefill (full, gate)", .path = .prefill, .window = 0, .gated = true },
++    .{ .name = "hip mg_attn prefill (window 2048)", .path = .prefill, .window = 2048, .gated = false },
++    .{ .name = "hip mg_attn prefill (window 2048, gate)", .path = .prefill, .window = 2048, .gated = true },
++    .{ .name = "hip mg_attn decode then merge (full, gate)", .path = .decode, .window = 0, .gated = true },
++    .{ .name = "hip mg_attn decode then merge (window 2048)", .path = .decode, .window = 2048, .gated = false },
++    .{ .name = "hip mg_attn verify then merge (full, gate)", .path = .verify, .window = 0, .gated = true },
++    .{ .name = "hip mg_attn verify then merge (window 2048)", .path = .verify, .window = 2048, .gated = false },
++    .{ .name = "control: mg_attn prefill keeps masked keys' V", .path = .prefill, .window = 2048, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_prefill_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
++    .{ .name = "control: mg_attn prefill drops each row's last tile", .path = .prefill, .window = 0, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_prefill_drop_last_tile", .slot = .attend, .gate = .shapes } },
++    .{ .name = "control: mg_attn decode keeps masked keys' V", .path = .decode, .window = 2048, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_decode_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
++    .{ .name = "control: mg_attn decode drops each row's last tile", .path = .decode, .window = 0, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_decode_drop_last_tile", .slot = .attend, .gate = .shapes } },
++    .{ .name = "control: mg_attn verify keeps masked keys' V", .path = .verify, .window = 0, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_verify_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
++    .{ .name = "control: mg_attn verify drops each row's last tile", .path = .verify, .window = 2048, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_verify_drop_last_tile", .slot = .attend, .gate = .shapes } },
++    .{ .name = "control: mg_attn merge drops each row's last chunk", .path = .decode, .window = 0, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_merge_drop_last", .slot = .merge, .gate = .shapes } },
++};
++
++/// Prompt chunks (rows from position k, n the query heads): from 0, after several pages, and across the window.
++const prefill_full = [_]c.Shape{
++    .{ .rows = 64, .n = 32, .k = 0 },
++    .{ .rows = 512, .n = 32, .k = 0 },
++    .{ .rows = 200, .n = 32, .k = 320 },
++    .{ .rows = 300, .n = 32, .k = 1000 },
++    .{ .rows = 512, .n = 32, .k = 1536 },
++};
++const prefill_window = [_]c.Shape{
++    .{ .rows = 64, .n = 32, .k = 2300 },
++    .{ .rows = 512, .n = 32, .k = 0 },
++    .{ .rows = 256, .n = 32, .k = 1900 },
++    .{ .rows = 512, .n = 32, .k = 3000 },
++};
++/// Decode and draft rows: rows in all, n consecutive rows a sequence, sequence s's last at k - 37 s.
++const decode_full = [_]c.Shape{
++    .{ .rows = 16, .n = 16, .k = 2100 },
++    .{ .rows = 1, .n = 1, .k = 3000 },
++    .{ .rows = 4, .n = 4, .k = 777 },
++    .{ .rows = 5, .n = 1, .k = 1500 },
++    .{ .rows = 128, .n = 16, .k = 1300 },
++    .{ .rows = 13, .n = 13, .k = 65545 },
++};
++const decode_window = [_]c.Shape{
++    .{ .rows = 16, .n = 16, .k = 2100 },
++    .{ .rows = 1, .n = 1, .k = 3000 },
++    .{ .rows = 5, .n = 1, .k = 1500 },
++    .{ .rows = 128, .n = 16, .k = 5000 },
++    .{ .rows = 7, .n = 7, .k = 200000 },
++};
++
++fn served(p: Path, window: u32) []const c.Shape {
++    if (p == .prefill) return if (window == 0) &prefill_full else &prefill_window;
++    return if (window == 0) &decode_full else &decode_window;
++}
++
++/// The default allowance's depth; `bounds` derives each output's own.
++fn depth(s: c.Shape) usize {
++    return 32 + 5 * ((s.k + s.rows) / mg.page + 2);
++}
++
++pub fn spec(case: Case) c.Spec {
++    return .{
++        .name = case.name,
++        .accum = .f32,
++        .depth = depth,
++        .ops = 8,
++        .out = .bf16,
++        .replaces = if (case.path == .verify) "tf_mg_attn_decode_bf16 then tf_mg_attn_merge" else null,
++        .served = served(case.path, case.window),
++    };
++}
++
++/// One case's rows over their pages; prefill writes out itself, decode and verify through the workspace and merge.
++pub const Attn = struct {
++    rig: rig_.Rig,
++    l: *const hip.Launcher,
++    case: Case,
++    planted: ?hip.Function = null,
++    arena: std.heap.ArenaAllocator,
++    f: ref.Fixture = undefined,
++    allow: []f64 = &.{},
++    pool: mg.Pool = undefined,
++    chunk: mg.Chunk = undefined,
++    rows: mg.Rows = undefined,
++    to: mg.Merge = undefined,
++    groups: u64 = 0,
++    group_count: u32 = 0,
++    supers: u32 = 0,
++    base: u64 = 0,
++
++    pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher, case: Case) Attn {
++        return .{ .rig = .{ .a = a, .r = rt, .s = s }, .l = l, .case = case, .arena = .init(a) };
++    }
++
++    pub fn deinit(self: *Attn) void {
++        self.arena.deinit();
++        self.rig.deinit();
++    }
++
++    pub fn kernel(self: *Attn) g.Kernel {
++        return .{ .spec = spec(self.case), .ctx = self, .vt = &vt, .control = if (self.case.plant) |p| p.gate else null };
++    }
++
++    const vt = g.hooks(Attn);
++
++    fn input(self: *Attn, data: anytype) !u64 {
++        return self.rig.input(std.mem.sliceAsBytes(data));
++    }
++
++    pub fn prepare(self: *Attn, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        const p = self.case.path;
++        if (shape.rows == 0 or shape.rows > 65535) return false;
++        if (p == .prefill and shape.n != mg.heads) return false;
++        if (p != .prefill and (shape.n == 0 or shape.n > mg.group_rows or shape.k + 1 < 37 * ((shape.rows - 1) / shape.n) + shape.n)) return false;
++        self.rig.reset();
++        _ = self.arena.reset(.retain_capacity);
++        const a = self.arena.allocator();
++        const meta = if (p == .prefill) try ref.prefillRows(a, shape.rows, shape.k) else try ref.decodeRows(a, shape.rows, shape.n, shape.k);
++        self.f = try ref.build(a, meta, self.case.window, self.case.gated, fill, seed);
++        const f = &self.f;
++        self.allow = try a.alloc(f64, self.count());
++        self.pool = .{ .k = try self.input(f.kpool), .v = try self.input(f.vpool), .count = f.count, .wrap = f.wrap };
++        const q = try self.input(f.q);
++        const gate = if (f.gate.len > 0) try self.input(f.gate) else 0;
++        const tables = try self.input(f.tables);
++        const out_bytes = meta.len * mg.q_width * 2;
++        const out = try self.rig.output(out_bytes);
++        self.to = .{ .gate = gate, .out = out };
++        if (p == .prefill) {
++            self.chunk = .{ .q = q, .gate = gate, .out = out, .table = tables, .rows = @intCast(meta.len), .p0 = @intCast(shape.k), .window = self.case.window };
++            return true;
++        }
++        const chunks = mg.maxChunks(meta, self.case.window);
++        self.rows = .{
++            .q = q,
++            .meta = try self.input(meta),
++            .tables = tables,
++            .table_ld = f.table_ld,
++            .rows = @intCast(meta.len),
++            .window = self.case.window,
++            .max_chunks = chunks,
++            .part_o = try self.rig.scratch(mg.partOBytes(meta.len, chunks)),
++            .part_ml = try self.rig.scratch(mg.partMlBytes(meta.len, chunks)),
++        };
++        if (p == .verify) {
++            const groups = try a.alloc(mg.Group, meta.len);
++            self.group_count = @intCast(try mg.buildGroups(meta, groups));
++            self.groups = try self.input(groups[0..self.group_count]);
++            self.supers = mg.verifySupers(meta, self.case.window);
++            self.base = try self.rig.scratch(out_bytes);
++        }
++        return true;
++    }
++
++    fn pick(self: *const Attn, slot: Slot, served_fn: hip.Function) hip.Function {
++        const p = self.case.plant orelse return served_fn;
++        return if (p.slot == slot) self.planted.? else served_fn;
++    }
++
++    pub fn run(self: *Attn) !void {
++        const k = self.l.mg_attention;
++        const st = self.rig.s.handle;
++        switch (self.case.path) {
++            .prefill => try mg.prefillWith(self.l, self.pick(.attend, k.prefill), self.pool, self.chunk, ref.scale, st),
++            .decode => try mg.decodeWith(self.l, self.pick(.attend, k.decode), self.pool, self.rows, ref.scale, st),
++            .verify => try mg.verifyWith(self.l, self.pick(.attend, k.verify), self.pool, self.rows, self.groups, self.group_count, self.supers, ref.scale, st),
++        }
++        if (self.case.path != .prefill) try mg.mergeWith(self.l, self.pick(.merge, k.merge), self.rows, self.to, st);
++        try self.rig.s.synchronize();
++    }
++
++    /// Verify's baseline: the served decode and merge on the same inputs, into their own output.
++    pub fn replaced(self: *Attn) ![]const u8 {
++        const k = self.l.mg_attention;
++        const st = self.rig.s.handle;
++        var to = self.to;
++        to.out = self.base;
++        try mg.decodeWith(self.l, k.decode, self.pool, self.rows, ref.scale, st);
++        try mg.mergeWith(self.l, k.merge, self.rows, to, st);
++        return self.rig.bytes(self.base, self.count() * 2);
++    }
++
++    pub fn count(self: *Attn) usize {
++        return self.f.meta.len * mg.q_width;
++    }
++
++    pub fn reference(self: *Attn, want: []f64, mag: []f64) !void {
++        try ref.reference(self.rig.a, &self.f, want, mag, self.allow);
++    }
++
++    /// Each output's derived allowance (bf16 P, fp32 scores and sums, the gate); exact sums on stress inputs.
++    pub fn bounds(self: *Attn, want: []const f64, _: []const f64, allow: []f64) !void {
++        if (self.f.fill == .stress) {
++            for (want, allow) |w, *x| x.* = c.boundExact(spec(self.case), w);
++        } else @memcpy(allow, self.allow);
++    }
++
++    pub fn simulate(self: *Attn, acc: c.Accum, order: g.Order, out: []f64) !void {
++        try ref.simulate(self.rig.a, &self.f, acc, order, out);
++    }
++};
++
++fn none(_: c.Shape) usize {
++    return 0;
++}
++
++pub fn kvSpec(planted: bool) c.Spec {
++    return .{
++        .name = if (planted) "control: mg_kv_write stores V key-major" else "hip mg_kv_write_bf16",
++        .accum = .none,
++        .depth = none,
++        .out = .bf16,
++        .nan = .{ .stated = "copies each value's bits, NaN and infinities included, and nothing else" },
++        // a decode row, rows of single-row sequences, draft windows, and a ring past its first lap
++        .served = &.{ .{ .rows = 1, .n = 1, .k = 3000 }, .{ .rows = 16, .n = 16, .k = 100 }, .{ .rows = 128, .n = 16, .k = 700 }, .{ .rows = 16, .n = 16, .k = 5000 } },
++    };
++}
++
++/// Rows of keys and values [rows][256] bf16 into poisoned pools: K at its slot, V d-major; nothing else changes.
++pub const KvWrite = struct {
++    rig: rig_.Rig,
++    l: *const hip.Launcher,
++    planted: ?hip.Function = null,
++    arena: std.heap.ArenaAllocator,
++    want: []u16 = &.{},
++    pool: mg.Pool = undefined,
++    w: mg.Write = undefined,
++
++    pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher) KvWrite {
++        return .{ .rig = .{ .a = a, .r = rt, .s = s }, .l = l, .arena = .init(a) };
++    }
++
++    pub fn deinit(self: *KvWrite) void {
++        self.arena.deinit();
++        self.rig.deinit();
++    }
++
++    pub fn kernel(self: *KvWrite) g.Kernel {
++        const planted = self.planted != null;
++        return .{ .spec = kvSpec(planted), .ctx = self, .vt = &kv_vt, .control = if (planted) .shapes else null };
++    }
++
++    const kv_vt = g.hooks(KvWrite);
++
++    pub fn prepare(self: *KvWrite, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.rows == 0 or shape.n == 0 or shape.n > mg.group_rows or shape.k + 1 < 37 * ((shape.rows - 1) / shape.n) + shape.n) return false;
++        self.rig.reset();
++        _ = self.arena.reset(.retain_capacity);
++        const a = self.arena.allocator();
++        const meta = try ref.decodeRows(a, shape.rows, shape.n, shape.k);
++        const f = try ref.build(a, meta, if (shape.k >= 4096) 2048 else 0, false, .random, seed);
++        var prng = std.Random.DefaultPrng.init(seed ^ 0x6b76);
++        const rng = prng.random();
++        const n = meta.len * mg.kv_width;
++        const k = try a.alloc(u16, n);
++        const v = try a.alloc(u16, n);
++        for (k, v) |*x, *y| {
++            x.* = c.toBf16(@floatCast(rng.floatNorm(f64)));
++            y.* = c.toBf16(@floatCast(rng.floatNorm(f64)));
++        }
++        if (fill == .nonfinite) for ([_]u16{ 0x7fc0, 0x7f80, 0xff80 }, 0..) |bad, i| {
++            k[(i * 37) % n] = bad;
++            v[(i * 53 + 1) % n] = bad;
++        };
++        const elems = @as(usize, f.count) * mg.kv_heads * mg.page_elems;
++        self.want = try a.alloc(u16, 2 * elems);
++        @memset(self.want, 0xffff);
++        for (meta, 0..) |m, r| {
++            const p: usize = @intCast(m.pos);
++            const pg = f.pageOf(@intCast(m.seq), p);
++            for (0..mg.kv_heads) |h| for (0..mg.d) |e| {
++                const base = (h * f.count + pg) * mg.page_elems;
++                self.want[base + (p % mg.page) * mg.d + e] = k[r * mg.kv_width + h * mg.d + e];
++                self.want[elems + base + e * mg.page + p % mg.page] = v[r * mg.kv_width + h * mg.d + e];
++            };
++        }
++        self.w = .{
++            .k = try self.rig.input(std.mem.sliceAsBytes(k)),
++            .v = try self.rig.input(std.mem.sliceAsBytes(v)),
++            .meta = try self.rig.input(std.mem.sliceAsBytes(meta)),
++            .tables = try self.rig.input(std.mem.sliceAsBytes(f.tables)),
++            .table_ld = f.table_ld,
++            .rows = @intCast(meta.len),
++        };
++        self.pool = .{ .k = try self.rig.output(elems * 2), .v = try self.rig.output(elems * 2), .count = f.count, .wrap = f.wrap };
++        return true;
++    }
++
++    pub fn run(self: *KvWrite) !void {
++        try mg.kvWriteWith(self.l, self.planted orelse self.l.mg_attention.kv_write, self.pool, self.w, self.rig.s.handle);
++        try self.rig.s.synchronize();
++    }
++
++    pub fn count(self: *KvWrite) usize {
++        return self.want.len;
++    }
++
++    pub fn reference(self: *KvWrite, want: []f64, mag: []f64) !void {
++        for (want, self.want) |*x, b| x.* = c.fromBf16(b);
++        @memset(mag, 0);
++    }
++
++    /// Both pools byte for byte: every written slot, and every other element still the poison.
++    pub fn check(self: *KvWrite, _: g.Gate) !?[]const u8 {
++        const got = try self.rig.outputBytes();
++        if (std.mem.eql(u8, got, std.mem.sliceAsBytes(self.want))) return null;
++        return "a pool element differs from the row's bits at its slot, or a slot no row owns changed";
++    }
++};
++
++/// Every case and both kv_write registrations, bound to the controls they plant.
++pub const Suite = struct {
++    attn: [cases.len]Attn,
++    kv: [2]KvWrite,
++
++    pub fn init(self: *Suite, a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher) void {
++        for (&self.attn, cases) |*x, case| x.* = .init(a, rt, s, l, case);
++        for (&self.kv) |*x| x.* = .init(a, rt, s, l);
++    }
++
++    pub fn deinit(self: *Suite) void {
++        for (&self.attn) |*x| x.deinit();
++        for (&self.kv) |*x| x.deinit();
++    }
++
++    /// Every registration on gfx12; elsewhere only kv_write, whose body is the same on every chip.
++    pub fn append(self: *Suite, a: std.mem.Allocator, ctl: hip.Module, list: *std.ArrayList(g.Kernel), gfx12: bool) !void {
++        if (gfx12) for (&self.attn) |*x| {
++            if (x.case.plant) |p| x.planted = try ctl.function(p.symbol);
++            try list.append(a, x.kernel());
++        };
++        self.kv[1].planted = try ctl.function("tf_ctl_mg_kv_write_plain_v");
++        for (&self.kv) |*x| try list.append(a, x.kernel());
++    }
++};
++
++/// Muse Glimmer attention's contract entry: every case and control through gates 1-4; both profiles run the same.
++pub fn run(a: std.mem.Allocator, _: std.Io, _: Profile) anyerror!g.Tally {
++    var r = try hip.Runtime.open();
++    defer r.close();
++    var ctx = try hip.Context.init(&r, 0);
++    defer ctx.deinit();
++    var s = try hip.Stream.init(&r);
++    defer s.deinit();
++    var l = try hip.Launcher.load(&r, .{}, hip.kernels.images);
++    defer l.unload();
++    var ctl = try hip.Module.load(&r, &controls.bytes);
++    defer ctl.unload();
++    var suite: Suite = undefined;
++    suite.init(a, &r, s, &l);
++    defer suite.deinit();
++    var kernels: std.ArrayList(g.Kernel) = .empty;
++    defer kernels.deinit(a);
++    if (!l.mg_attention.served) std.debug.print("N/A  hip mg_attn prefill, decode, verify and merge: not served off gfx12\n", .{});
++    try suite.append(a, ctl, &kernels, l.mg_attention.served);
++    var t: g.Tally = .{};
++    try g.runAll(a, kernels.items, 0x6b63, &t);
++    return t;
++}
+diff --git a/zig/tests/hip/contract_mg_attn_ref.zig b/zig/tests/hip/contract_mg_attn_ref.zig
+new file mode 100644
+index 0000000000..09b70964dc
+--- /dev/null
++++ b/zig/tests/hip/contract_mg_attn_ref.zig
+@@ -0,0 +1,315 @@
++//! Muse Glimmer attention's contract inputs (pages, rows) and their float64 reference, apart from any device code.
++const std = @import("std");
++const core = @import("core");
++const mg = @import("hip").mg_attention;
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++
++const d = mg.d;
++const page = mg.page;
++const kv_row = mg.kv_width;
++const q_row = mg.q_width;
++const nan = std.math.nan(f64);
++const inf = std.math.inf(f64);
++
++/// The softmax scale the rows run at: 1 / sqrt(128) in fp32.
++pub const scale: f32 = 1.0 / @sqrt(@as(f32, d));
++/// Stress inputs: q and k zero, so each visible key weighs one; every row sees all of its sequence's nonzero V.
++const stress_v = 255;
++
++/// Stress V `i` keys into the span every row sees: 255, 253, 251 in turn, their negatives in another turn, then 1.
++fn stressV(i: usize, len: usize) f64 {
++    const n = (len - 1) / 6 * 6;
++    if (i >= n) return if (i == n) 1 else 0;
++    const cycle = [3]f64{ stress_v, stress_v - 2, stress_v - 4 };
++    return if (i < n / 2) cycle[i % 3] else -cycle[(i + 1) % 3];
++}
++
++/// Rows of one or more sequences over their pages, as host values and as the device lays them out.
++pub const Fixture = struct {
++    window: u32,
++    wrap: u32,
++    table_ld: u32,
++    count: u32,
++    fill: g.Fill,
++    meta: []mg.RowMeta,
++    /// Per sequence: its first held position, its held positions (whole pages) and one past its last row.
++    first: []u32,
++    held: []u32,
++    end: []u32,
++    /// Per sequence: [held][2 KV heads][128] bf16 bits by position from `first`.
++    k: [][]u16,
++    v: [][]u16,
++    q: []u16,
++    gate: []u16,
++    tables: []u32,
++    kpool: []u16,
++    vpool: []u16,
++
++    fn at(f: *const Fixture, s: usize, p: usize, h: usize) usize {
++        return ((p - f.first[s]) * mg.kv_heads + h) * d;
++    }
++
++    /// The page holding position p of sequence s.
++    pub fn pageOf(f: *const Fixture, s: usize, p: usize) u32 {
++        const t = p / page;
++        return f.tables[s * f.table_ld + if (f.wrap > 0) t % f.wrap else t];
++    }
++
++    pub fn seqs(f: *const Fixture) usize {
++        return f.first.len;
++    }
++};
++
++/// `rows` rows of up to `per` consecutive positions a sequence, the sequence s ending at last - 37 s.
++pub fn decodeRows(a: std.mem.Allocator, rows: usize, per: usize, last: usize) ![]mg.RowMeta {
++    const meta = try a.alloc(mg.RowMeta, rows);
++    for (meta, 0..) |*m, i| {
++        const s = i / per;
++        const n = @min(per, rows - s * per);
++        m.* = .{ .pos = @intCast(last - 37 * s - (n - 1) + i % per), .seq = @intCast(s) };
++    }
++    return meta;
++}
++
++/// One sequence's rows at positions p0 .. p0 + rows - 1.
++pub fn prefillRows(a: std.mem.Allocator, rows: usize, p0: usize) ![]mg.RowMeta {
++    const meta = try a.alloc(mg.RowMeta, rows);
++    for (meta, 0..) |*m, i| m.* = .{ .pos = @intCast(p0 + i), .seq = 0 };
++    return meta;
++}
++
++fn bits(v: f64) u16 {
++    return c.toBf16(@floatCast(v));
++}
++
++fn val(b: u16) f64 {
++    return c.fromBf16(b);
++}
++
++/// A non-finite value by index: NaN, +inf, -inf in turn.
++fn odd(i: usize) f64 {
++    return switch (i % 3) {
++        0 => nan,
++        1 => inf,
++        else => -inf,
++    };
++}
++
++/// The pages, tables and values of `meta`'s sequences: masked keys hold non-finite values when fill is nonfinite.
++pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, gated: bool, fill: g.Fill, seed: u64) !Fixture {
++    var prng = std.Random.DefaultPrng.init(seed);
++    const rng = prng.random();
++    var nseq: usize = 0;
++    for (meta) |m| nseq = @max(nseq, @as(usize, @intCast(m.seq)) + 1);
++    var f: Fixture = .{ .window = window, .wrap = 0, .table_ld = 0, .count = 0, .fill = fill, .meta = meta, .first = try a.alloc(u32, nseq), .held = try a.alloc(u32, nseq), .end = try a.alloc(u32, nseq), .k = try a.alloc([]u16, nseq), .v = try a.alloc([]u16, nseq), .q = &.{}, .gate = &.{}, .tables = &.{}, .kpool = &.{}, .vpool = &.{} };
++    var span: u32 = 1;
++    @memset(f.end, 0);
++    for (meta) |m| {
++        const s: usize = @intCast(m.seq);
++        f.end[s] = @max(f.end[s], @as(u32, @intCast(m.pos)) + 1);
++    }
++    for (0..nseq) |s| {
++        var lo: u32 = f.end[s];
++        for (meta) |m| if (m.seq == s) {
++            lo = @min(lo, @as(u32, @intCast(m.pos)));
++        };
++        span = @max(span, f.end[s] - lo);
++    }
++    if (window > 0) f.wrap = mg.ringPages(window, span) + 1;
++    for (0..nseq) |s| {
++        const stop = std.mem.alignForward(u32, f.end[s], page);
++        f.first[s] = if (f.wrap > 0) stop -| f.wrap * page else 0;
++        f.held[s] = stop - f.first[s];
++        f.table_ld = @max(f.table_ld, if (f.wrap > 0) f.wrap else stop / page);
++    }
++    f.count = f.table_ld * @as(u32, @intCast(nseq));
++    f.tables = try a.alloc(u32, f.count);
++    var stride: u32 = 7919;
++    while (std.math.gcd(stride, f.count) != 1) stride += 2;
++    for (f.tables, 0..) |*t, i| t.* = @intCast((@as(u64, i) * stride + 13) % f.count);
++    for (0..nseq) |s| {
++        f.k[s] = try a.alloc(u16, f.held[s] * kv_row);
++        f.v[s] = try a.alloc(u16, f.held[s] * kv_row);
++        var lo: u32 = f.end[s];
++        var shared_lo: u32 = 0;
++        var shared_hi: u32 = f.end[s];
++        for (meta) |m| if (m.seq == s) {
++            lo = @min(lo, mg.rowLo(@intCast(m.pos), window));
++            shared_lo = @max(shared_lo, mg.rowLo(@intCast(m.pos), window));
++            shared_hi = @min(shared_hi, @as(u32, @intCast(m.pos)));
++        };
++        for (0..f.held[s]) |i| {
++            const p = f.first[s] + i;
++            for (0..kv_row) |e| {
++                const j = i * kv_row + e;
++                if (fill == .stress) {
++                    f.k[s][j] = 0;
++                    const inside = p >= shared_lo and p < shared_hi;
++                    f.v[s][j] = bits(if (inside) stressV(p - shared_lo, shared_hi - shared_lo) else 0);
++                    continue;
++                }
++                const masked = p >= f.end[s] or (p < lo and p >= lo / page * page);
++                const bad = fill == .nonfinite and masked;
++                f.k[s][j] = bits(if (bad) odd(p + e) else rng.floatNorm(f64));
++                f.v[s][j] = bits(if (bad) odd(p + e + 1) else rng.floatNorm(f64));
++            }
++        }
++    }
++    if (fill == .nonfinite) f.v[0][f.at(0, f.end[0] - 1, 0) + 5] = bits(nan); // the last row's own key, one dim: seen
++    f.q = try a.alloc(u16, meta.len * q_row);
++    for (f.q) |*x| x.* = if (fill == .stress) 0 else bits(rng.floatNorm(f64) * 3.88);
++    if (gated) {
++        f.gate = try a.alloc(u16, meta.len * q_row);
++        for (f.gate) |*x| x.* = if (fill == .stress) 0 else bits(rng.floatNorm(f64));
++    }
++    const pool = @as(usize, f.count) * mg.kv_heads * mg.page_elems;
++    f.kpool = try a.alloc(u16, pool);
++    f.vpool = try a.alloc(u16, pool);
++    @memset(f.kpool, 0);
++    @memset(f.vpool, 0);
++    for (0..nseq) |s| for (0..f.held[s]) |i| {
++        const p = f.first[s] + i;
++        const pg = f.pageOf(s, p);
++        for (0..mg.kv_heads) |h| for (0..d) |e| {
++            const base = (h * f.count + pg) * mg.page_elems;
++            f.kpool[base + (p % page) * d + e] = f.k[s][f.at(s, p, h) + e];
++            f.vpool[base + e * page + p % page] = f.v[s][f.at(s, p, h) + e];
++        };
++    };
++    return f;
++}
++
++/// gamma(n) at fp32's unit roundoff.
++fn gamma(n: f64) f64 {
++    return c.gamma(n, 0x1p-24);
++}
++
++/// The longest fp32 chain behind a row's output over `span` keys: a tile's products, each tile's fold, the merges.
++fn depth(span: usize) f64 {
++    return @floatFromInt(32 + 5 * (span / page + 2) + 2 * (span / 256 + 1));
++}
++
++/// One reference worker: the rows r with r mod jobs == part, every output, its magnitude and its allowance.
++const Job = struct {
++    f: *const Fixture,
++    part: usize,
++    jobs: usize,
++    want: []f64,
++    mag: []f64,
++    allow: []f64,
++    scores: []f64,
++
++    pub fn run(j: *Job) void {
++        var r = j.part;
++        while (r < j.f.meta.len) : (r += j.jobs) j.row(r);
++    }
++
++    fn row(j: *Job, r: usize) void {
++        const f = j.f;
++        const s: usize = @intCast(f.meta[r].seq);
++        const pos: usize = @intCast(f.meta[r].pos);
++        const lo: usize = mg.rowLo(@intCast(pos), f.window);
++        const span = pos - lo + 1;
++        const sc: f64 = scale;
++        const q = f.q[r * q_row ..][0..q_row];
++        for (0..mg.kv_heads) |h| {
++            var qd: [16][d]f64 = undefined;
++            for (0..16) |hh| for (0..d) |e| {
++                qd[hh][e] = val(q[(h * 16 + hh) * d + e]);
++            };
++            var m: [16]f64 = @splat(-inf);
++            var most: [16]f64 = @splat(0);
++            var top: [16]f64 = @splat(0);
++            for (0..span) |i| {
++                const k = f.k[s][f.at(s, lo + i, h)..][0..d];
++                for (0..16) |hh| {
++                    var dot: f64 = 0;
++                    var abs: f64 = 0;
++                    for (0..d) |e| {
++                        const t = qd[hh][e] * val(k[e]);
++                        dot += t;
++                        abs += @abs(t);
++                    }
++                    const x = dot * sc;
++                    j.scores[i * 16 + hh] = x;
++                    if (std.math.isNan(x) or x > m[hh]) m[hh] = x;
++                    most[hh] = @max(most[hh], abs);
++                    top[hh] = @max(top[hh], @abs(x));
++                }
++            }
++            var l: [16]f64 = @splat(0);
++            var o: [16][d]f64 = @splat(@splat(0));
++            var ab: [16][d]f64 = @splat(@splat(0));
++            for (0..span) |i| {
++                const v = f.v[s][f.at(s, lo + i, h)..][0..d];
++                for (0..16) |hh| {
++                    const w = @exp(j.scores[i * 16 + hh] - m[hh]);
++                    l[hh] += w;
++                    for (0..d) |e| {
++                        o[hh][e] += w * val(v[e]);
++                        ab[hh][e] += w * @abs(val(v[e]));
++                    }
++                }
++            }
++            const gm = gamma(depth(span));
++            for (0..16) |hh| {
++                const e_w = sc * gamma(24) * most[hh] + 0x1p-20 * (1 + top[hh]);
++                for (0..d) |e| {
++                    const i = r * q_row + (h * 16 + hh) * d + e;
++                    const sig = if (f.gate.len > 0) 1 / (1 + @exp(-val(f.gate[i]))) else 1;
++                    const want = o[hh][e] / l[hh] * sig;
++                    const mag = ab[hh][e] / l[hh] * sig;
++                    const work = mag * (0x1p-8 + 4 * e_w + gm) + @abs(want) * (gm + 0x1p-20);
++                    j.want[i] = want;
++                    j.mag[i] = mag;
++                    j.allow[i] = work + 0x1p-8 * (@abs(want) + work) + 0x1p-133;
++                }
++            }
++        }
++    }
++};
++
++/// Every output's float64 value, magnitude and allowance on random or non-finite inputs; the stress sums on stress.
++pub fn reference(a: std.mem.Allocator, f: *const Fixture, want: []f64, mag: []f64, allow: []f64) !void {
++    if (f.fill == .stress) {
++        for (f.meta, 0..) |m, r| {
++            const sum = try stressSum(f, r, .f32, .sequential, a);
++            const span: f64 = @floatFromInt(@as(u32, @intCast(m.pos)) + 1 - mg.rowLo(@intCast(m.pos), f.window));
++            const sig: f64 = if (f.gate.len > 0) 0.5 else 1;
++            @memset(want[r * q_row ..][0..q_row], sum / span * sig);
++            @memset(mag[r * q_row ..][0..q_row], stress_v * sig);
++        }
++        return;
++    }
++    var most: usize = 1;
++    for (f.meta) |m| most = @max(most, @as(usize, @intCast(m.pos)) + 1 - mg.rowLo(@intCast(m.pos), f.window));
++    const n = core.contract.reference_threads.count(core.contract.reference_threads.maximum, f.meta.len);
++    var jobs: [core.contract.reference_threads.maximum]Job = undefined;
++    for (jobs[0..n], 0..) |*j, i| j.* = .{ .f = f, .part = i, .jobs = n, .want = want, .mag = mag, .allow = allow, .scores = try a.alloc(f64, most * 16) };
++    defer for (jobs[0..n]) |j| a.free(j.scores);
++    core.contract.reference_threads.run(Job, jobs[0..n], .normal);
++}
++
++/// Row r's stress sum: its visible keys' V (one value a key) in an accumulator and order.
++fn stressSum(f: *const Fixture, r: usize, acc: c.Accum, order: g.Order, a: std.mem.Allocator) !f64 {
++    const m = f.meta[r];
++    const s: usize = @intCast(m.seq);
++    const pos: usize = @intCast(m.pos);
++    const lo: usize = mg.rowLo(@intCast(pos), f.window);
++    const terms = try a.alloc(f64, pos - lo + 1);
++    defer a.free(terms);
++    for (terms, lo..) |*t, p| t.* = val(f.v[s][f.at(s, p, 0)]);
++    return core.contract.rows.sumIn(acc, order, terms);
++}
++
++/// Gate 4: every output if its row's value sum ran in `acc` in `order`.
++pub fn simulate(a: std.mem.Allocator, f: *const Fixture, acc: c.Accum, order: g.Order, out: []f64) !void {
++    if (f.fill != .stress) return error.Invalid;
++    for (f.meta, 0..) |m, r| {
++        const span: f64 = @floatFromInt(@as(u32, @intCast(m.pos)) + 1 - mg.rowLo(@intCast(m.pos), f.window));
++        const sig: f64 = if (f.gate.len > 0) 0.5 else 1;
++        @memset(out[r * q_row ..][0..q_row], try stressSum(f, r, acc, order, a) / span * sig);
++    }
++}

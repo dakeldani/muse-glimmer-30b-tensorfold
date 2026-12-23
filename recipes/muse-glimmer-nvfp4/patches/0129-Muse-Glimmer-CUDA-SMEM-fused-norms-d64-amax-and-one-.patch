@@ -1,0 +1,1513 @@
+From b91b5b9e7bdb5205d102a5f65042ef0299798a18 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:06:52 +0700
+Subject: [PATCH 129/146] Muse Glimmer CUDA: SMEM fused norms, d64 amax, and
+ one-term W4A4 DFlash-2
+
+---
+ zig/kernels/cuda/muse_glimmer_draft.cu        |  30 ++
+ zig/kernels/cuda/muse_glimmer_draft.cuh       |   1 +
+ zig/kernels/cuda/muse_glimmer_w4a4.cu         | 145 ++++---
+ zig/kernels/cuda/muse_glimmer_w4a4_core.cuh   |  17 +-
+ .../core/contract/muse_glimmer_records.zig    |  20 +-
+ .../families/muse_glimmer/cuda_q/dflash2.zig  |  80 +++-
+ .../muse_glimmer/cuda_q/dflash2_config.zig    |   4 +
+ .../muse_glimmer/cuda_q/dflash2_run.zig       | 150 ++++---
+ .../families/muse_glimmer/cuda_q/forward.zig  |   4 +-
+ .../families/muse_glimmer/cuda_q/kernels.zig  | 309 +--------------
+ zig/src/families/muse_glimmer/cuda_q/w4a4.zig | 371 ++++++++++++++++++
+ .../families/muse_glimmer/cuda_q/weights.zig  |  20 +-
+ 12 files changed, 707 insertions(+), 444 deletions(-)
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/w4a4.zig
+
+diff --git a/zig/kernels/cuda/muse_glimmer_draft.cu b/zig/kernels/cuda/muse_glimmer_draft.cu
+index 84610bd924..d3a45770d4 100644
+--- a/zig/kernels/cuda/muse_glimmer_draft.cu
++++ b/zig/kernels/cuda/muse_glimmer_draft.cu
+@@ -13,3 +13,33 @@ extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+                           int* __restrict__ pi, int* __restrict__ pbad) {
+     tf_mg_draft::topk_part(logits, a, pv, pi, pbad);
+ }
++
++// Vectorized 8-bf16/thread causal conv, bit-exact to tf_rcd_conv when width % 8 == 0 and (width / groups) % 8 == 0.
++extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
++    tf_mg_draft_conv_vec8(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ D,
++                          const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ Y, int rows, int width,
++                          int block, int groups, int side, int taps) {
++    const int ch = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
++    const int r = blockIdx.y;
++    if (ch >= width || r >= rows) return;
++    const int g = ch / (width / groups);
++    const __nv_bfloat16* d = D + static_cast<size_t>(r) * 2 * taps * groups + static_cast<size_t>(side) * taps * groups;
++    const __nv_bfloat16* bs = base + static_cast<size_t>(side) * taps * width;
++    float y[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++    const int lim = min(taps, (r % block) + 1);
++    for (int t = 0; t < lim; ++t) {
++        const uint4 xv = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(r - t) * width + ch);
++        const uint4 bv = *reinterpret_cast<const uint4*>(bs + static_cast<size_t>(t) * width + ch);
++        float xf[8], bf[8];
++        tf_common::unpack8(xv, xf);
++        tf_common::unpack8(bv, bf);
++        const float dv = __bfloat162float(d[t * groups + g]);
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const float prod = __bfloat162float(__float2bfloat16_rn(__fmul_rn(bf[e], xf[e])));
++            const float sum = __bfloat162float(__float2bfloat16_rn(__fadd_rn(y[e], prod)));
++            y[e] = __bfloat162float(__float2bfloat16_rn(__fmaf_rn(dv, xf[e], sum)));
++        }
++    }
++    *reinterpret_cast<uint4*>(Y + static_cast<size_t>(r) * width + ch) = tf_common::pack8(y);
++}
+diff --git a/zig/kernels/cuda/muse_glimmer_draft.cuh b/zig/kernels/cuda/muse_glimmer_draft.cuh
+index c285707fbc..209903c78e 100644
+--- a/zig/kernels/cuda/muse_glimmer_draft.cuh
++++ b/zig/kernels/cuda/muse_glimmer_draft.cuh
+@@ -7,6 +7,7 @@
+ #include <stdint.h>
+ 
+ #include "common/qmm_frag.cuh"
++#include "common/vec.cuh"
+ 
+ namespace tf_mg_draft {
+ 
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4.cu b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+index d3b00bf619..547d27175e 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4.cu
++++ b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+@@ -20,6 +20,8 @@ extern "C" __global__ void __launch_bounds__(128)
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_mg4_quant_row(const __nv_bfloat16* __restrict__ x, int ldx, int K, uint8_t* __restrict__ codes,
+                      uint8_t* __restrict__ scales, float* __restrict__ inv) {
++    tf_common::pdl_wait();
++    tf_common::pdl_launch();
+     const int row = blockIdx.x, nb = K / 16;
+     const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx);
+     float amax = 0.0f;
+@@ -108,7 +110,7 @@ extern "C" __global__ void __launch_bounds__(256)
+ }
+ 
+ namespace tf_mg4 {
+-// RMS: x is the branch\x27s input, first normed as tf_rms_rows_bf16 (wb, eps_b) stores it, its bf16 kept in registers.
++// RMS: branch input normed as tf_rms_rows_bf16 (wb, eps_b); SMEM-staged, bit-exact to separate launches (incl. r == h).
+ template <bool RMS>
+ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
+                                                float eps_b, const __nv_bfloat16* __restrict__ r,
+@@ -116,76 +118,63 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
+                                                __nv_bfloat16* __restrict__ y, int width, float eps,
+                                                uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                                float* __restrict__ inv) {
+-    constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
+-    tf_common::pdl_wait();  // the previous kernel\x27s rows first
++    constexpr int NT = tf_rms_tail::NT;
++    tf_common::pdl_wait();  // the previous kernel's rows first
+     tf_common::pdl_launch();
+     const int row = blockIdx.x;
+     const int64_t at = static_cast<int64_t>(row) * width;
+     const int chunks = width / 8;
+-    float v[MOST][8], wv[MOST][8], bv[RMS ? MOST : 1][8];
+-    uint4 xp[MOST], rp[MOST];
+-#pragma unroll
+-    for (int j = 0; j < MOST; ++j) {
+-        const int c = threadIdx.x + j * NT;
+-        if (c < chunks) {
+-            xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
+-            if constexpr (RMS) load8w(wb + 8 * c, bv[j]);
+-            rp[j] = reinterpret_cast<const uint4*>(r + at)[c];
+-            load8w(w + 8 * c, wv[j]);
+-        }
+-    }
++    __shared__ uint4 s_row[1024];  // up to width 8192 (16 KiB)
++    float rb = 1.0f;
+     if constexpr (RMS) {
+         float part = 0.f;
++        for (int c = threadIdx.x; c < chunks; c += NT) {
++            const uint4 op = reinterpret_cast<const uint4*>(x + at)[c];
++            s_row[c] = op;
++            float f[8];
++            tf_common::unpack8(op, f);
+ #pragma unroll
+-        for (int j = 0; j < MOST; ++j)
+-            if (threadIdx.x + j * NT < chunks) {
+-                tf_common::unpack8(xp[j], v[j]);
+-#pragma unroll
+-                for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
+-            }
+-        const float rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
+-#pragma unroll
+-        for (int j = 0; j < MOST; ++j) {
+-            float b[8];
+-#pragma unroll
+-            for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], rb), bv[j][i]);
+-            xp[j] = tf_common::pack8(b);
++            for (int i = 0; i < 8; ++i) part = __fmaf_rn(f[i], f[i], part);
+         }
++        rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
+     }
++    float part2 = 0.f;
++    for (int c = threadIdx.x; c < chunks; c += NT) {
++        float xv[8], rv[8];
++        if constexpr (RMS) {
++            float ov[8], bv[8];
++            tf_common::unpack8(s_row[c], ov);
++            load8w(wb + 8 * c, bv);
+ #pragma unroll
+-    for (int j = 0; j < MOST; ++j) {
+-        const int c = threadIdx.x + j * NT;
+-        if (c < chunks) {
+-            float xv[8], rv[8];
+-            tf_common::unpack8(xp[j], xv);
+-            tf_common::unpack8(rp[j], rv);
+-#pragma unroll
+-            for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(xv[i], rv[i]);
+-            const uint4 hp = tf_common::pack8(v[j]);
+-            reinterpret_cast<uint4*>(h + at)[c] = hp;
+-            tf_common::unpack8(hp, v[j]);
++            for (int i = 0; i < 8; ++i) xv[i] = __fmul_rn(__fmul_rn(ov[i], rb), bv[i]);
++            tf_common::unpack8(tf_common::pack8(xv), xv);
++        } else {
++            tf_common::unpack8(reinterpret_cast<const uint4*>(x + at)[c], xv);
+         }
++        tf_common::unpack8(reinterpret_cast<const uint4*>(r + at)[c], rv);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) xv[i] = __fadd_rn(xv[i], rv[i]);
++        const uint4 hp = tf_common::pack8(xv);
++        reinterpret_cast<uint4*>(h + at)[c] = hp;
++        s_row[c] = hp;
++        tf_common::unpack8(hp, xv);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) part2 = __fmaf_rn(xv[i], xv[i], part2);
+     }
+-    float part = 0.f;
+-#pragma unroll
+-    for (int j = 0; j < MOST; ++j)
+-        if (threadIdx.x + j * NT < chunks)
+-#pragma unroll
+-            for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
+-    const float inv_rms = tf_rms_tail::inv_rms<false>(part, width, eps);
++    const float inv_rms = tf_rms_tail::inv_rms<false>(part2, width, eps);
+     float amax = 0.f;
++    for (int c = threadIdx.x; c < chunks; c += NT) {
++        float hv[8], wv[8];
++        tf_common::unpack8(s_row[c], hv);
++        load8w(w + 8 * c, wv);
+ #pragma unroll
+-    for (int j = 0; j < MOST; ++j) {
+-        const int c = threadIdx.x + j * NT;
+-        if (c < chunks) {
++        for (int i = 0; i < 8; ++i) hv[i] = __fmul_rn(__fmul_rn(hv[i], inv_rms), wv[i]);
++        const uint4 yp = tf_common::pack8(hv);
++        if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
++        s_row[c] = yp;
++        tf_common::unpack8(yp, hv);
+ #pragma unroll
+-            for (int i = 0; i < 8; ++i) v[j][i] = __fmul_rn(__fmul_rn(v[j][i], inv_rms), wv[j][i]);
+-            const uint4 yp = tf_common::pack8(v[j]);
+-            if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
+-            tf_common::unpack8(yp, v[j]);
+-#pragma unroll
+-            for (int i = 0; i < 8; ++i) amax = max_nan(amax, fabsf(v[j][i]));
+-        }
++        for (int i = 0; i < 8; ++i) amax = max_nan(amax, fabsf(hv[i]));
+     }
+ #pragma unroll
+     for (int o = 16; o; o >>= 1) amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+@@ -197,29 +186,23 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
+     for (int k = 1; k < NT / 32; ++k) amax = max_nan(amax, red[k]);
+     const float g = 2688.0f / fmaxf(amax, 1e-12f);
+     if (threadIdx.x == 0) inv[row] = 1.0f / g;
+-#pragma unroll
+-    for (int j = 0; j < MOST; ++j) {
+-        const int c = threadIdx.x + j * NT;
++    const int nb = width / 16;
++    for (int blk = threadIdx.x; blk < nb; blk += NT) {
+         float f[16];
+-#pragma unroll
+-        for (int i = 0; i < 8; ++i) {
+-            f[i] = v[j][i];
+-            f[8 + i] = __shfl_xor_sync(0xffffffffu, v[j][i], 1);
+-        }
+-        if (c < chunks && (c & 1) == 0) {
+-            const int blk = c / 2, at2 = (blk >> 2) * 8 + (blk & 3);
+-            uint2 q;
+-            uint32_t sf = tf_mg4::block4f<true>(f, g, q);
+-            tf_mg4::put(codes, scales, row, at2, 2 * width, q, sf);
+-            sf = tf_mg4::block4f<false>(f, g, q);
+-            tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
+-        }
++        tf_common::unpack8(s_row[2 * blk], *reinterpret_cast<float(*)[8]>(f));
++        tf_common::unpack8(s_row[2 * blk + 1], *reinterpret_cast<float(*)[8]>(f + 8));
++        const int at2 = (blk >> 2) * 8 + (blk & 3);
++        uint2 q;
++        uint32_t sf = tf_mg4::block4f<true>(f, g, q);
++        tf_mg4::put(codes, scales, row, at2, 2 * width, q, sf);
++        sf = tf_mg4::block4f<false>(f, g, q);
++        tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
+     }
+ }
+ }  // namespace tf_mg4
+ 
+ // tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
+-extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
++extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT, 4)
+     tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
+                           const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
+                           int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+@@ -228,7 +211,7 @@ extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+ }
+ 
+ // tf_rms_rows_bf16 (o, wb, eps_b) ahead of tf_mg4_add_rms_quant2 in the same launch: the branch never reaches DRAM.
+-extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
++extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT, 4)
+     tf_mg4_rms_add_rms_quant2(const __nv_bfloat16* __restrict__ o, const float* __restrict__ wb, float eps_b,
+                               const __nv_bfloat16* __restrict__ r, const float* __restrict__ w,
+                               __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y, int width, float eps,
+@@ -263,6 +246,12 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_g
+ extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
+ }
++extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1::THREADS, 2) tf_mg4_gemm_p1(TF_MG4_ARGS) {
++    tf_mg4::gemm<tf_mg4::Pair1, tf_mg4::BF16>(TF_MG4_PASS);
++}
++extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Swi::THREADS, 1) tf_mg4_gemm_swiglu_p1(TF_MG4_ARGS) {
++    tf_mg4::gemm<tf_mg4::Pair1Swi, tf_mg4::SWIGLU>(TF_MG4_PASS);
++}
+ 
+ // Decode and verify two-term tiles, 1 to 256 rows (kernels.zig rows2Pre, gateUp2Rows).
+ #define TF_MG4_DEC2(name, G, OUT)                                                           \
+@@ -270,7 +259,13 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_
+         tf_mg4::gemm<tf_mg4::G, tf_mg4::OUT>(TF_MG4_PASS);                                  \
+     }
+ TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d16, Dec2Swi16, SWIGLU)
+-TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d64, Dec2Swi64, SWIGLU)
++extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Swi64::THREADS, 2) tf_mg4_gemm2_swiglu_d64(TF_MG4_ARGS) {
++    tf_mg4::gemm<tf_mg4::Dec2Swi64, tf_mg4::SWIGLU>(TF_MG4_PASS);
++}
++extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Swi64::THREADS, 2)
++    tf_mg4_gemm2_swiglu_d64_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
++    tf_mg4::gemm<tf_mg4::Dec2Swi64, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
++}
+ TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d256, Dec2Swi256, SWIGLU)
+ TF_MG4_DEC2(tf_mg4_gemm2_d16, Dec2Out16, BF16)
+ TF_MG4_DEC2(tf_mg4_gemm2_d64, Dec2Out64, BF16)
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh b/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
+index f65c416509..44db41e957 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
++++ b/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
+@@ -181,16 +181,18 @@ struct Geo {
+ using Wide = Geo<128, 256, 1, 8, 3, 2>;
+ using Narrow = Geo<128, 192, 1, 8, 4, 2>;
+ using Decode = Geo<128, 128, 1, 8, 3, 2>;
++using Pair1 = Geo<128, 128, 1, 8, 4, 1, 1, true, true>;
++using Pair1Swi = Geo<128, 128, 1, 8, 3, 2, 1, true, true>;
+ using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
+ using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true>;
+ // Decode and verify two-term tiles for 1 to 256 rows: the same sums in the same order as Narrow2 and Pair2.
+ using Dec2Swi16 = Geo<16, 128, 1, 4, 4, 2, 2>;
+-using Dec2Swi64 = Geo<64, 128, 2, 4, 4, 1, 2>;
++using Dec2Swi64 = Geo<64, 128, 1, 8, 4, 1, 2>;
+ using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
+ using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
+ using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2>;
+-static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Narrow2::SMEM == 80720 &&
+-              Pair2::SMEM == 41520 && Pair2::THREADS == 288);
++static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
++              Pair1Swi::SMEM == 55344 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
+ static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 && Dec2Swi256::SMEM == 92224 &&
+               Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712);
+ 
+@@ -433,9 +435,9 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
+                     const __nv_bfloat162 out2 = __floats2bfloat162_rn(v[0], v[1]);
+                     *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) = out2;
+                     if constexpr (AMAX) {
+-                        const float2 pf = __bfloat1622float2(out2);
+-                        const float m2 = max_nan(fabsf(pf.x), fabsf(pf.y));
+-                        const uint32_t u2 = (m2 != m2) ? 0x7fc00000u : __float_as_uint(m2);
++                        const uint32_t raw = *reinterpret_cast<const uint32_t*>(&out2);
++                        const uint32_t a0 = raw & 0x7fffu, a1 = (raw >> 16) & 0x7fffu;
++                        const uint32_t u2 = a0 > a1 ? a0 : a1;
+                         if (u2 > rm) rm = u2;
+                     }
+                 }
+@@ -458,7 +460,8 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
+                 const uint32_t v = s_max[w_i * BM + tid];
+                 if (v > m) m = v;
+             }
+-            if (m != 0u) atomicMax(row_amax + m0 + tid, m);
++            const uint32_t out_m = (m > 0x7f80u) ? 0x7fc00000u : (m << 16);
++            if (out_m != 0u) atomicMax(row_amax + m0 + tid, out_m);
+         }
+         tf_common::pdl_launch();
+     }
+diff --git a/zig/src/core/contract/muse_glimmer_records.zig b/zig/src/core/contract/muse_glimmer_records.zig
+index d21337b9bd..7016b2dc64 100644
+--- a/zig/src/core/contract/muse_glimmer_records.zig
++++ b/zig/src/core/contract/muse_glimmer_records.zig
+@@ -37,13 +37,17 @@ pub const cuda = [_]R{
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_amax", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_amax", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2_swiglu_amax", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2_swiglu_amax", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_rms_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_rms_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_rms_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_rms_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 }, .{ .regs = 47, .static = 16512, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_p1", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_p1", .threads = 288, .dynamic = 36928, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_swiglu_p1", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_swiglu_p1", .threads = 288, .dynamic = 55344, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 163, .static = 0, .bound = 288 }, .{ .regs = 163, .static = 0, .bound = 288 }, .{ .regs = 163, .static = 0, .bound = 288 }, .{ .regs = 163, .static = 0, .bound = 288 }, .{ .regs = 163, .static = 0, .bound = 288 } } },
+     .{ .launch = .{ .name = "modelopt_pack tf_pack_fp4_frag", .image = "modelopt_pack", .symbol = "tf_pack_fp4_frag", .threads = 256 }, .usage = .{ .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_d16", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_d16", .threads = 128, .dynamic = 27712, .min_sm = 120 }, .usage = .{ .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 }, .{ .regs = 72, .static = 0, .bound = 128 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_d64", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_d64", .threads = 128, .dynamic = 27712, .min_sm = 120 }, .usage = .{ .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 }, .{ .regs = 105, .static = 0, .bound = 128 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d16", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d16", .threads = 128, .dynamic = 46144, .min_sm = 120 }, .usage = .{ .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 }, .{ .regs = 92, .static = 0, .bound = 128 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d64", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d64", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 105, .static = 0, .bound = 256 }, .{ .regs = 105, .static = 0, .bound = 256 }, .{ .regs = 105, .static = 0, .bound = 256 }, .{ .regs = 105, .static = 0, .bound = 256 }, .{ .regs = 105, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d64", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d64", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d64_amax", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d64_amax", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 }, .{ .regs = 96, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2_swiglu_d64_amax", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2_swiglu_d64_amax", .threads = 256, .dynamic = 36928, .min_sm = 120 }, .usage = .{ .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 }, .{ .regs = 94, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_d256", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_d256", .threads = 256, .dynamic = 92224, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 220, .static = 0, .bound = 256 }, .{ .regs = 220, .static = 0, .bound = 256 }, .{ .regs = 220, .static = 0, .bound = 256 }, .{ .regs = 220, .static = 0, .bound = 256 }, .{ .regs = 220, .static = 0, .bound = 256 } } },
+     .{
+         .launch = .{ .name = "muse_glimmer norms tf_rms_add_rms_rows_bf16h_f32w", .image = "norms", .symbol = "tf_rms_add_rms_rows_bf16h_f32w", .threads = 256 },
+@@ -155,6 +159,16 @@ pub const cuda = [_]R{
+             .{ .regs = 127, .static = 2128, .bound = 256 },
+         },
+     },
++    .{
++        .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_conv_vec8", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_conv_vec8", .threads = 256, .min_sm = 80 },
++        .usage = .{
++            .{ .regs = 33, .static = 0, .bound = 256 },
++            .{ .regs = 38, .static = 0, .bound = 256 },
++            .{ .regs = 38, .static = 0, .bound = 256 },
++            .{ .regs = 40, .static = 0, .bound = 256 },
++            .{ .regs = 40, .static = 0, .bound = 256 },
++        },
++    },
+ };
+ 
+ test "Muse Glimmer records: each launch fits every SM by its measured record" {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+index 32c929a488..d1bbfd2b77 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+@@ -75,6 +75,7 @@ pub const Drafter = struct {
+     q_raw: u64 = 0, // bf16 [max_batch * block, 4096]
+     k_raw: u64 = 0, // bf16 [max_batch * block, 1024]
+     v_raw: u64 = 0, // bf16 [max_batch * block, 1024]
++    qkv_raw: u64 = 0, // bf16 [max_batch * block, 6144] (fused [q | k | v])
+     kv_pack: u64 = 0, // bf16 [absorb_rows, 2048] (shared for absorb and block k|v pack)
+     q_rot: u64 = 0, // bf16 [max_batch * block, 4096]
+     att: u64 = 0, // bf16 [max_batch * block, 4096]
+@@ -142,6 +143,52 @@ pub const Drafter = struct {
+         return b.ptr;
+     }
+ 
++    fn allocW(dr_: *Drafter, bytes: usize) !u64 {
++        const b = try DeviceBuffer.alloc(dr_.d, @max(bytes, 256));
++        errdefer {
++            var x_ = b;
++            x_.free();
++        }
++        try dr_.w_bufs.append(dr_.gpa, b);
++        dr_.w_bytes += @max(bytes, 256);
++        return b.ptr;
++    }
++
++    /// Load a drafter conv kernel_projection: quantize BF16 [n, k] to NVFP4 on sm_12x so W4A4 runs it at 43 us.
++    fn loadConvProj(dr_: *Drafter, ck: *core.checkpoint.Checkpoint, stage: *DeviceBuffer, name: []const u8, n: usize, k_in: usize) !wts.Proj {
++        var sb: [160]u8 = undefined;
++        if (ck.has(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name})) or dr_.tk.w4a4 == null or n % 64 != 0 or k_in % 128 != 0) {
++            return wts.loadProj(dr_.gpa, dr_.d, dr_.s, dr_.tk, ck, stage, name, n, k_in, &dr_.w_bufs, &dr_.w_bytes);
++        }
++        const t = try ck.expect(try std.fmt.bufPrint(&sb, "{s}.weight", .{name}), .bf16, &.{ n, k_in });
++        var amax: f32 = 0;
++        for (0..n * k_in) |idx| {
++            const v = @abs(bfr.value(std.mem.readInt(u16, t.bytes[2 * idx ..][0..2], .little)));
++            if (v > amax) amax = v;
++        }
++        const g: f32 = @max(amax / (6.0 * 448.0), 1e-12);
++        const codes_bytes = n * (k_in / 2);
++        const scales_bytes = n * (k_in / 16);
++        if (codes_bytes + scales_bytes > stage.len) return error.StageTooSmall;
++        const row_f = try dr_.gpa.alloc(f32, k_in);
++        defer dr_.gpa.free(row_f);
++        const c_tmp = try dr_.gpa.alloc(u8, codes_bytes);
++        defer dr_.gpa.free(c_tmp);
++        const s_tmp = try dr_.gpa.alloc(u8, scales_bytes);
++        defer dr_.gpa.free(s_tmp);
++        for (0..n) |r| {
++            for (0..k_in) |j| row_f[j] = bfr.value(std.mem.readInt(u16, t.bytes[2 * (r * k_in + j) ..][0..2], .little));
++            try core.nvfp4_store.quantize(.{ .global = g, .nan = .zero }, row_f, c_tmp[r * (k_in / 2) ..][0 .. k_in / 2], s_tmp[r * (k_in / 16) ..][0 .. k_in / 16]);
++        }
++        try stage.upload(0, c_tmp);
++        try stage.upload(codes_bytes, s_tmp);
++        const words = try dr_.allocW(cuda.modelopt.padded(n) * (k_in / 2));
++        const tiles = try dr_.allocW(cuda.modelopt.padded(n) * (k_in / 16));
++        try dr_.tk.pack.fp4LaneIn(dr_.s, stage.ptr, stage.ptr + codes_bytes, words, tiles, n, k_in, dr_.tk.frag);
++        try dr_.s.synchronize();
++        return .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n, k_in) };
++    }
++
+     pub fn open(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, m: *mdl.Model, tk: *const kern.Kernels, s: cuda.Stream, dir: []const u8) !*Drafter {
+         const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+         defer gpa.free(cfg_path);
+@@ -216,16 +263,38 @@ pub const Drafter = struct {
+             L.post_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{i}), .bf16, &.{cfg.hidden})).bytes);
+             L.q_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
+             L.k_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
+-            L.q = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+-            L.k = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+-            L.v = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            var sb_q: [160]u8 = undefined;
++            var sb_k: [160]u8 = undefined;
++            var sb_v: [160]u8 = undefined;
++            const qkv_nvfp4 = ck.has(try std.fmt.bufPrint(&sb_q, "layers.{d}.self_attn.q_proj.weight_scale", .{i})) and
++                ck.has(try std.fmt.bufPrint(&sb_k, "layers.{d}.self_attn.k_proj.weight_scale", .{i})) and
++                ck.has(try std.fmt.bufPrint(&sb_v, "layers.{d}.self_attn.v_proj.weight_scale", .{i})) and
++                q_w_full % 128 == 0 and kv_w_full % 128 == 0;
++            if (qkv_nvfp4) {
++                const qkv_n = q_w_full + 2 * kv_w_full;
++                const words = try self.allocW(qkv_n * (cfg.hidden / 2));
++                const tiles = try self.allocW(qkv_n * (cfg.hidden / 16));
++                L.q = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words, tiles });
++                L.k = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + q_w_full * (cfg.hidden / 2), tiles + q_w_full * (cfg.hidden / 16) });
++                L.v = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + (q_w_full + kv_w_full) * (cfg.hidden / 2), tiles + (q_w_full + kv_w_full) * (cfg.hidden / 16) });
++                const g_q = L.q.nvfp4.scale;
++                const kv_ok = L.k.nvfp4.scale == L.v.nvfp4.scale;
++                L.qkv = if (kv_ok and g_q == L.k.nvfp4.scale) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g_q, qkv_n, cfg.hidden) } else null;
++                L.kv = if (kv_ok) .{ .nvfp4 = cuda.nvfp4.weight(words + q_w_full * (cfg.hidden / 2), tiles + q_w_full * (cfg.hidden / 16), L.k.nvfp4.scale, 2 * kv_w_full, cfg.hidden) } else null;
++            } else {
++                L.q = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
++                L.k = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
++                L.v = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
++                L.qkv = null;
++                L.kv = null;
++            }
+             L.o = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj", .{i}), cfg.hidden, q_w_full, &self.w_bufs, &self.w_bytes);
+             L.gate = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
+             L.up = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
+             L.down = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj", .{i}), cfg.hidden, cfg.inter, &self.w_bufs, &self.w_bytes);
+-            L.aconv.proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection", .{i}), dyn_w, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.aconv.proj = try self.loadConvProj(&ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
+             L.aconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
+-            L.mconv.proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection", .{i}), dyn_w, cfg.hidden, &self.w_bufs, &self.w_bytes);
++            L.mconv.proj = try self.loadConvProj(&ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
+             L.mconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
+             self.layers[i] = L;
+         }
+@@ -248,6 +317,7 @@ pub const Drafter = struct {
+         self.q_raw = try self.allocS(max_r * q_w * 2);
+         self.k_raw = try self.allocS(max_r * kv_w * 2);
+         self.v_raw = try self.allocS(max_r * kv_w * 2);
++        self.qkv_raw = try self.allocS(max_r * (q_w + 2 * kv_w) * 2);
+         self.kv_pack = try self.allocS(@as(usize, @max(absorb_rows, max_r)) * 2 * kv_w * 2);
+         self.q_rot = try self.allocS(max_r * q_w * 2);
+         self.att = try self.allocS(max_r * q_w * 2);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+index 0d1448b6fa..84ceb1c071 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+@@ -146,6 +146,8 @@ pub const DLayer = struct {
+     q: wts.Proj,
+     k: wts.Proj,
+     v: wts.Proj,
++    qkv: ?wts.Proj = null, // contiguous NVFP4 [q | k | v] when q/k/v share weight_scale_2
++    kv: ?wts.Proj = null, // contiguous NVFP4 [k | v] slice of qkv
+     o: wts.Proj,
+     gate: wts.Proj,
+     up: wts.Proj,
+@@ -162,6 +164,7 @@ pub const DKernels = struct {
+     add_norm: Function,
+     prep: Function,
+     conv: Function,
++    conv_vec8: Function,
+     attn_part: Function,
+     attn_merge: Function,
+     topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
+@@ -187,6 +190,7 @@ pub const DKernels = struct {
+             .add_norm = try mod_d.function("tf_rcd_add_norm"),
+             .prep = try mod_d.function("tf_rcd_prep"),
+             .conv = try mod_d.function("tf_rcd_conv"),
++            .conv_vec8 = try mod_m.function("tf_mg_draft_conv_vec8"),
+             .attn_part = attn_part,
+             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
+             .topk_part = try mod_m.function("tf_mg_draft_topk_part"),
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+index 9bc4506a01..e3f43b8759 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+@@ -33,6 +33,19 @@ fn canW4a4(self: *const Drafter, w: cuda.qmmf.Weight, rows: usize) bool {
+     return ((rows + 127) / 128) * 128 * w.k <= mdl.prompt_rows * self.m.w.inter;
+ }
+ 
++fn canW4a41(self: *const Drafter, w: cuda.qmmf.Weight, rows: usize) bool {
++    if (self.tk.w4a4 == null or !kern.W4a4.eligible2(w)) return false;
++    return ((rows + 127) / 128) * 128 * w.k <= 2 * mdl.prompt_rows * self.m.w.inter;
++}
++
++fn project1(self: *const Drafter, w: wts.Proj, x_in: u64, out: u64, rows: usize) !void {
++    if (w == .nvfp4 and canW4a41(self, w.nvfp4, rows)) {
++        const ms = self.m.s;
++        return self.tk.w4a4.?.rows1(self.s, w.nvfp4, x_in, ms.q4_codes, ms.q4_scales, ms.q4_inv, out, rows);
++    }
++    try project(self, w, x_in, out, rows, true);
++}
++
+ fn project2(self: *const Drafter, w: wts.Proj, x_in: u64, out: u64, rows: usize) !void {
+     if (w == .nvfp4 and canW4a4(self, w.nvfp4, rows)) {
+         const ms = self.m.s;
+@@ -72,7 +85,11 @@ fn launchConv(self: *const Drafter, x_in: u64, base: u64, out: u64, rows: usize,
+     a.add(int(self.cfg.hidden / self.cfg.conv_g));
+     a.add(int(side));
+     a.add(int(self.cfg.conv_k));
+-    try cuda.launch.launch(self.dk.conv, .{ .grid = .{ .x = ceil(self.cfg.hidden, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, self.s, &a);
++    if (self.cfg.hidden % 8 == 0 and self.cfg.conv_g % 8 == 0) {
++        try cuda.launch.launch(self.dk.conv_vec8, .{ .grid = .{ .x = ceil(self.cfg.hidden / 8, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, self.s, &a);
++    } else {
++        try cuda.launch.launch(self.dk.conv, .{ .grid = .{ .x = ceil(self.cfg.hidden, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, self.s, &a);
++    }
+ }
+ 
+ fn packKv(self: *const Drafter, k_src: u64, v_src: u64, rows: usize) !void {
+@@ -157,7 +174,9 @@ fn flushAbsorb(self: *Drafter) !void {
+     const rows = self.abs_rows;
+     if (rows == 0) return;
+     const ps = self.pieces.items;
+-    if (rows >= 16) {
++    if (rows > 32) {
++        try project1(self, self.fc, self.tap_in, self.fcx, rows);
++    } else if (rows >= 16) {
+         try project2(self, self.fc, self.tap_in, self.fcx, rows);
+     } else try project(self, self.fc, self.tap_in, self.fcx, rows, false);
+     try launchAddNorm(self, self.fcx, 0, self.hidden_norm, self.hctx, rows);
+@@ -169,15 +188,32 @@ fn flushAbsorb(self: *Drafter) !void {
+     }
+     try cuda.copy_source.enqueue(self.d, self.csegs, std.mem.sliceAsBytes(h_csegs[0 .. self.cfg.layers * ps.len]), self.s);
+     const kvw = self.kv_heads * head_dim;
++    const abs_q1 = rows > 32 and self.tk.w4a4 != null and blk: {
++        for (0..self.cfg.layers) |i| {
++            const kv = self.layers[i].kv orelse break :blk false;
++            if (kv != .nvfp4 or !canW4a41(self, kv.nvfp4, rows)) break :blk false;
++        }
++        break :blk true;
++    };
++    if (abs_q1) {
++        const ms = self.m.s;
++        try self.tk.w4a4.?.quantize1(self.s, self.hctx, self.cfg.hidden, self.cfg.hidden, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
++    }
+     for (0..self.cfg.layers) |i| {
+         const L = &self.layers[i];
+-        if (rows <= 256) {
+-            try projectMany(self, &.{ L.k, L.v }, self.hctx, &.{ self.k_abs, self.v_abs }, rows);
++        if (abs_q1) {
++            const ms = self.m.s;
++            const kvw_w = L.kv.?.nvfp4;
++            try self.tk.w4a4.?.rows1Pre(self.s, kvw_w, ms.q4_codes, ms.q4_scales, ms.q4_inv, kvw_w.scale, self.kv_pack, rows);
+         } else {
+-            try project(self, L.k, self.hctx, self.k_abs, rows, true);
+-            try project(self, L.v, self.hctx, self.v_abs, rows, true);
++            if (rows <= 256) {
++                try projectMany(self, &.{ L.k, L.v }, self.hctx, &.{ self.k_abs, self.v_abs }, rows);
++            } else {
++                try project(self, L.k, self.hctx, self.k_abs, rows, true);
++                try project(self, L.v, self.hctx, self.v_abs, rows, true);
++            }
++            try packKv(self, self.k_abs, self.v_abs, rows);
+         }
+-        try packKv(self, self.k_abs, self.v_abs, rows);
+         const seg_ptr = self.csegs + i * ps.len * @sizeOf(PrepSeg);
+         try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, seg_ptr, ps.len, 0, rows, 0, self.kv_heads, 2 * kvw, 0, 0, kvw);
+     }
+@@ -312,30 +348,37 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
+     for (0..cfg.layers) |i| {
+         const L = &self.layers[i];
+         try launchAddNorm(self, self.resid, if (i > 0) self.yc else 0, L.in_norm, self.x, rows);
+-        try project(self, L.aconv.proj, self.x, self.dyn, rows, false);
++        if (rows > 32) {
++            try project1(self, L.aconv.proj, self.x, self.dyn, rows);
++        } else try project(self, L.aconv.proj, self.x, self.dyn, rows, false);
+         try launchConv(self, self.x, L.aconv.base, self.xc, rows, 0);
+ 
+-        if (rows > 32 and L.q == .nvfp4 and L.k == .nvfp4 and L.v == .nvfp4 and
+-            canW4a4(self, L.q.nvfp4, rows) and canW4a4(self, L.k.nvfp4, rows) and canW4a4(self, L.v.nvfp4, rows))
+-        {
+-            const ms = self.m.s;
+-            const q4 = self.tk.w4a4.?;
+-            try q4.quantize2(self.s, self.xc, L.q.nvfp4.k, L.q.nvfp4.k, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+-            try q4.rows2Pre(self.s, L.q.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.q.nvfp4.scale, self.q_raw, rows);
+-            try q4.rows2Pre(self.s, L.k.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.k.nvfp4.scale, self.k_raw, rows);
+-            try q4.rows2Pre(self.s, L.v.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.v.nvfp4.scale, self.v_raw, rows);
+-        } else if (rows > 32) {
+-            try project2(self, L.q, self.xc, self.q_raw, rows);
+-            try project2(self, L.k, self.xc, self.k_raw, rows);
+-            try project2(self, L.v, self.xc, self.v_raw, rows);
+-        } else {
+-            try project(self, L.q, self.xc, self.q_raw, rows, false);
+-            try projectMany(self, &.{ L.k, L.v }, self.xc, &.{ self.k_raw, self.v_raw }, rows);
+-        }
+         const pseg = self.psegs + i * S * @sizeOf(PrepSeg);
+-        try launchPrep(self, self.q_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, 0, q_w, 0, 0, 0);
+-        try packKv(self, self.k_raw, self.v_raw, rows);
+-        try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, pseg, S, 0, rows, 0, self.kv_heads, 2 * kv_w, 0, 0, kv_w);
++        if (rows > 32 and L.qkv != null and L.qkv.? == .nvfp4 and canW4a41(self, L.qkv.?.nvfp4, rows)) {
++            try project1(self, L.qkv.?, self.xc, self.qkv_raw, rows);
++            try launchPrep(self, self.qkv_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, self.kv_heads, q_w + 2 * kv_w, 0, q_w, q_w + kv_w);
++        } else {
++            if (rows > 32 and L.q == .nvfp4 and L.k == .nvfp4 and L.v == .nvfp4 and
++                canW4a41(self, L.q.nvfp4, rows) and canW4a41(self, L.k.nvfp4, rows) and canW4a41(self, L.v.nvfp4, rows))
++            {
++                const ms = self.m.s;
++                const q4 = self.tk.w4a4.?;
++                try q4.quantize1(self.s, self.xc, L.q.nvfp4.k, L.q.nvfp4.k, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
++                try q4.rows1Pre(self.s, L.q.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.q.nvfp4.scale, self.q_raw, rows);
++                try q4.rows1Pre(self.s, L.k.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.k.nvfp4.scale, self.k_raw, rows);
++                try q4.rows1Pre(self.s, L.v.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.v.nvfp4.scale, self.v_raw, rows);
++            } else if (rows > 32) {
++                try project1(self, L.q, self.xc, self.q_raw, rows);
++                try project1(self, L.k, self.xc, self.k_raw, rows);
++                try project1(self, L.v, self.xc, self.v_raw, rows);
++            } else {
++                try project(self, L.q, self.xc, self.q_raw, rows, false);
++                try projectMany(self, &.{ L.k, L.v }, self.xc, &.{ self.k_raw, self.v_raw }, rows);
++            }
++            try launchPrep(self, self.q_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, 0, q_w, 0, 0, 0);
++            try packKv(self, self.k_raw, self.v_raw, rows);
++            try launchPrep(self, self.kv_pack, L.q_norm, L.k_norm, pseg, S, 0, rows, 0, self.kv_heads, 2 * kv_w, 0, 0, kv_w);
++        }
+ 
+         // Bidirectional block + sliding context attention
+         const aseg = self.asegs + i * S * @sizeOf(AttnSeg);
+@@ -357,22 +400,29 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
+         }
+ 
+         if (rows > 32) {
+-            try project2(self, L.o, self.att, self.y, rows);
++            try project1(self, L.o, self.att, self.y, rows);
+         } else try project(self, L.o, self.att, self.y, rows, false);
+         try launchConv(self, self.y, L.aconv.base, self.yc, rows, 1);
+ 
+         try launchAddNorm(self, self.resid, self.yc, L.post_norm, self.x, rows);
+-        try project(self, L.mconv.proj, self.x, self.dyn, rows, false);
++        if (rows > 32) {
++            try project1(self, L.mconv.proj, self.x, self.dyn, rows);
++        } else try project(self, L.mconv.proj, self.x, self.dyn, rows, false);
+         try launchConv(self, self.x, L.mconv.base, self.xc, rows, 0);
+ 
+-        if (L.gate == .nvfp4 and L.up == .nvfp4 and canW4a4(self, L.gate.nvfp4, rows) and canW4a4(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
++        if (rows > 32 and L.gate == .nvfp4 and L.up == .nvfp4 and canW4a41(self, L.gate.nvfp4, rows) and canW4a41(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
++            const ms = self.m.s;
++            try self.tk.w4a4.?.gateUp1(self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
++        } else if (L.gate == .nvfp4 and L.up == .nvfp4 and canW4a4(self, L.gate.nvfp4, rows) and canW4a4(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
+             const ms = self.m.s;
+             try self.tk.w4a4.?.gateUp2(self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
+         } else {
+             try projectMany(self, &.{ L.gate, L.up }, self.xc, &.{ self.mg, self.mu }, rows);
+             try self.tk.act.swiglu(self.s, self.mg, self.inter, self.mu, self.inter, self.act, null, rows, self.inter);
+         }
+-        try project2(self, L.down, self.act, self.y, rows);
++        if (rows > 32) {
++            try project1(self, L.down, self.act, self.y, rows);
++        } else try project2(self, L.down, self.act, self.y, rows);
+         try launchConv(self, self.y, L.mconv.base, self.yc, rows, 1);
+     }
+ 
+@@ -380,26 +430,30 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
+     try launchAddNorm(self, self.resid, self.yc, self.norm_bf16, self.x, rows);
+     try self.tk.norms.rms(self.s, self.resid, .bf16, self.norm_head_f32, self.y, .bf16, rows, cfg.hidden, cfg.eps);
+ 
+-    // Pack the 15 draft rows (indices 1..15) of each 16-row stream block
++    // Pack the 15 draft rows (indices 1..15) of each 16-row stream block in two 2D copies
+     const h_bytes = cfg.hidden * 2;
+-    for (0..S) |j| {
+-        try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
+-            self.tk_sel + j * draft_depth * h_bytes,
+-            self.x + (j * block + 1) * h_bytes,
+-            draft_depth * h_bytes,
+-            self.s.handle,
+-        ), "cuMemcpyDtoDAsync");
+-        try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
+-            self.tk_head + j * draft_depth * h_bytes,
+-            self.y + (j * block + 1) * h_bytes,
+-            draft_depth * h_bytes,
+-            self.s.handle,
+-        ), "cuMemcpyDtoDAsync");
+-    }
++    const cp_sel: cuda.abi.Memcpy2D = .{
++        .src = self.x + h_bytes,
++        .src_pitch = block * h_bytes,
++        .dst = self.tk_sel,
++        .dst_pitch = draft_depth * h_bytes,
++        .width = draft_depth * h_bytes,
++        .height = S,
++    };
++    const cp_head: cuda.abi.Memcpy2D = .{
++        .src = self.y + h_bytes,
++        .src_pitch = block * h_bytes,
++        .dst = self.tk_head,
++        .dst_pitch = draft_depth * h_bytes,
++        .width = draft_depth * h_bytes,
++        .height = S,
++    };
++    try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_sel, self.s.handle), "cuMemcpy2DAsync");
++    try self.d.check(self.d.api.cuMemcpy2DAsync_v2(&cp_head, self.s.handle), "cuMemcpy2DAsync");
+ 
+     // Target lm_head + draft softcap (when configured) -> top-16 + selector hidden projection
+     if (n1 > 30) {
+-        try project2(self, self.m.w.head, self.tk_head, self.logits, n1);
++        try project1(self, self.m.w.head, self.tk_head, self.logits, n1);
+     } else try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
+     {
+         if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index 3d382627b4..aa3b7f58bf 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -491,8 +491,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+         const w4a4 = if (mlp4) mlpW4a4(l) else null;
+         if (two) |gu| {
+-            // prompt or >128 verify rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down
+-            if ((prompt or rows > 128) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
++            // prompt or >16 verify rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down
++            if ((prompt or rows > 16) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
+                 try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                 try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+             } else {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 80d403ba93..f5f2201372 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -247,8 +247,10 @@ test "prompt FFN: two-term by default, --precision over the environment, unset d
+     try std.testing.expectEqual(Down4.two, off_two.down4);
+ }
+ 
+-/// TF_MG_DOWN4: prompt down on W4A16, one-term per-token or two-term (hi + lo) W4A4 rows (default with MLP4 two).
+-pub const Down4 = enum(u32) { off, one, two };
++pub const w4a4_mod = @import("w4a4.zig");
++pub const Down4 = w4a4_mod.Down4;
++pub const W4a4 = w4a4_mod.W4a4;
++
+ /// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
+ pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
+ /// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qg`.
+@@ -280,309 +282,10 @@ pub const Attn4 = enum(u32) {
+     }
+ };
+ 
+-/// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
+-pub const W4a4 = struct {
+-    mod: cuda.Module,
+-    quant: Function,
+-    quant_row: Function,
+-    gemm: Function,
+-    gemm_narrow: Function,
+-    gemm_swiglu: Function,
+-    quant_row2: Function,
+-    quant_row2_amax: Function,
+-    gemm2: Function,
+-    gemm2_narrow: Function,
+-    gemm_swiglu_decode: Function,
+-    gemm2_swiglu: Function,
+-    gemm2_swiglu_amax: Function,
+-    gemm2_swiglu_d16: Function,
+-    gemm2_swiglu_d64: Function,
+-    gemm2_swiglu_d256: Function,
+-    gemm2_d16: Function,
+-    gemm2_d64: Function,
+-    add_rms_quant2: Function,
+-    rms_add_rms_quant2: Function,
+-
+-    /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
+-    pub const Scales = enum { static, token };
+-    const bm = 128;
+-    const threads = 256;
+-    const threads2 = 288;
+-    /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
+-    const band = 8;
+-    /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
+-    const narrow_rows_t = 8;
+-    /// muse_glimmer_w4a4.cu stages of 2 steps: 128 rows (32 + 4 B), `tiles` weight tiles (2048 + 256 B), 2 mbarriers.
+-    fn shared(stages: u32, tiles: u32) u32 {
+-        return stages * 2 * (bm * 32 + bm * 4 + tiles * (2048 + 256)) + stages * 16;
+-    }
+-    /// Wide (gate|up, down) and Narrow (down at few row tiles).
+-    pub const smem: u32 = shared(3, 4);
+-    pub const smem_narrow: u32 = shared(4, 3);
+-    /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
+-    fn shared2BM(bm_t: u32, stages: u32, ks: u32, tiles: u32) u32 {
+-        return stages * ks * (2 * (bm_t * 32 + bm_t * 4) + tiles * (2048 + 256)) + stages * 16;
+-    }
+-    /// Pair2 (2 blocks/SM, 128-col tile) and Narrow2: projections on two-term rows.
+-    pub const smem2: u32 = shared2BM(bm, 3, 1, 2);
+-    pub const smem2_narrow: u32 = shared2BM(bm, 5, 1, 3);
+-    /// Decode and verify tiles for 1 to 256 rows: the same bits as Pair2 and Narrow2.
+-    pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
+-    pub const smem2_d64: u32 = shared2BM(64, 4, 1, 2);
+-    pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
+-    pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
+-    pub const smem2_d64n: u32 = shared2BM(64, 4, 1, 1);
+-    /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
+-    pub const smem_decode: u32 = shared(3, 2);
+-
+-    /// Load the default muse_glimmer_w4a4 image.
+-    pub fn load(d: *const cuda.Driver) !W4a4 { return loadImage(d, cuda.kernels.muse_glimmer_w4a4); }
+-
+-    pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
+-        var mod = try cuda.Module.load(d, image);
+-        errdefer mod.unload();
+-        const q: W4a4 = .{
+-            .mod = mod,
+-            .quant = try mod.function("tf_mg4_quant"),
+-            .quant_row = try mod.function("tf_mg4_quant_row"),
+-            .gemm = try mod.function("tf_mg4_gemm"),
+-            .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"),
+-            .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
+-            .quant_row2 = try mod.function("tf_mg4_quant_row2"),
+-            .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
+-            .gemm2 = try mod.function("tf_mg4_gemm2"),
+-            .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
+-            .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
+-            .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
+-            .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
+-            .gemm2_swiglu_d16 = try mod.function("tf_mg4_gemm2_swiglu_d16"),
+-            .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"),
+-            .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
+-            .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
+-            .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
+-            .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
+-            .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+-        };
+-        try q.gemm.allowDynamicShared(smem);
+-        try q.gemm_narrow.allowDynamicShared(smem_narrow);
+-        try q.gemm_swiglu.allowDynamicShared(smem);
+-        try q.gemm2.allowDynamicShared(smem2);
+-        try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
+-        try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
+-        try q.gemm2_swiglu.allowDynamicShared(smem2);
+-        try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
+-        try q.gemm2_swiglu_d16.allowDynamicShared(smem2_d16);
+-        try q.gemm2_swiglu_d64.allowDynamicShared(smem2_d64);
+-        try q.gemm2_swiglu_d256.allowDynamicShared(smem2_d256);
+-        try q.gemm2_d16.allowDynamicShared(smem2_d16n);
+-        try q.gemm2_d64.allowDynamicShared(smem2_d64n);
+-        return q;
+-    }
+-
+-    /// Whether the MLP weights take this path: NVFP4 with input scales, 128-input stages, 128-feature tiles.
+-    pub fn eligible(gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, down: cuda.qmmf.Weight) bool {
+-        return gate.mode == .fp4 and up.mode == .fp4 and down.mode == .fp4 and gate.act > 0 and up.act == gate.act and
+-            down.act > 0 and gate.n == up.n and gate.k == up.k and gate.k % 128 == 0 and down.k == gate.n and
+-            down.k % 128 == 0 and gate.n % 128 == 0 and down.n % 64 == 0;
+-    }
+-
+-    /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
+-    pub fn eligible2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0; }
+-
+-    /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
+-    pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+-        var a: Args = .{};
+-        a.add(x);
+-        a.add(int(ldx));
+-        a.add(int(k));
+-        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+-        try goDep(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
+-    }
+-
+-    /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).
+-    pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+-        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
+-        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
+-    }
+-
+-    /// Two-term GEMM on quantized rows: 1-row-tile kernels to 128 rows, Pair2 past; the same bits either way.
+-    pub fn rows2Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
+-        if (rows <= 16 and w.k % 128 == 0) {
+-            try productTile(s, q.gemm2_d16, 16, 128, smem2_d16n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+-        } else if (rows <= 64) {
+-            try productTile(s, q.gemm2_d64, 64, 128, smem2_d64n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+-        } else if (rows <= 128 and w.n <= 16384) {
+-            try productTile(s, q.gemm2_narrow, bm, threads, smem2_narrow, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+-        } else {
+-            const b: usize = if (w.k > 8192) 4 else band;
+-            try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
+-        }
+-    }
+-
+-    /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
+-    pub fn gateUp2(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+-        try q.quantize2(s, x, gate.k, gate.k, rows, codes, sf, inv);
+-        try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
+-    }
+-
+-    /// gateUp2 on quantized rows (addRmsQuant2): 1-row-tile kernels to 128 rows, Pair2 64-feature tiles past.
+-    pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+-        if (rows <= 16 and gate.k % 128 == 0) {
+-            try productTile(s, q.gemm2_swiglu_d16, 16, 128, smem2_d16, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
+-        } else if (rows <= 128) {
+-            try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
+-        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
+-    }
+-
+-    /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).
+-    pub fn quantize2Amax(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, row_amax: u64, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+-        var a: Args = .{};
+-        a.add(x);
+-        a.add(int(ldx));
+-        a.add(int(k));
+-        for ([_]u64{ row_amax, codes, sf, inv }) |v| a.add(v);
+-        try go(q.quant_row2_amax, s, .{ rows, 1, 1 }, 256, 0, &a);
+-    }
+-
+-    /// Two-term GEMM on rows quantized via precomputed bit-exact `row_amax` (1-pass DRAM read of `x`).
+-    pub fn rows2Amax(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+-        try q.quantize2Amax(s, x, w.k, w.k, row_amax, rows, codes, sf, inv);
+-        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
+-    }
+-
+-    /// gateUp2Rows plus bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization.
+-    pub fn gateUp2RowsAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+-        try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
+-        const rows_t = (rows + bm - 1) / bm;
+-        var a: Args = .{};
+-        for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
+-        a.add(gate.scale);
+-        a.add(up.codes);
+-        a.add(up.scales);
+-        a.add(up.scale);
+-        a.add(y);
+-        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+-        a.add(row_amax);
+-        try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, rows <= 256);
+-    }
+-
+-    /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
+-    pub fn addRmsQuant2(q: *const W4a4, s: Stream, x: u64, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
+-        if (width % 64 != 0 or width > 8192) return error.RowShape;
+-        if (rows == 0) return;
+-        var a: Args = .{};
+-        for ([_]u64{ x, r, w, h, y orelse 0 }) |v| a.add(v);
+-        a.add(int(width));
+-        a.add(eps);
+-        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+-        try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+-    }
+-
+-    /// rms(o, wb, eps_b) as norms.rms stores it, then addRmsQuant2(that branch, r, ...) in one launch, the same bytes.
+-    pub fn rmsAddRmsQuant2(q: *const W4a4, s: Stream, o: u64, wb: u64, eps_b: f32, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
+-        if (width % 64 != 0 or width > 8192) return error.RowShape;
+-        if (rows == 0) return;
+-        var a: Args = .{};
+-        a.add(o);
+-        a.add(wb);
+-        a.add(eps_b);
+-        for ([_]u64{ r, w, h, y orelse 0 }) |v| a.add(v);
+-        a.add(int(width));
+-        a.add(eps);
+-        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+-        try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+-    }
+-
+-    /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
+-    fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
+-        return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);
+-    }
+-
+-    fn quantizeDep(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64, pdl: bool) !void {
+-        var a: Args = .{};
+-        a.add(x);
+-        a.add(int(k));
+-        switch (scales) {
+-            .static => {
+-                a.add(int(rows));
+-                a.add(int(k));
+-                a.add(1.0 / act);
+-                a.add(codes);
+-                a.add(sf);
+-                try goDep(q.quant, s, .{ (rows * (k / 16) + 127) / 128, 1, 1 }, 128, 0, &a, pdl);
+-            },
+-            .token => {
+-                a.add(int(k));
+-                a.add(codes);
+-                a.add(sf);
+-                a.add(inv);
+-                try go(q.quant_row, s, .{ rows, 1, 1 }, 256, 0, &a);
+-            },
+-        }
+-    }
+-
+-    /// One GEMM launch over row tiles x column tiles of `cols` outputs (SwiGLU: gate and up features each).
+-    fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
+-        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
+-    }
+-
+-    fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
+-        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
+-    }
+-
+-    fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
+-        return productTile(s, f, bm, block_threads, shared_bytes, cols, grp_band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
+-    }
+-
+-    /// One launch over `bm_t`-row tiles x `cols`-output tiles, `grp_band` row tiles a raster band.
+-    fn productTile(s: Stream, f: Function, bm_t: usize, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
+-        const rows_t = (rows + bm_t - 1) / bm_t;
+-        var a: Args = .{};
+-        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+-        a.add(alpha);
+-        a.add(if (w2) |u| u.codes else 0);
+-        a.add(if (w2) |u| u.scales else 0);
+-        a.add(alpha2);
+-        a.add(out);
+-        for ([_]usize{ rows, w.n, w.k, @min(rows_t, grp_band) }) |v| a.add(int(v));
+-        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, block_threads, shared_bytes, &a, pdl);
+-    }
+-
+-    /// y [rows, inter] = swiglu(gate x, up x) on static scales; one row's bits whatever the row count (decode too).
+-    pub fn gateUp(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, rows: usize) !void {
+-        const dec = rows <= bm; // decode rows: the narrower tile, dependent launches (prompt rows: Wide, its bits too)
+-        try q.quantizeDep(s, .static, x, rows, gate.k, gate.act, codes, sf, 0, dec);
+-        const f = if (dec) q.gemm_swiglu_decode else q.gemm_swiglu;
+-        try productDep(s, f, if (dec) smem_decode else smem, if (dec) 64 else 128, codes, sf, 0, gate, gate.scale * gate.act, up, up.scale * up.act, y, rows, dec);
+-    }
+-
+-    /// y = swiglu(gate x, up x) on `scales`, then out = down(y) unless `d` is null; codes, sf: rows to 128.
+-    pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, d: ?cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+-        const tok = scales == .token;
+-        const row_inv: u64 = if (tok) inv else 0;
+-        try q.quantize(s, scales, x, rows, gate.k, gate.act, codes, sf, inv);
+-        const ag = if (tok) gate.scale else gate.scale * gate.act;
+-        const au = if (tok) up.scale else up.scale * up.act;
+-        try product(s, q.gemm_swiglu, smem, 128, codes, sf, row_inv, gate, ag, up, au, y, rows);
+-        try q.downRows(s, d orelse return, down4, y, codes, sf, inv, out, rows);
+-    }
+-
+-    /// out = down(y) on one-term per-token or two-term W4A4 rows (`down4` not off); codes, sf: rows to 128.
+-    pub fn downRows(q: *const W4a4, s: Stream, dw: cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+-        if (down4 == .two) return q.rows2(s, dw, y, codes, sf, inv, out, rows);
+-        // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
+-        try q.quantize(s, .token, y, rows, dw.k, dw.act, codes, sf, inv);
+-        const ad = dw.scale;
+-        if ((rows + bm - 1) / bm <= narrow_rows_t) {
+-            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, inv, dw, ad, null, 0, out, rows);
+-        } else try product(s, q.gemm, smem, 256, codes, sf, inv, dw, ad, null, 0, out, rows);
+-    }
+-};
+-
+ test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
+     const W = W4a4;
+-    const got = [_]u32{ W.smem, W.smem_narrow, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem_decode };
+-    try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 55344 }, &got);
++    const got = [_]u32{ W.smem, W.smem_narrow, W.smem_p1, W.smem_p1_swi, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem_decode };
++    try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 36928, 55344, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 55344 }, &got);
+     try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);
+     try std.testing.expectEqual(@as(usize, 304), @sizeOf(AttnSegs));
+     try std.testing.expectEqual(@as(u32, 32768), pattn_smem);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/w4a4.zig b/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
+new file mode 100644
+index 0000000000..43e8311ed3
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
+@@ -0,0 +1,371 @@
++//! Muse Glimmer 1.5 W4A4 CUDA launches (muse_glimmer_w4a4.cu): one-term and two-term NVFP4 GEMMs and fused norms.
++const std = @import("std");
++const cuda = @import("cuda");
++
++const Args = cuda.Args;
++const Function = cuda.Function;
++const Stream = cuda.Stream;
++
++fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void { return goDep(f, s, grid, block, smem, a, false); }
++
++fn int(x: usize) c_int { return @intCast(x); }
++
++/// go() as a dependent launch when `pdl`: the kernel waits on its predecessor itself (griddepcontrol.wait).
++fn goDep(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args, pdl: bool) !void {
++    const g: cuda.Dim3 = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) };
++    try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) }, .shared = smem, .pdl = pdl }, s, a);
++}
++
++/// TF_MG_DOWN4: prompt down on W4A16, one-term per-token or two-term (hi + lo) W4A4 rows (default with MLP4 two).
++pub const Down4 = enum(u32) { off, one, two };
++
++/// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
++pub const W4a4 = struct {
++    mod: cuda.Module,
++    quant: Function,
++    quant_row: Function,
++    gemm: Function,
++    gemm_narrow: Function,
++    gemm_swiglu: Function,
++    gemm_p1: Function,
++    gemm_swiglu_p1: Function,
++    quant_row2: Function,
++    quant_row2_amax: Function,
++    gemm2: Function,
++    gemm2_narrow: Function,
++    gemm_swiglu_decode: Function,
++    gemm2_swiglu: Function,
++    gemm2_swiglu_amax: Function,
++    gemm2_swiglu_d16: Function,
++    gemm2_swiglu_d64: Function,
++    gemm2_swiglu_d64_amax: Function,
++    gemm2_swiglu_d256: Function,
++    gemm2_d16: Function,
++    gemm2_d64: Function,
++    add_rms_quant2: Function,
++    rms_add_rms_quant2: Function,
++
++    /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
++    pub const Scales = enum { static, token };
++    const bm = 128;
++    const threads = 256;
++    const threads2 = 288;
++    /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
++    const band = 8;
++    /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
++    const narrow_rows_t = 8;
++    /// muse_glimmer_w4a4.cu stages of 2 steps: 128 rows (32 + 4 B), `tiles` weight tiles (2048 + 256 B), 2 mbarriers.
++    fn shared(stages: u32, tiles: u32) u32 {
++        return stages * 2 * (bm * 32 + bm * 4 + tiles * (2048 + 256)) + stages * 16;
++    }
++    /// Wide (gate|up, down) and Narrow (down at few row tiles).
++    pub const smem: u32 = shared(3, 4);
++    pub const smem_narrow: u32 = shared(4, 3);
++    /// One-term per-token rows, Pair1 (2 blocks/SM, 128-col tile) and Pair1Swi (SwiGLU).
++    pub const smem_p1: u32 = 4 * (bm * 32 + bm * 4 + 2 * (2048 + 256)) + 4 * 16;
++    pub const smem_p1_swi: u32 = shared(3, 2);
++    /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
++    fn shared2BM(bm_t: u32, stages: u32, ks: u32, tiles: u32) u32 {
++        return stages * ks * (2 * (bm_t * 32 + bm_t * 4) + tiles * (2048 + 256)) + stages * 16;
++    }
++    /// Pair2 (2 blocks/SM, 128-col tile) and Narrow2: projections on two-term rows.
++    pub const smem2: u32 = shared2BM(bm, 3, 1, 2);
++    pub const smem2_narrow: u32 = shared2BM(bm, 5, 1, 3);
++    /// Decode and verify tiles for 1 to 256 rows: the same bits as Pair2 and Narrow2.
++    pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
++    pub const smem2_d64: u32 = shared2BM(64, 4, 1, 2);
++    pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
++    pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
++    pub const smem2_d64n: u32 = shared2BM(64, 4, 1, 1);
++    /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
++    pub const smem_decode: u32 = shared(3, 2);
++
++    /// Load the default muse_glimmer_w4a4 image.
++    pub fn load(d: *const cuda.Driver) !W4a4 { return loadImage(d, cuda.kernels.muse_glimmer_w4a4); }
++
++    pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
++        var mod = try cuda.Module.load(d, image);
++        errdefer mod.unload();
++        const q: W4a4 = .{
++            .mod = mod,
++            .quant = try mod.function("tf_mg4_quant"),
++            .quant_row = try mod.function("tf_mg4_quant_row"),
++            .gemm = try mod.function("tf_mg4_gemm"),
++            .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"),
++            .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
++            .gemm_p1 = try mod.function("tf_mg4_gemm_p1"),
++            .gemm_swiglu_p1 = try mod.function("tf_mg4_gemm_swiglu_p1"),
++            .quant_row2 = try mod.function("tf_mg4_quant_row2"),
++            .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
++            .gemm2 = try mod.function("tf_mg4_gemm2"),
++            .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
++            .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
++            .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
++            .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
++            .gemm2_swiglu_d16 = try mod.function("tf_mg4_gemm2_swiglu_d16"),
++            .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"),
++            .gemm2_swiglu_d64_amax = try mod.function("tf_mg4_gemm2_swiglu_d64_amax"),
++            .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
++            .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
++            .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
++            .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
++            .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
++        };
++        try q.gemm.allowDynamicShared(smem);
++        try q.gemm_narrow.allowDynamicShared(smem_narrow);
++        try q.gemm_swiglu.allowDynamicShared(smem);
++        try q.gemm_p1.allowDynamicShared(smem_p1);
++        try q.gemm_swiglu_p1.allowDynamicShared(smem_p1_swi);
++        try q.gemm2.allowDynamicShared(smem2);
++        try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
++        try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
++        try q.gemm2_swiglu.allowDynamicShared(smem2);
++        try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
++        try q.gemm2_swiglu_d16.allowDynamicShared(smem2_d16);
++        try q.gemm2_swiglu_d64.allowDynamicShared(smem2_d64);
++        try q.gemm2_swiglu_d64_amax.allowDynamicShared(smem2_d64);
++        try q.gemm2_swiglu_d256.allowDynamicShared(smem2_d256);
++        try q.gemm2_d16.allowDynamicShared(smem2_d16n);
++        try q.gemm2_d64.allowDynamicShared(smem2_d64n);
++        return q;
++    }
++
++    /// Whether the MLP weights take this path: NVFP4 with input scales, 128-input stages, 128-feature tiles.
++    pub fn eligible(gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, down: cuda.qmmf.Weight) bool {
++        return gate.mode == .fp4 and up.mode == .fp4 and down.mode == .fp4 and gate.act > 0 and up.act == gate.act and
++            down.act > 0 and gate.n == up.n and gate.k == up.k and gate.k % 128 == 0 and down.k == gate.n and
++            down.k % 128 == 0 and gate.n % 128 == 0 and down.n % 64 == 0;
++    }
++
++    /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
++    pub fn eligible2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0; }
++
++    /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
++    pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
++        var a: Args = .{};
++        a.add(x);
++        a.add(int(ldx));
++        a.add(int(k));
++        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
++        try goDep(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
++    }
++
++    /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).
++    pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
++        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
++        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
++    }
++
++    /// Two-term GEMM on quantized rows: 1-row-tile kernels to 128 rows, Pair2 past; the same bits either way.
++    pub fn rows2Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
++        if (rows <= 16 and w.k % 128 == 0) {
++            try productTile(s, q.gemm2_d16, 16, 128, smem2_d16n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
++        } else if (rows <= 64) {
++            try productTile(s, q.gemm2_d64, 64, 128, smem2_d64n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
++        } else if (rows <= 128 and w.n <= 16384) {
++            try productTile(s, q.gemm2_narrow, bm, threads, smem2_narrow, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
++        } else {
++            const b: usize = if (w.k > 8192) 4 else band;
++            try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
++        }
++    }
++
++    /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
++    pub fn gateUp2(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
++        try q.quantize2(s, x, gate.k, gate.k, rows, codes, sf, inv);
++        try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
++    }
++
++    /// gateUp2 on quantized rows (addRmsQuant2): 1-row-tile kernels to 128 rows, Pair2 64-feature tiles past.
++    pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
++        if (rows <= 16 and gate.k % 128 == 0) {
++            try productTile(s, q.gemm2_swiglu_d16, 16, 128, smem2_d16, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
++        } else if (rows <= 128) {
++            try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
++        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
++    }
++
++    /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).
++    pub fn quantize2Amax(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, row_amax: u64, rows: usize, codes: u64, sf: u64, inv: u64) !void {
++        var a: Args = .{};
++        a.add(x);
++        a.add(int(ldx));
++        a.add(int(k));
++        for ([_]u64{ row_amax, codes, sf, inv }) |v| a.add(v);
++        try go(q.quant_row2_amax, s, .{ rows, 1, 1 }, 256, 0, &a);
++    }
++
++    /// Two-term GEMM on rows quantized via precomputed bit-exact `row_amax` (1-pass DRAM read of `x`).
++    pub fn rows2Amax(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
++        try q.quantize2Amax(s, x, w.k, w.k, row_amax, rows, codes, sf, inv);
++        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
++    }
++
++    /// gateUp2Rows plus bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization.
++    pub fn gateUp2RowsAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
++        try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
++        const bm_t: usize = if (rows <= 128) 64 else bm;
++        const rows_t = (rows + bm_t - 1) / bm_t;
++        var a: Args = .{};
++        for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
++        a.add(gate.scale);
++        a.add(up.codes);
++        a.add(up.scales);
++        a.add(up.scale);
++        a.add(y);
++        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
++        a.add(row_amax);
++        const f = if (rows <= 128) q.gemm2_swiglu_d64_amax else q.gemm2_swiglu_amax;
++        const thr: usize = if (rows <= 128) threads else threads2;
++        const sm = if (rows <= 128) smem2_d64 else smem2;
++        try goDep(f, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, thr, sm, &a, rows <= 256);
++    }
++
++    /// One-term per-token row quantization (drafter W4A4).
++    pub fn quantize1(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
++        var a: Args = .{};
++        a.add(x);
++        a.add(int(ldx));
++        a.add(int(k));
++        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
++        try goDep(q.quant_row, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
++    }
++
++    /// One-term per-token GEMM on quantized rows: Pair1 (BN=128) for smaller shapes, Narrow (BN=192) for wide/deep.
++    pub fn rows1Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
++        const b: usize = if (w.k > 8192) 4 else band;
++        if (w.k % 128 == 0 and (w.k > 8192 or w.n > 8192)) {
++            try productEx(s, q.gemm_narrow, threads, smem_narrow, 192, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
++        } else {
++            try productEx(s, q.gemm_p1, threads2, smem_p1, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
++        }
++    }
++
++    /// out [rows, w.n] = x w^T on one-term per-token rows (drafter W4A4).
++    pub fn rows1(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
++        try q.quantize1(s, x, w.k, w.k, rows, codes, sf, inv);
++        try q.rows1Pre(s, w, codes, sf, inv, w.scale, out, rows);
++    }
++
++    /// y [rows, inter] = swiglu(gate x, up x) on one-term per-token rows (drafter W4A4).
++    pub fn gateUp1(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
++        try q.quantize1(s, x, gate.k, gate.k, rows, codes, sf, inv);
++        if (gate.k % 128 == 0) {
++            try productEx(s, q.gemm_swiglu_p1, threads2, smem_p1_swi, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
++        } else {
++            try productEx(s, q.gemm_swiglu, threads, smem, 128, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
++        }
++    }
++
++    /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
++    pub fn addRmsQuant2(q: *const W4a4, s: Stream, x: u64, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
++        if (width % 64 != 0 or width > 8192) return error.RowShape;
++        if (rows == 0) return;
++        var a: Args = .{};
++        for ([_]u64{ x, r, w, h, y orelse 0 }) |v| a.add(v);
++        a.add(int(width));
++        a.add(eps);
++        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
++        try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
++    }
++
++    /// rms(o, wb, eps_b) as norms.rms stores it, then addRmsQuant2(that branch, r, ...) in one launch, the same bytes.
++    pub fn rmsAddRmsQuant2(q: *const W4a4, s: Stream, o: u64, wb: u64, eps_b: f32, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
++        if (width % 64 != 0 or width > 8192) return error.RowShape;
++        if (rows == 0) return;
++        var a: Args = .{};
++        a.add(o);
++        a.add(wb);
++        a.add(eps_b);
++        for ([_]u64{ r, w, h, y orelse 0 }) |v| a.add(v);
++        a.add(int(width));
++        a.add(eps);
++        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
++        try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
++    }
++
++    /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
++    fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
++        return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);
++    }
++
++    fn quantizeDep(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64, pdl: bool) !void {
++        var a: Args = .{};
++        a.add(x);
++        a.add(int(k));
++        switch (scales) {
++            .static => {
++                a.add(int(rows));
++                a.add(int(k));
++                a.add(1.0 / act);
++                a.add(codes);
++                a.add(sf);
++                try goDep(q.quant, s, .{ (rows * (k / 16) + 127) / 128, 1, 1 }, 128, 0, &a, pdl);
++            },
++            .token => {
++                a.add(int(k));
++                a.add(codes);
++                a.add(sf);
++                a.add(inv);
++                try go(q.quant_row, s, .{ rows, 1, 1 }, 256, 0, &a);
++            },
++        }
++    }
++
++    /// One GEMM launch over row tiles x column tiles of `cols` outputs (SwiGLU: gate and up features each).
++    fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
++        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
++    }
++
++    fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
++        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
++    }
++
++    fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
++        return productTile(s, f, bm, block_threads, shared_bytes, cols, grp_band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
++    }
++
++    /// One launch over `bm_t`-row tiles x `cols`-output tiles, `grp_band` row tiles a raster band.
++    fn productTile(s: Stream, f: Function, bm_t: usize, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
++        const rows_t = (rows + bm_t - 1) / bm_t;
++        var a: Args = .{};
++        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
++        a.add(alpha);
++        a.add(if (w2) |u| u.codes else 0);
++        a.add(if (w2) |u| u.scales else 0);
++        a.add(alpha2);
++        a.add(out);
++        for ([_]usize{ rows, w.n, w.k, @min(rows_t, grp_band) }) |v| a.add(int(v));
++        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, block_threads, shared_bytes, &a, pdl);
++    }
++
++    /// y [rows, inter] = swiglu(gate x, up x) on static scales; one row's bits whatever the row count (decode too).
++    pub fn gateUp(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, rows: usize) !void {
++        const dec = rows <= bm; // decode rows: the narrower tile, dependent launches (prompt rows: Wide, its bits too)
++        try q.quantizeDep(s, .static, x, rows, gate.k, gate.act, codes, sf, 0, dec);
++        const f = if (dec) q.gemm_swiglu_decode else q.gemm_swiglu;
++        try productDep(s, f, if (dec) smem_decode else smem, if (dec) 64 else 128, codes, sf, 0, gate, gate.scale * gate.act, up, up.scale * up.act, y, rows, dec);
++    }
++
++    /// y = swiglu(gate x, up x) on `scales`, then out = down(y) unless `d` is null; codes, sf: rows to 128.
++    pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, d: ?cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
++        const tok = scales == .token;
++        const row_inv: u64 = if (tok) inv else 0;
++        try q.quantize(s, scales, x, rows, gate.k, gate.act, codes, sf, inv);
++        const ag = if (tok) gate.scale else gate.scale * gate.act;
++        const au = if (tok) up.scale else up.scale * up.act;
++        try product(s, q.gemm_swiglu, smem, 128, codes, sf, row_inv, gate, ag, up, au, y, rows);
++        try q.downRows(s, d orelse return, down4, y, codes, sf, inv, out, rows);
++    }
++
++    /// out = down(y) on one-term per-token or two-term W4A4 rows (`down4` not off); codes, sf: rows to 128.
++    pub fn downRows(q: *const W4a4, s: Stream, dw: cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
++        if (down4 == .two) return q.rows2(s, dw, y, codes, sf, inv, out, rows);
++        // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
++        try q.quantize(s, .token, y, rows, dw.k, dw.act, codes, sf, inv);
++        const ad = dw.scale;
++        if ((rows + bm - 1) / bm <= narrow_rows_t) {
++            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, inv, dw, ad, null, 0, out, rows);
++        } else try product(s, q.gemm, smem, 256, codes, sf, inv, dw, ad, null, 0, out, rows);
++    }
++};
+diff --git a/zig/src/families/muse_glimmer/cuda_q/weights.zig b/zig/src/families/muse_glimmer/cuda_q/weights.zig
+index 9866ed59c0..ec42852e5a 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/weights.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/weights.zig
+@@ -231,6 +231,24 @@ pub fn loadProj(
+     k_in: usize,
+     buffers: *std.ArrayList(DeviceBuffer),
+     total_bytes: *usize,
++) !Proj {
++    return loadProjInto(gpa, d, s, k, ck, stage, name, n, k_in, buffers, total_bytes, null);
++}
++
++/// Like `loadProj`, optionally packing NVFP4 weights into caller-allocated `(words, tiles)` buffers.
++pub fn loadProjInto(
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    s: cuda.Stream,
++    k: *const kern.Kernels,
++    ck: *core.checkpoint.Checkpoint,
++    stage: *DeviceBuffer,
++    name: []const u8,
++    n: usize,
++    k_in: usize,
++    buffers: *std.ArrayList(DeviceBuffer),
++    total_bytes: *usize,
++    into: ?[2]u64,
+ ) !Proj {
+     var w: Weights = .{ .gpa = gpa, .config = undefined, .buffers = buffers.*, .bytes = total_bytes.* };
+     errdefer {
+@@ -240,7 +258,7 @@ pub fn loadProj(
+     var sb: [160]u8 = undefined;
+     const is_nvfp4 = ck.has(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name}));
+     var ctx: Ctx = .{ .w = &w, .d = d, .s = s, .k = k, .ck = ck, .stage = stage.*, .nvfp4 = is_nvfp4 };
+-    const out = try ctx.proj(name, n, k_in, stage);
++    const out = if (is_nvfp4) try ctx.projNvfp4Slice(name, n, k_in, 0, n, 0, k_in, stage, into) else try ctx.projBf16Slice(name, n, k_in, 0, n, 0, k_in, stage);
+     buffers.* = w.buffers;
+     total_bytes.* = w.bytes;
+     return out;

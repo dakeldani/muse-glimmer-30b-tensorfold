@@ -1,0 +1,395 @@
+From f47427ecd95ef0bcf61d9a43df131b4f4251da4f Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:23:55 +0700
+Subject: [PATCH 012/146] qmmf: split NVFP4 decode tiles meet through lane
+ scratch, not a cluster
+
+Opt-in per lane (cuda.qmmf.fix.enable): split FP4 decode calls of 16 or 32
+rows park each K slice in fp32 scratch and the tile last block to arrive adds
+the slices in slice order, the cluster path order, so the bits are unchanged.
+No cluster co-scheduling or end-of-tile cluster wait; grouped calls too.
+muse_glimmer enables it.
+---
+ zig/kernels/cuda/qmmf.cu                      |  84 ++++++++++++
+ zig/kernels/cuda/qmmf_body.cuh                |  57 +++++++-
+ zig/src/cuda/qmmf.zig                         |   6 +
+ zig/src/cuda/qmmf_fix.zig                     | 129 ++++++++++++++++++
+ zig/src/cuda/qmmf_many.zig                    |   1 +
+ .../families/muse_glimmer/cuda_q/kernels.zig  |   1 +
+ 6 files changed, 277 insertions(+), 1 deletion(-)
+ create mode 100644 zig/src/cuda/qmmf_fix.zig
+
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 616bd80703..9f3f6a7896 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -122,6 +122,90 @@ TF_QMMF_MANY(tf_qmmf_many32c, 32, true)
+ TF_QMMF_MANY(tf_qmmf_many64, 64, false)
+ TF_QMMF_MANY(tf_qmmf_many64c, 64, true)
+ #undef TF_QMMF_MANY
++// Split NVFP4 decode tiles without a cluster: K slices meet through `part` and a per-tile arrival count.
++template <int BM, bool F32>
++__device__ __forceinline__ void qmmf_fix_body(
++        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
++        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
++        int group, unsigned* __restrict__ fix_count) {
++    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
++    constexpr bool CLUSTER = false, FUSE = false;
++    const int fix_tile = int(blockIdx.x);
++#define TF_QMMF_WFIRST
++#define TF_QMMF_FIXUP
++#include "qmmf_body.cuh"
++#undef TF_QMMF_FIXUP
++#undef TF_QMMF_WFIRST
++}
++
++#define TF_QMMF_FIX(NAME, BM, F32) \
++extern "C" __global__ void __launch_bounds__(128) NAME( \
++        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs, \
++        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx, \
++        int group, unsigned* __restrict__ fix_count) { \
++    qmm_frag::grid_launch(); \
++    qmmf_fix_body<BM, F32>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx, group, fix_count); \
++}
++TF_QMMF_FIX(tf_qmmf_fix16, 16, false)
++TF_QMMF_FIX(tf_qmmf_fix16_f32, 16, true)
++TF_QMMF_FIX(tf_qmmf_fix32, 32, false)
++TF_QMMF_FIX(tf_qmmf_fix32_f32, 32, true)
++#undef TF_QMMF_FIX
++
++// The grouped form: member i parks its slices at part + SK * M * (n of the members before it).
++template <int BM>
++__device__ __forceinline__ void qmmf_many_fix_body(const __nv_bfloat16* __restrict__ x, ManyParts parts, int M, int K,
++                                                   int SK, int ldx, int group, float* __restrict__ part_base,
++                                                   unsigned* __restrict__ fix_count) {
++    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
++    constexpr bool F32 = false, CLUSTER = false, FUSE = false;
++    const int fix_tile = int(blockIdx.x);
++    int local_tile = fix_tile;
++    ManyPart sel;
++    size_t before = 0;
++    if (local_tile < parts.p[0].tiles || parts.count < 2) sel = parts.p[0];
++    else {
++        local_tile -= parts.p[0].tiles;
++        before += static_cast<size_t>(parts.p[0].n);
++        if (local_tile < parts.p[1].tiles || parts.count < 3) sel = parts.p[1];
++        else {
++            local_tile -= parts.p[1].tiles;
++            before += static_cast<size_t>(parts.p[1].n);
++            if (local_tile < parts.p[2].tiles || parts.count < 4) sel = parts.p[2];
++            else {
++                local_tile -= parts.p[2].tiles;
++                before += static_cast<size_t>(parts.p[2].n);
++                sel = parts.p[3];
++            }
++        }
++    }
++    if (local_tile >= sel.tiles) return;
++    const unsigned char* __restrict__ w = sel.codes;
++    const uint8_t* __restrict__ bs = sel.scales;
++    void* __restrict__ out = sel.out;
++    float* __restrict__ part = part_base + before * SK * M;
++    const float scale = sel.scale;
++    const int N = sel.n, npad = sel.npad;
++#define TF_QMMF_GROUPED
++#define TF_QMMF_WFIRST
++#define TF_QMMF_FIXUP
++#include "qmmf_body.cuh"
++#undef TF_QMMF_FIXUP
++#undef TF_QMMF_WFIRST
++#undef TF_QMMF_GROUPED
++}
++
++#define TF_QMMF_MANY_FIX(NAME, BM) \
++extern "C" __global__ void __launch_bounds__(128) NAME( \
++        const __nv_bfloat16* x, ManyParts parts, int M, int K, int SK, int ldx, int group, float* part, \
++        unsigned* fix_count) { \
++    qmm_frag::grid_launch(); \
++    qmmf_many_fix_body<BM>(x, parts, M, K, SK, ldx, group, part, fix_count); \
++}
++TF_QMMF_MANY_FIX(tf_qmmf_many16f, 16)
++TF_QMMF_MANY_FIX(tf_qmmf_many32f, 32)
++#undef TF_QMMF_MANY_FIX
++
+ #include "qmmf_fp4_wide.cuh"
+ 
+ // A real altered-order control: the same operands and slices, K16 groups accumulated in reverse.
+diff --git a/zig/kernels/cuda/qmmf_body.cuh b/zig/kernels/cuda/qmmf_body.cuh
+index bd14a958f1..4263652de6 100644
+--- a/zig/kernels/cuda/qmmf_body.cuh
++++ b/zig/kernels/cuda/qmmf_body.cuh
+@@ -288,6 +288,61 @@
+                     for (int e = 0; e < 4; ++e) acc[i][j][e] = tot[i][j][e] + acc[i][j][e];
+         }
+     }
++#ifdef TF_QMMF_FIXUP
++    // Every K slice parks its sums; the tile's last block to arrive adds them in slice order,
++    // the cluster path's order, so the bits match it without a cluster or a reduce launch.
++    if (SK > 1) {
++#pragma unroll
++        for (int i = 0; i < T::MT; ++i)
++#pragma unroll
++            for (int j = 0; j < T::NT; ++j) {
++                const int col = n0 + wn * (BN / WN) + j * 8 + (lane & 3) * 2;
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const int row = m0 + wm * (BM / WM) + i * 16 + (lane >> 2) + h * 8;
++                    if (row >= M) continue;
++                    float* dst = part + (static_cast<size_t>(slice) * M + row) * N + col;
++                    if (col < N) __stcg(dst, acc[i][j][2 * h]);
++                    if (col + 1 < N) __stcg(dst + 1, acc[i][j][2 * h + 1]);
++                }
++            }
++        __threadfence();
++        __syncthreads();
++        int* last = reinterpret_cast<int*>(buf);
++        if (tid == 0) {
++            const unsigned prev = atomicAdd(fix_count + fix_tile, 1u);
++            const int mine = prev == static_cast<unsigned>(SK - 1);
++            if (mine) fix_count[fix_tile] = 0u;
++            *last = mine;
++        }
++        __syncthreads();
++        if (!*last) return;
++        __threadfence();
++#pragma unroll
++        for (int i = 0; i < T::MT; ++i)
++#pragma unroll
++            for (int j = 0; j < T::NT; ++j) {
++                const int col = n0 + wn * (BN / WN) + j * 8 + (lane & 3) * 2;
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const int row = m0 + wm * (BM / WM) + i * 16 + (lane >> 2) + h * 8;
++                    if (row >= M) continue;
++#pragma unroll
++                    for (int e = 0; e < 2; ++e) {
++                        if (col + e >= N) continue;
++                        const float* src = part + static_cast<size_t>(row) * N + col + e;
++                        float v = slice == 0 ? acc[i][j][2 * h + e] : __ldcg(src);
++                        for (int s = 1; s < SK; ++s)
++                            v = v + (s == slice ? acc[i][j][2 * h + e] : __ldcg(src + static_cast<size_t>(s) * M * N));
++                        acc[i][j][2 * h + e] = v;
++                    }
++                }
++            }
++    }
++    constexpr bool PARKS = false;
++#else
++    constexpr bool PARKS = true;
++#endif
+     if constexpr (CLUSTER) {
+ #if __CUDA_ARCH__ < 900
+         __trap();
+@@ -333,7 +388,7 @@
+             for (int h = 0; h < 2; ++h) {
+                 const int row = m0 + wm * (BM / WM) + i * 16 + (lane >> 2) + h * 8;
+                 if (row >= M) continue;
+-                if (SK > 1 && !CLUSTER && !FUSE) {
++                if (PARKS && SK > 1 && !CLUSTER && !FUSE) {
+                     float* dst = part + (static_cast<size_t>(slice) * M + row) * N + col;
+                     if (col < N) dst[0] = acc[i][j][2 * h];
+                     if (col + 1 < N) dst[1] = acc[i][j][2 * h + 1];
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index ab691a7fea..5d0999d1b3 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -57,6 +57,8 @@ pub fn bucket(m: usize) u32 {
+ pub const Weight = struct { mode: Mode, codes: u64, scales: u64, scale: f32 = 1.0, n: u32, k: u32, npad: u32, act: f32 = 0, sk: u32 = 0 };
+ 
+ pub const Many = @import("qmmf_many.zig").Many;
++/// Split FP4 decode tiles whose slices meet in lane-owned scratch rather than a cluster (opt-in per lane).
++pub const fix = @import("qmmf_fix.zig");
+ /// Whether matmulMany takes `parts` in one grouped launch rather than one matmulOut each.
+ pub const manyEligible = @import("qmmf_many.zig").eligible;
+ /// `w` with its K slices pinned to `sk`: 1, 2, 4 or 8, dividing its groups and leaving at least 8 a slice.
+@@ -218,6 +220,7 @@ pub const Lane = struct {
+     bf16_narrow48_wk2: ?Function = null, // BF16 N<=48 SK=2 fused narrow tail GEMM (sm_80+)
+     bf16_prompt_k64: ?Function = null, // BF16 64x128 BK=64 fused prompt tile GEMM (sm_80+)
+     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
++    fix: ?fix.Fix = null, // fix.enable: split FP4 decode tiles meet in this scratch, not a cluster
+     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
+ 
+     pub fn load(d: *const Driver, capability_major: u32) !Lane {
+@@ -289,6 +292,7 @@ pub const Lane = struct {
+     pub const loadPrompt = @import("qmmf_prompt.zig").loadPrompt;
+ 
+     pub fn unload(l: *Lane) void {
++        fix.release(l);
+         l.mod.unload();
+     }
+ 
+@@ -426,6 +430,7 @@ pub const Lane = struct {
+             };
+         }
+         const fp4_wide = try @import("qmmf_wide.zig").checked(l, x, ldx, m, w, y, out, part);
++        if (fp4_wide == null and !prompt and l.half_n == null and try fix.tile(l, s, x, ldx, m, w, y, out, p)) return;
+         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
+         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
+         const k32 = prompt and w.mode == .bf16 and p.sk == 1 and l.prompt_k32 != null;
+@@ -488,6 +493,7 @@ test {
+     _ = @import("qmmf_test.zig");
+ }
+ test {
++    _ = @import("qmmf_fix.zig");
+     _ = @import("qmmf_many.zig");
+     _ = @import("qmmf_quant.zig");
+     _ = @import("qmmf_quarter.zig");
+diff --git a/zig/src/cuda/qmmf_fix.zig b/zig/src/cuda/qmmf_fix.zig
+new file mode 100644
+index 0000000000..7ae01de5cf
+--- /dev/null
++++ b/zig/src/cuda/qmmf_fix.zig
+@@ -0,0 +1,129 @@
++//! Split NVFP4 decode tiles without a cluster: K slices park fp32 sums in lane-owned scratch, the tile's last block adds them in slice order.
++const std = @import("std");
++const q = @import("qmmf.zig");
++const many = @import("qmmf_many.zig");
++const launch = @import("launch.zig");
++const Stream = @import("stream.zig").Stream;
++const Driver = @import("driver.zig").Driver;
++const Function = @import("module.zig").Function;
++
++/// Tiles one call may have: each owns one arrival count, zero between calls.
++pub const counts: usize = 16384;
++/// Bytes of fp32 slice sums one call may park ([sk][m][n] per member).
++pub const part_bytes: usize = 16 << 20;
++const scratch_bytes = counts * 4 + part_bytes;
++
++/// One lane's scratch and entries. The scratch is shared by every call, so the lane's calls must run in one stream order.
++pub const Fix = struct {
++    scratch: u64,
++    tiles: [2][2]Function, // row tile 16 then 32; Out
++    many: [2]Function, // row tile 16 then 32
++
++    fn part(f: Fix) u64 {
++        return f.scratch + counts * 4;
++    }
++};
++
++const tile_symbols = [2][2][:0]const u8{ .{ "tf_qmmf_fix16", "tf_qmmf_fix16_f32" }, .{ "tf_qmmf_fix32", "tf_qmmf_fix32_f32" } };
++const many_symbols = [2][:0]const u8{ "tf_qmmf_many16f", "tf_qmmf_many32f" };
++
++/// Split FP4 decode calls on `l` take the fixup tiles from here on; release() frees the scratch.
++pub fn enable(l: *q.Lane, d: *const Driver) !void {
++    var f: Fix = .{ .scratch = 0, .tiles = undefined, .many = undefined };
++    for (&f.tiles, tile_symbols, [_]u32{ 16, 32 }) |*set, names, bm| for (set, names) |*fun, name| {
++        fun.* = try l.mod.function(name);
++        try fun.allowDynamicShared(q.sharedBytes(.fp4, bm));
++    };
++    for (&f.many, many_symbols, [_]u32{ 16, 32 }) |*fun, name, bm| {
++        fun.* = try l.mod.function(name);
++        try fun.allowDynamicShared(q.sharedBytes(.fp4, bm));
++    }
++    try d.check(d.api.cuMemAlloc_v2(&f.scratch, scratch_bytes), "cuMemAlloc");
++    errdefer _ = d.api.cuMemFree_v2(f.scratch);
++    try d.check(d.api.cuMemsetD8_v2(f.scratch, 0, counts * 4), "cuMemsetD8");
++    l.fix = f;
++}
++
++pub fn release(l: *q.Lane) void {
++    const f = l.fix orelse return;
++    _ = l.mod.d.api.cuMemFree_v2(f.scratch);
++    l.fix = null;
++}
++
++fn rowTile(p: q.Plan) ?usize {
++    return if (p.bm == 16) 0 else if (p.bm == 32) 1 else null;
++}
++
++/// Whether a plan's slices meet here: split FP4 decode tiles of 16 or 32 rows that would otherwise use a cluster.
++fn takes(p: q.Plan, mode: q.Mode) bool {
++    return mode == .fp4 and p.cluster and rowTile(p) != null;
++}
++
++/// Launches `w`'s split call through the fixup tiles; false leaves it to the lane's own tiles.
++pub fn tile(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, p: q.Plan) !bool {
++    const f = l.fix orelse return false;
++    if (!takes(p, w.mode)) return false;
++    const bm: usize = p.bm;
++    const blocks = (m + bm - 1) / bm * ((w.n + 63) / 64);
++    if (blocks > counts or @as(usize, p.sk) * m * w.n * 4 > part_bytes) return false;
++    const band = @max(1, @min((m + bm - 1) / bm, (12 << 20) / (bm * w.k * 2)));
++    var args: launch.Args = .{};
++    args.add(x);
++    args.add(w.codes);
++    args.add(w.scales);
++    args.add(w.scale);
++    args.add(y);
++    args.add(f.part());
++    for ([_]usize{ m, w.n, w.k, p.sk, w.npad, if (m == 1) w.k else ldx, band }) |v| args.add(@as(i32, @intCast(v)));
++    args.add(f.scratch);
++    try launch.launch(f.tiles[rowTile(p).?][@backingInt(out)], .{
++        .grid = .{ .x = @intCast(blocks), .y = 1, .z = p.sk },
++        .block = .{ .x = 128, .y = 1, .z = 1 },
++        .shared = q.sharedBytes(.fp4, p.bm),
++        .pdl = l.pdl,
++    }, s, &args);
++    return true;
++}
++
++/// matmulMany's grouped launch through the fixup tiles; false leaves it to the cluster form.
++pub fn group(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts: []const many.Many) !bool {
++    const f = l.fix orelse return false;
++    const w = parts[0].w;
++    const p = q.planFor(rows, w, l.clusters);
++    if (!takes(p, w.mode)) return false;
++    const bm: usize = p.bm;
++    var descriptors: many.Parts = std.mem.zeroes(many.Parts);
++    var total: usize = 0;
++    var parked: usize = 0;
++    for (parts, 0..) |member, i| {
++        const count = many.tiles(rows, member.w.n);
++        descriptors.p[i] = .{ .codes = member.w.codes, .scales = member.w.scales, .out = member.out, .scale = member.w.scale, .n = @intCast(member.w.n), .npad = @intCast(member.w.npad), .tiles = @intCast(count) };
++        total += count;
++        parked += @as(usize, p.sk) * rows * member.w.n * 4;
++    }
++    if (total > counts or parked > part_bytes) return false;
++    descriptors.count = @intCast(parts.len);
++    const band = @max(1, @min((rows + bm - 1) / bm, (12 << 20) / (bm * w.k * 2)));
++    var args: launch.Args = .{};
++    args.add(x);
++    args.add(descriptors);
++    for ([_]usize{ rows, w.k, p.sk, if (rows == 1) w.k else ldx, band }) |v| args.add(@as(i32, @intCast(v)));
++    args.add(f.part());
++    args.add(f.scratch);
++    try launch.launch(f.many[rowTile(p).?], .{
++        .grid = .{ .x = @intCast(total), .z = p.sk },
++        .block = .{ .x = 128 },
++        .shared = q.sharedBytes(.fp4, p.bm),
++        .pdl = l.pdl,
++    }, s, &args);
++    return true;
++}
++
++test "qmmf fix: only split FP4 decode tiles of 16 or 32 rows meet through the scratch" {
++    try std.testing.expect(takes(q.planFor(16, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, true), .fp4));
++    try std.testing.expect(takes(q.planFor(32, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, true), .fp4));
++    try std.testing.expect(!takes(q.planFor(16, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, false), .fp4));
++    try std.testing.expect(!takes(q.planFor(16, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 39936, .k = 6656, .npad = 39936 }, true), .fp4));
++    try std.testing.expect(!takes(q.planFor(64, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, true), .fp4));
++    try std.testing.expect(!takes(q.planFor(16, .{ .mode = .fp8g, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, true), .fp8g));
++}
+diff --git a/zig/src/cuda/qmmf_many.zig b/zig/src/cuda/qmmf_many.zig
+index 31011b846e..5b9510897b 100644
+--- a/zig/src/cuda/qmmf_many.zig
++++ b/zig/src/cuda/qmmf_many.zig
+@@ -50,6 +50,7 @@ pub fn matmulMany(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts:
+         for (parts) |part| try l.matmulOut(s, x, ldx, rows, part.w, part.out, .bf16, scratch);
+         return;
+     }
++    if (try @import("qmmf_fix.zig").group(l, s, x, ldx, rows, parts)) return;
+     const w = parts[0].w;
+     const p = q.planFor(rows, w, l.clusters);
+     const bm: usize = p.bm;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 4808e04cae..a32514c4eb 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -75,6 +75,7 @@ pub const Kernels = struct {
+         k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
+         k.lane.pdl = true;
+         errdefer k.lane.unload();
++        try cuda.qmmf.fix.enable(&k.lane, d);
+         k.prompt16 = try cuda.nvfp4.Prompt.load(d);
+         errdefer k.prompt16.unload();
+         k.pack = try cuda.modelopt.Packer.load(d);

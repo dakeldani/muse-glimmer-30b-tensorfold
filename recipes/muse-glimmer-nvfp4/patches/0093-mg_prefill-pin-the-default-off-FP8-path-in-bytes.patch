@@ -1,0 +1,323 @@
+From 49b7378d4d694bcc544f731cdd8dc7e19573ed9a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:24:53 +0700
+Subject: [PATCH 093/146] mg_prefill: pin the default-off FP8 path in bytes
+
+CONTRIBUTING's opt-in lossy rule wants a regression test that the default-off path is bit-exact and
+untouched. The FP8 arm is the opt-in; the exact BF16 arm is the default.
+
+- Launch binding: gemm and swiglu resolve through gemm_mode/swiglu_mode and symbol(); a host test
+  shows Mode{} is exact, the default symbols name no fp8 kernel, and function(mode) maps each mode
+  to its own handle, so a caller that never opts in cannot reach an FP8 symbol.
+- Contract (image mg_prefill), six byte registrations on the served shapes: exact gemm (fp32 and
+  bf16 out) and SwiGLU re-run after tf_mg_pre_quant_rows and the FP8 kernel on the same inputs give
+  their first run's bytes; the same kernels give the same bytes on the checkpoint and records layouts.
+- Two planted controls, red at shapes against those baselines: bf16 sums in the re-run after FP8,
+  and no last K step on records.
+- docs/kernel-contract.md: the paragraph names the checks and the nine controls.
+
+Kernels, Args/Seg ABI and Exact defaults unchanged.
+---
+ docs/kernel-contract.md                   | 11 ++--
+ zig/src/hip/launches/mg_prefill.zig       | 51 +++++++++++++---
+ zig/tests/hip/contract_mg_prefill.zig     | 73 +++++++++++++++++++++--
+ zig/tests/hip/contract_mg_prefill_ref.zig |  7 +++
+ 4 files changed, 125 insertions(+), 17 deletions(-)
+
+diff --git a/docs/kernel-contract.md b/docs/kernel-contract.md
+index a881db3291..c70000d601 100644
+--- a/docs/kernel-contract.md
++++ b/docs/kernel-contract.md
+@@ -626,11 +626,14 @@ M = 8192, each against float64 with depth K. `tf_mg_pre_swiglu_bf16` is held to
+ its rounding points (bf16 g and u, fp32 silu, bf16 silu, the bf16 product), and separately bit-equal to
+ `tf_mg_pre_gemm_bf16` then `tf_silu_mul`. The opt-in FP8 arm (`tf_mg_pre_quant_rows` with `tf_mg_pre_gemm_fp8` and
+ `tf_mg_pre_swiglu_fp8`) is lossy, so its gates hold it to float64 of its own e4m3 operands (the row scale and the
+-weights' power-of-two fold replayed on the host), not to the exact arm; its fidelity is the KL gate's. Stress sums
++weights' power-of-two fold replayed on the host), not to the exact arm; its fidelity is the KL gate's. Its default-off
++path is pinned in bytes (CONTRIBUTING's opt-in lossy rule): the launch binding's `gemm` and `swiglu` reach only the
++exact symbols (a host test), and the exact gemm (fp32 and bf16 out) and SwiGLU give the same bytes after
++`tf_mg_pre_quant_rows` and the FP8 kernel run on the same inputs, and the same bytes on both layouts. Stress sums
+ mirror K in reverse with one residual term, and SwiGLU's gate falls first, so a bf16 replay overshoots where silu
+-cannot hide it. Seven controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
+-bf16 sums between K steps (`sums`), NaN stored as 0 (`nonfinite`), and silu on the unrounded gate (against the
+-unfused bytes). Gate 5 holds the five symbols on gfx1201; the other chips keep empty bodies.
++cannot hide it. Nine controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
++bf16 sums between K steps (`sums`), NaN stored as 0 (`nonfinite`), silu on the unrounded gate (against the
++unfused bytes), bf16 sums in the exact re-run after FP8 and no last K step on records (against the byte checks). Gate 5 holds the five symbols on gfx1201; the other chips keep empty bodies.
+ 
+ HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
+ (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4
+diff --git a/zig/src/hip/launches/mg_prefill.zig b/zig/src/hip/launches/mg_prefill.zig
+index 4b11afb615..b2eff23584 100644
+--- a/zig/src/hip/launches/mg_prefill.zig
++++ b/zig/src/hip/launches/mg_prefill.zig
+@@ -60,9 +60,19 @@ pub const k_step: c_int = 32;
+ pub const k_step_fp8: c_int = 64;
+ pub const k_record: c_int = 256;
+ 
+-/// Which arm and epilogue a launch runs.
++/// Which arm and epilogue a launch runs; the default is the exact arm, and FP8 is reached only by asking for it.
+ pub const Mode = struct { pair: bool = false, fp8: bool = false };
+ 
++/// The modes of the exact launchers `gemm` and `swiglu`.
++pub const gemm_mode: Mode = .{};
++pub const swiglu_mode: Mode = .{ .pair = true };
++
++/// The symbol a mode launches, which `Kernels.load` resolves it from.
++pub fn symbol(mode: Mode) [:0]const u8 {
++    if (mode.fp8) return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
++    return if (mode.pair) "tf_mg_pre_swiglu_bf16" else "tf_mg_pre_gemm_bf16";
++}
++
+ /// Why a launch is refused, by name.
+ pub const Refusal = error{
+     NotGfx12,
+@@ -131,23 +141,29 @@ pub const Kernels = struct {
+     pub fn load(mod: Module, arch: []const u8) Error!Kernels {
+         const chip = caps.Caps.of(arch) orelse return error.Invalid;
+         return .{
+-            .gemm_bf16 = try mod.function("tf_mg_pre_gemm_bf16"),
+-            .swiglu_bf16 = try mod.function("tf_mg_pre_swiglu_bf16"),
+-            .gemm_fp8 = try mod.function("tf_mg_pre_gemm_fp8"),
+-            .swiglu_fp8 = try mod.function("tf_mg_pre_swiglu_fp8"),
++            .gemm_bf16 = try mod.function(symbol(gemm_mode)),
++            .swiglu_bf16 = try mod.function(symbol(swiglu_mode)),
++            .gemm_fp8 = try mod.function(symbol(.{ .fp8 = true })),
++            .swiglu_fp8 = try mod.function(symbol(.{ .pair = true, .fp8 = true })),
+             .quant_rows = try mod.function("tf_mg_pre_quant_rows"),
+             .gfx12 = chip.matrix == .wmma12,
+         };
+     }
+ 
++    /// The function `symbol(mode)` loaded as.
++    pub fn function(k: *const Kernels, mode: Mode) Function {
++        if (mode.fp8) return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
++        return if (mode.pair) k.swiglu_bf16 else k.gemm_bf16;
++    }
++
+     /// Exact arm: up to four projections of the rows, each into its own `Seg.y`.
+     pub fn gemm(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+-        return k.with(r, k.gemm_bf16, a, .{}, s);
++        return k.with(r, k.function(gemm_mode), a, gemm_mode, s);
+     }
+ 
+     /// Exact arm: SwiGLU of seg[0] (gate) and seg[1] (up), `n` their columns together, bf16 out into seg[0].y.
+     pub fn swiglu(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
+-        return k.with(r, k.swiglu_bf16, a, .{ .pair = true }, s);
++        return k.with(r, k.function(swiglu_mode), a, swiglu_mode, s);
+     }
+ 
+     /// Opt-in, lossy: `gemm` on `quantRows`' e4m3 rows (`x`, `xsc`, ldx = k) and e4m3-folded weights (`Seg.c`).
+@@ -247,3 +263,24 @@ test "mg_prefill's grid is a block a 128 columns by 256 rows" {
+     const a = testArgs(&.{ 4096, 256, 256, 4096 }, 8191, 6656);
+     try std.testing.expectEqual(hl.Dim3{ .x = 68, .y = 32 }, grid(a));
+ }
++
++test "mg_prefill's default path reaches only the exact symbols; FP8 takes an explicit opt-in" {
++    const default: Mode = .{};
++    try std.testing.expect(!default.fp8 and !gemm_mode.fp8 and !swiglu_mode.fp8);
++    try std.testing.expectEqualStrings("tf_mg_pre_gemm_bf16", symbol(gemm_mode));
++    try std.testing.expectEqualStrings("tf_mg_pre_swiglu_bf16", symbol(swiglu_mode));
++    for ([_]bool{ false, true }) |pair| {
++        try std.testing.expect(std.mem.indexOf(u8, symbol(.{ .pair = pair }), "fp8") == null);
++        try std.testing.expect(std.mem.indexOf(u8, symbol(.{ .pair = pair, .fp8 = true }), "fp8") != null);
++    }
++    // function(mode) and load agree field for field, so a launcher's mode is the symbol it runs
++    var k: Kernels = undefined;
++    k.gemm_bf16.handle = @ptrFromInt(1);
++    k.swiglu_bf16.handle = @ptrFromInt(2);
++    k.gemm_fp8.handle = @ptrFromInt(3);
++    k.swiglu_fp8.handle = @ptrFromInt(4);
++    try std.testing.expectEqual(k.gemm_bf16.handle, k.function(gemm_mode).handle);
++    try std.testing.expectEqual(k.swiglu_bf16.handle, k.function(swiglu_mode).handle);
++    try std.testing.expectEqual(k.gemm_fp8.handle, k.function(.{ .fp8 = true }).handle);
++    try std.testing.expectEqual(k.swiglu_fp8.handle, k.function(.{ .pair = true, .fp8 = true }).handle);
++}
+diff --git a/zig/tests/hip/contract_mg_prefill.zig b/zig/tests/hip/contract_mg_prefill.zig
+index c693ef7997..cd4ccf7fa3 100644
+--- a/zig/tests/hip/contract_mg_prefill.zig
++++ b/zig/tests/hip/contract_mg_prefill.zig
+@@ -12,8 +12,10 @@ const g = core.contract.gates;
+ const mg = hip.mg_prefill;
+ 
+ pub const Layout = enum { native, records };
++/// The default-off byte checks: the exact bytes again after an opt-in FP8 run, or from the records layout.
++pub const Check = enum { untouched, layouts };
+ 
+-/// A registration: arm, epilogue, layout, output, bytes vs gemm_bf16 + tf_silu_mul, and a control's symbol and gate.
++/// A registration: arm, epilogue, layout, output, a byte baseline, and a control's symbol and gate.
+ pub const Reg = struct {
+     name: []const u8,
+     arm: ref.Arm = .exact,
+@@ -21,6 +23,7 @@ pub const Reg = struct {
+     layout: Layout = .native,
+     f32_out: bool = false,
+     bytes: bool = false,
++    check: ?Check = null,
+     control: ?struct { symbol: [:0]const u8, gate: g.Gate } = null,
+ };
+ 
+@@ -36,6 +39,12 @@ pub const registrations = [_]Reg{
+     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (checkpoint layout, fp32 out)", .arm = .fp8, .f32_out = true },
+     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (records, bf16 out)", .arm = .fp8, .layout = .records },
+     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_swiglu_fp8", .arm = .fp8, .pair = true },
++    .{ .name = base ++ "default-off FP8: tf_mg_pre_gemm_bf16 (fp32 out) bytes untouched by an FP8 run", .f32_out = true, .check = .untouched },
++    .{ .name = base ++ "default-off FP8: tf_mg_pre_gemm_bf16 (bf16 out) bytes untouched by an FP8 run", .check = .untouched },
++    .{ .name = base ++ "default-off FP8: tf_mg_pre_swiglu_bf16 bytes untouched by an FP8 run", .pair = true, .check = .untouched },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (fp32 out): checkpoint layout == records bytes", .f32_out = true, .check = .layouts },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (bf16 out): checkpoint layout == records bytes", .check = .layouts },
++    .{ .name = base ++ "tf_mg_pre_swiglu_bf16: checkpoint layout == records bytes", .pair = true, .check = .layouts },
+     .{ .name = "control: mg_prefill gemm without its LDS barriers", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_unordered", .gate = .shapes } },
+     .{ .name = "control: mg_prefill gemm without its last K step", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
+     .{ .name = "control: mg_prefill gemm summed in bf16", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .sums } },
+@@ -43,6 +52,8 @@ pub const registrations = [_]Reg{
+     .{ .name = "control: mg_prefill swiglu without its last K step", .pair = true, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_short_tail", .gate = .shapes } },
+     .{ .name = "control: mg_prefill swiglu on the unrounded gate product", .pair = true, .bytes = true, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_unrounded", .gate = .shapes } },
+     .{ .name = "control: mg_prefill FP8 gemm without its last K step", .arm = .fp8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_fp8_short_tail", .gate = .shapes } },
++    .{ .name = "control: mg_prefill exact gemm summing in bf16 after an FP8 run", .f32_out = true, .check = .untouched, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .shapes } },
++    .{ .name = "control: mg_prefill records gemm without its last K step", .check = .layouts, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
+ };
+ 
+ /// The `mg_prefill` contract entry (contract_families.zig): every registration, then the controls.
+@@ -104,7 +115,7 @@ fn served(reg: Reg, profile: Profile) []const c.Shape {
+ }
+ 
+ fn spec(reg: Reg, profile: Profile) c.Spec {
+-    const k_tile: c.Tile = switch (reg.layout) {
++    const k_tile: c.Tile = if (reg.check != null) .{ .size = 512, .step = 256, .min = 256 } else switch (reg.layout) {
+         .records => .{ .size = 512, .step = 256, .min = 256 },
+         .native => if (reg.arm == .fp8) .{ .size = 128, .step = 64, .min = 64 } else .{ .size = 64, .step = 32, .min = 32 },
+     };
+@@ -116,7 +127,10 @@ fn spec(reg: Reg, profile: Profile) c.Spec {
+         // the global scale, and on the FP8 arm the row's scale
+         .ops = if (reg.arm == .fp8) 2 else 1,
+         .out = if (reg.f32_out) .f32 else .bf16,
+-        .replaces = if (reg.bytes) "tf_mg_pre_gemm_bf16 (gate, up) then tf_silu_mul (bf16)" else null,
++        .replaces = if (reg.check) |ch| switch (ch) {
++            .untouched => "its re-run (after tf_mg_pre_quant_rows and the FP8 kernel on the same inputs)",
++            .layouts => "its run (records layout)",
++        } else if (reg.bytes) "tf_mg_pre_gemm_bf16 (gate, up) then tf_silu_mul (bf16)" else null,
+         .served = served(reg, profile),
+         .tiles = .{ .{ .size = 256 }, .{ .size = n_unit, .step = n_unit, .min = n_unit }, k_tile },
+     };
+@@ -136,6 +150,7 @@ pub const Case = struct {
+     x: u64 = 0,
+     q: u64 = 0,
+     sc: u64 = 0,
++    rec_w: [4]u64 = @splat(0),
+ 
+     pub fn deinit(t: *Case) void {
+         t.arena.deinit();
+@@ -153,7 +168,7 @@ pub const Case = struct {
+     }
+ 
+     pub fn prepare(t: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+-        const step: usize = if (t.reg.layout == .records) 256 else if (t.reg.arm == .fp8) 64 else 32;
++        const step: usize = if (t.reg.layout == .records or t.reg.check != null) 256 else if (t.reg.arm == .fp8) 64 else 32;
+         const unit: usize = if (t.reg.bytes) 256 else 128;
+         if (shape.rows == 0 or shape.n == 0 or shape.n % unit != 0 or shape.k == 0 or shape.k % step != 0) return false;
+         t.rig.reset();
+@@ -171,17 +186,23 @@ pub const Case = struct {
+             sg.* = .{ .w = try t.rig.input(codes), .s2 = w.s2, .y = 0, .ldy = @intCast(w.n), .n0 = if (t.reg.pair) 0 else @intCast(n0), .n = @intCast(w.n) };
+             if (t.reg.layout == .native) sg.s = try t.rig.input(w.scales);
+             if (t.reg.arm == .fp8) sg.c = try t.rig.input(std.mem.sliceAsBytes(w.fold));
++            if (t.reg.check == .untouched) sg.c = try t.rig.input(std.mem.sliceAsBytes(try ref.folds(a, w, k)));
+             n0 += w.n;
+         }
++        if (t.reg.check == .layouts) for (h.w, t.rec_w[0..h.w.len]) |w, *rw| {
++            rw.* = try t.rig.input(try ref.records(a, w, k));
++        };
+         const elem: usize = if (t.reg.f32_out) 4 else 2;
+         if (t.reg.pair) {
+             args.seg[0].y = try t.rig.output(rows * h.w[0].n * 2);
+         } else for (h.w, args.seg[0..h.w.len]) |w, *sg| {
+             sg.y = try t.rig.output(rows * w.n * elem);
+         }
+-        if (t.reg.arm == .fp8) {
++        if (t.reg.arm == .fp8 or t.reg.check == .untouched) {
+             t.q = try t.rig.scratch(rows * k);
+             t.sc = try t.rig.scratch(rows * 4);
++        }
++        if (t.reg.arm == .fp8) {
+             args.x = t.q;
+             args.xsc = t.sc;
+         }
+@@ -198,7 +219,9 @@ pub const Case = struct {
+             (if (t.reg.arm == .fp8) fns.swiglu_fp8 else fns.swiglu_bf16)
+         else
+             (if (t.reg.arm == .fp8) fns.gemm_fp8 else fns.gemm_bf16);
+-        try fns.with(t.rig.r, t.planted orelse served_f, a, t.mode(), h);
++        // a byte check's control is planted in its baseline run (again)
++        const f = if (t.reg.check != null) served_f else t.planted orelse served_f;
++        try fns.with(t.rig.r, f, a, t.mode(), h);
+         try t.rig.s.synchronize();
+     }
+ 
+@@ -224,6 +247,7 @@ pub const Case = struct {
+ 
+     /// gemm_bf16 on gate and up, then tf_silu_mul; a control's once the served kernel gives those bytes too.
+     pub fn replaced(t: *Case) ![]const u8 {
++        if (t.reg.check) |ch| return t.again(ch);
+         const h = t.rig.s.handle;
+         const f = t.host.?.w[0].n;
+         const rows: usize = @intCast(t.args.m);
+@@ -249,4 +273,41 @@ pub const Case = struct {
+         if (!std.mem.eql(u8, want, try t.rig.bytes(plain.seg[0].y, want.len))) return error.ServedDiffersFromBaseline;
+         return want;
+     }
++
++    /// The exact kernel's bytes again: after the opt-in FP8 path on the same inputs, or on the records layout.
++    fn again(t: *Case, check: Check) ![]const u8 {
++        const h = t.rig.s.handle;
++        const fns = t.fns;
++        var a = t.args;
++        const nseg: usize = @intCast(a.nseg);
++        switch (check) {
++            .untouched => {
++                try fns.quantRows(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
++                var a8 = a;
++                a8.x = t.q;
++                a8.xsc = t.sc;
++                try t.scratchOutputs(&a8);
++                const m8: mg.Mode = .{ .pair = t.reg.pair, .fp8 = true };
++                try fns.with(t.rig.r, fns.function(m8), a8, m8, h);
++            },
++            .layouts => {
++                a.rec = 1;
++                for (a.seg[0..nseg], t.rec_w[0..nseg]) |*sg, w| sg.* = .{ .w = w, .s2 = sg.s2, .y = 0, .ldy = sg.ldy, .n0 = sg.n0, .n = sg.n };
++            },
++        }
++        try t.scratchOutputs(&a);
++        try fns.with(t.rig.r, t.planted orelse fns.function(t.mode()), a, t.mode(), h);
++        var out: std.ArrayList(u8) = .empty;
++        for (a.seg[0..if (t.reg.pair) 1 else nseg]) |sg| try out.appendSlice(t.arena.allocator(), try t.rig.bytes(sg.y, t.outLen(sg)));
++        return out.items;
++    }
++
++    fn outLen(t: *const Case, sg: mg.Seg) usize {
++        const elem: usize = if (t.reg.f32_out) 4 else 2;
++        return @as(usize, @intCast(t.args.m)) * @as(usize, @intCast(sg.n)) * elem;
++    }
++
++    fn scratchOutputs(t: *Case, a: *mg.Args) !void {
++        for (a.seg[0..if (t.reg.pair) 1 else @as(usize, @intCast(a.nseg))]) |*sg| sg.y = try t.rig.scratch(t.outLen(sg.*));
++    }
+ };
+diff --git a/zig/tests/hip/contract_mg_prefill_ref.zig b/zig/tests/hip/contract_mg_prefill_ref.zig
+index c68a240892..29c5473c2d 100644
+--- a/zig/tests/hip/contract_mg_prefill_ref.zig
++++ b/zig/tests/hip/contract_mg_prefill_ref.zig
+@@ -73,6 +73,13 @@ fn foldOf(codes: []const u8, scales: []const u8) f32 {
+     return @floatCast(std.math.pow(f64, 2, @ceil(std.math.log2(most / 448))));
+ }
+ 
++/// Every column's FP8 fold of a weight built for the exact arm: the opt-in path's on the same inputs.
++pub fn folds(a: std.mem.Allocator, w: Weight, k: usize) ![]f32 {
++    const out = try a.alloc(f32, w.n);
++    for (out, 0..) |*f, col| f.* = foldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]);
++    return out;
++}
++
+ /// Inputs for a gate's fill; stress: integer terms below 2^24, k's second half the first negated in reverse.
+ pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g.Fill, seed: u64) !Host {
+     var prng = std.Random.DefaultPrng.init(seed);

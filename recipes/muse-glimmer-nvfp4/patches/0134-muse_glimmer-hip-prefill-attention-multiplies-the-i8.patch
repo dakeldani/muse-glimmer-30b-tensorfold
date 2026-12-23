@@ -1,0 +1,640 @@
+From 8b99366a637ce1252f97a07a487fc06a7d66870b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:05:13 +0700
+Subject: [PATCH 134/146] muse_glimmer hip: prefill attention multiplies the
+ i8_wht cache's codes in INT8
+
+The global prefill unpacked every K and V page to BF16 and ran at 79 T/s. It now
+runs K Q^T and V^T P^T on the INT8 WMMA straight from the cache's codes: Q is int16
+in two byte planes, P is uint8 at each 64-key tile's largest weight, and a tile's
+products sum exactly in int32. QK norm bounds the scores, so the running max goes.
+
+One R9700, 4096-row chunks: 78.6-81.1 to 112-117 T/s in the kernel; cold prompts of
+32K 15.96 to 15.55 s, 106K 63.5 to 58.9 s, 460K 497 to 414 s.
+P's and Q's rounding is new: over 8192 rows at 131K the mean KL to the BF16 cache is
+6.67e-4 against 6.36e-4 (paired 95% interval of the change -0.3e-4 to 0.9e-4).
+---
+ zig/kernels/hip/contract_controls.hip         |  38 +++
+ zig/kernels/hip/muse_glimmer/attention.hip    |   9 +-
+ zig/kernels/hip/muse_glimmer/attention.hpp    |   4 +-
+ .../hip/muse_glimmer/attention_i8mm.hpp       | 227 ++++++++++++++++++
+ .../contract/hip_records_mg_attention.zig     |   2 +-
+ zig/tests/hip/contract_mg_attn.zig            |  24 +-
+ zig/tests/hip/contract_mg_attn_ref.zig        |  68 ++++--
+ 7 files changed, 341 insertions(+), 31 deletions(-)
+ create mode 100644 zig/kernels/hip/muse_glimmer/attention_i8mm.hpp
+
+diff --git a/zig/kernels/hip/contract_controls.hip b/zig/kernels/hip/contract_controls.hip
+index 5ba53b6f24..b93409dc65 100644
+--- a/zig/kernels/hip/contract_controls.hip
++++ b/zig/kernels/hip/contract_controls.hip
+@@ -492,6 +492,44 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
+     mg_attn::prefill_f8mm<TfCtlMgDropPScale>(a);
+ #endif
+ }
++#include "muse_glimmer/attention_i8mm.hpp"
++
++struct TfCtlMgSignedP : mg_attn::ExactI8 {
++    static constexpr bool signed_p = true;
++};
++struct TfCtlMgDropQLow : mg_attn::ExactI8 {
++    static constexpr bool drop_q_low = true;
++};
++struct TfCtlMgMaskedP : mg_attn::ExactI8 {
++    static constexpr bool keep_masked_p = true;
++};
++struct TfCtlMgDropTileI8 : mg_attn::ExactI8 {
++    static constexpr bool drop_last_tile = true;
++};
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_signed_p(
++    mg_attn::PrefillArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::prefill_i8mm<TfCtlMgSignedP>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_drop_q_low(
++    mg_attn::PrefillArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::prefill_i8mm<TfCtlMgDropQLow>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_keep_masked_p(
++    mg_attn::PrefillArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::prefill_i8mm<TfCtlMgMaskedP>(a);
++#endif
++}
++extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_drop_last_tile(
++    mg_attn::PrefillArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    mg_attn::prefill_i8mm<TfCtlMgDropTileI8>(a);
++#endif
++}
+ extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_fp8_drop_last_tile(mg_attn::DecodeArgs a) {
+ #if TF_DEVICE_WMMA_GFX12
+     mg_attn::decode<TfCtlMgDropTile, mg_attn::CacheFmt::Fp8>(a);
+diff --git a/zig/kernels/hip/muse_glimmer/attention.hip b/zig/kernels/hip/muse_glimmer/attention.hip
+index 1757c56d7e..8b81543a40 100644
+--- a/zig/kernels/hip/muse_glimmer/attention.hip
++++ b/zig/kernels/hip/muse_glimmer/attention.hip
+@@ -2,12 +2,13 @@
+ 
+ #include "muse_glimmer/attention.hpp"
+ #include "muse_glimmer/attention_f8mm.hpp"
++#include "muse_glimmer/attention_i8mm.hpp"
+ 
+ using namespace mg_attn;
+ 
+ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_bf16(PrefillArgs a) {
+ #if TF_DEVICE_WMMA_GFX12
+-    prefill<Exact, CacheFmt::Bf16, false>(a);
++    prefill<Exact, CacheFmt::Bf16>(a);
+ #endif
+ }
+ 
+@@ -32,7 +33,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_bf16(KvWriteArg
+ // FP8 (e4m3) KV with per-key scales.
+ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_fp8(PrefillArgs a) {
+ #if TF_DEVICE_WMMA_GFX12
+-    prefill<Exact, CacheFmt::Fp8, false>(a);
++    prefill<Exact, CacheFmt::Fp8>(a);
+ #endif
+ }
+ 
+@@ -54,10 +55,10 @@ extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_fp8(KvWriteArgs
+ #endif
+ }
+ 
+-// WHT-128 rotated symmetric INT8 KV with per-key f32 scales.
++// WHT-128 rotated symmetric INT8 KV with per-key f32 scales; the prefill multiplies its codes in INT8.
+ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_i8_wht(PrefillArgs a) {
+ #if TF_DEVICE_WMMA_GFX12
+-    prefill<Exact, CacheFmt::I8, true>(a);
++    prefill_i8mm<ExactI8>(a);
+ #endif
+ }
+ 
+diff --git a/zig/kernels/hip/muse_glimmer/attention.hpp b/zig/kernels/hip/muse_glimmer/attention.hpp
+index 03475fe91e..bf0a2cc9ac 100644
+--- a/zig/kernels/hip/muse_glimmer/attention.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention.hpp
+@@ -279,7 +279,7 @@ __device__ __forceinline__ void store_row(__bf16* out, int o_ld, const __bf16* g
+ }
+ 
+ // grid (ceil(rows / 8), 2), 256 threads: a wave a row's 16 heads, each K page staged once for the block's 8 rows.
+-template <class F, CacheFmt C, bool WHT = false>
++template <class F, CacheFmt C>
+ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
+     __shared__ u32x4 sK[1024];
+     __shared__ u32x4 sS[C != CacheFmt::Bf16 ? 32 : 1];
+@@ -315,7 +315,7 @@ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
+         if (!live || k0 + 63 < lo || t > tl) continue;
+         lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
+     }
+-    if (live) store_row<WHT>(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
++    if (live) store_row(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
+ }
+ 
+ // A chunk's partial (m * scale_log2, l over both half-waves, o) at the row's slot j.
+diff --git a/zig/kernels/hip/muse_glimmer/attention_i8mm.hpp b/zig/kernels/hip/muse_glimmer/attention_i8mm.hpp
+new file mode 100644
+index 0000000000..93fb59bff2
+--- /dev/null
++++ b/zig/kernels/hip/muse_glimmer/attention_i8mm.hpp
+@@ -0,0 +1,227 @@
++// Prefill over the WHT-128 INT8 cache with INT8 products: S^T = K Q^T and O^T = V^T P^T on v_wmma_i32_16x16x16_iu8.
++// Q is int16 at 127 * 256 / absmax a row and head, its high then low bytes multiplied into one int32 sum. K and V are
++// the cache's codes with their per-key scales (K's on the scores, V's on P). P times V's scale goes to uint8 at 255 /
++// its largest value among the row's visible keys of the tile; a tile's products sum exactly, then add to o in fp32.
++// The weights are exp2 of the scores as they are, no running max: QK norm holds |score| near 63 bits, far inside fp32.
++#pragma once
++
++#include "muse_glimmer/attention.hpp"
++
++namespace mg_attn {
++
++// The served i8mm arithmetic; the contract's controls each break one piece.
++struct ExactI8 : Exact {
++    static constexpr bool signed_p = false;       // P's codes read as int8, so weights past 127 turn negative
++    static constexpr bool drop_q_low = false;     // Q's low bytes left out, an int8 Q
++    static constexpr bool keep_masked_p = false;  // a masked key's scale reaches P's range (0 x NaN leaks)
++};
++
++#if TF_DEVICE_WMMA_GFX12
++
++typedef int i32x2v __attribute__((ext_vector_type(2)));
++typedef int i32x8 __attribute__((ext_vector_type(8)));
++
++template <bool SB>
++__device__ __forceinline__ i32x8 mmai(uint2 a, uint2 b, i32x8 c) {
++    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, __builtin_bit_cast(i32x2v, a), SB,
++                                                            __builtin_bit_cast(i32x2v, b), c, false);
++}
++
++// Low bytes of eight words as eight bytes, element i at byte i.
++__device__ __forceinline__ uint2 low_bytes(const unsigned (&w)[8]) {
++    const unsigned a = __builtin_amdgcn_perm(w[1], w[0], 0x0c0c0400u) | __builtin_amdgcn_perm(w[3], w[2], 0x04000c0cu);
++    const unsigned b = __builtin_amdgcn_perm(w[5], w[4], 0x0c0c0400u) | __builtin_amdgcn_perm(w[7], w[6], 0x04000c0cu);
++    return uint2{a, b};
++}
++
++// round-to-nearest-even of a float within +-2^22, in the low bits of x + 1.5 * 2^23
++constexpr float kRound = 12582912.f;
++
++// The row's 16 heads of KV head kvh as int16 at 127 * 256 / absmax a head, in signed bytes q = 256 * hi + lo; returns
++// the lane's head's absmax / (127 * 256).
++__device__ __forceinline__ float load_q16(const __bf16* q, int q_ld, int row, int kvh, uint2 (&qf)[8], uint2 (&ql)[8]) {
++    bf16x8 x[8];
++    load_q(q, q_ld, row, kvh, x);
++    float amax = 0.f;
++#pragma unroll
++    for (int s = 0; s < 8; ++s)
++#pragma unroll
++        for (int i = 0; i < 8; ++i) amax = __builtin_elementwise_maximum(amax, fabsf(static_cast<float>(x[s][i])));
++    amax = __builtin_elementwise_maximum(amax, swap16(amax));
++    const float inv = amax > 0.f ? 32512.f / amax : 0.f;
++#pragma unroll
++    for (int s = 0; s < 8; ++s) {
++        unsigned y[8], z[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            z[i] = __float_as_uint(fmaf(static_cast<float>(x[s][i]), inv, kRound));
++            y[i] = (z[i] + 128u) >> 8;
++        }
++        qf[s] = low_bytes(y);
++        ql[s] = low_bytes(z);
++    }
++    return amax / 32512.f;
++}
++
++// An INT8 page's K bytes into LDS as stored, and its key scales as sS[k 64 | v 64].
++template <int T>
++struct StageI8 {
++    static_assert(512 % T == 0);
++    static constexpr int KC = 512 / T;
++    u32x4 rk[KC], rs;
++    __device__ __forceinline__ void fetch(const PrefillArgs& a, long long base) {
++        const u32x4* kp = reinterpret_cast<const u32x4*>(reinterpret_cast<const uint8_t*>(a.kpool) + base);
++#pragma unroll
++        for (int i = 0; i < KC; ++i) rk[i] = kp[threadIdx.x + i * T];
++        const int e = threadIdx.x & 31;
++        if (threadIdx.x < 32) rs = reinterpret_cast<const u32x4*>((e < 16 ? a.kscale : a.vscale) + base / kD)[e & 15];
++    }
++    __device__ __forceinline__ void stash(u32x4* sK, u32x4* sS) const {
++#pragma unroll
++        for (int i = 0; i < KC; ++i) sK[threadIdx.x + i * T] = rk[i];
++        if (threadIdx.x < 32) sS[threadIdx.x] = rs;
++    }
++};
++
++// One 64-key tile at k0 for a row at P seeing [lo, P]; P's scale comes from the row's visible keys alone, so a row's
++// bits never depend on its block.
++template <bool PART, class F, class KF, class VF>
++__device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (&ql)[8], f32x8 (&o)[8], float& l,
++                                             int k0, int lo, int P, float sl, LdsScale sf, KF kf, VF vf) {
++    const int hi = (threadIdx.x & 31) >> 4;
++    uint2 vc[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
++    __builtin_amdgcn_sched_barrier(0);
++    f32x8 s[4];
++    {
++        i32x8 si[4];
++#pragma unroll
++        for (int b = 0; b < 4; ++b) si[b] = i32x8{};
++#pragma unroll
++        for (int st = 0; st < 8; ++st)
++#pragma unroll
++            for (int b = 0; b < 4; ++b) si[b] = mmai<true>(kf(b, st), qf[st], si[b]);
++#pragma unroll
++        for (int b = 0; b < 4; ++b) si[b] <<= 8;
++#pragma unroll
++        for (int st = 0; st < 8; ++st)
++#pragma unroll
++            for (int b = 0; b < 4; ++b) si[b] = mmai<true>(kf(b, st), F::drop_q_low ? uint2{0u, 0u} : ql[st], si[b]);
++#pragma unroll
++        for (int st = 0; st < 16; ++st) {
++            __builtin_amdgcn_sched_group_barrier(kDs, 4, 0);
++            __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
++        }
++#pragma unroll
++        for (int b = 0; b < 4; ++b) s[b] = __builtin_convertvector(si[b], f32x8) * sf.k(b);
++    }
++    const auto seen = [&](int b, int i) {
++        const int key = k0 + 16 * b + 8 * hi + i;
++        return key >= lo && key <= P;
++    };
++    float ls = 0.f, pm = 0.f;
++#pragma unroll
++    for (int b = 0; b < 4; ++b) {
++        const f32x8 vs = sf.v(b);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const bool on = !PART || seen(b, i);
++            const float p = on ? __builtin_amdgcn_exp2f(s[b][i] * sl) : 0.f;
++            ls += p;
++            s[b][i] = on || F::keep_masked_p ? p * vs[i] : 0.f;  // an unwritten key's scale may be NaN
++            pm = __builtin_elementwise_maximum(pm, s[b][i]);
++        }
++    }
++    pm = __builtin_elementwise_maximum(pm, swap16(pm));
++    l += ls;
++    const float pinv = pm > 0.f ? 255.f / pm : 0.f, ps = pm * (1.f / 255.f);
++    uint2 pf[4];
++#pragma unroll
++    for (int b = 0; b < 4; ++b) {
++        unsigned y[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) y[i] = __float_as_uint(fmaf(s[b][i], pinv, kRound));
++        pf[b] = low_bytes(y);
++    }
++    i32x8 oi[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) oi[j] = i32x8{};
++#pragma unroll
++    for (int b = 0; b < 4; ++b) {
++        uint2 vn[8];
++        if (b < 3) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
++        }
++        __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) oi[j] = mmai<F::signed_p>(vc[j], pf[b], oi[j]);
++        if (b < 3) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const f32x8 x = __builtin_convertvector(oi[j], f32x8);
++#pragma unroll
++        for (int i = 0; i < 8; ++i) o[j][i] = fmaf(x[i], ps, o[j][i]);
++    }
++}
++
++// grid (ceil(rows / 8), 2), 256 threads over an INT8 cache: prefill's block shape, K bytes staged once for 8 rows.
++template <class F>
++__device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
++    __shared__ u32x4 sK[2][512];
++    __shared__ u32x4 sS[2][32];
++    constexpr int W = kPrefillWaves;
++    const int kvh = blockIdx.y;
++    const int r0 = (gridDim.x - 1 - blockIdx.x) * W;  // longest rows first
++    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = r0 + wave;
++    const bool live = row < a.rows;
++    const int rr = live ? row : a.rows - 1;
++    const int P = a.p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
++    const int last = min(r0 + W, a.rows) - 1;
++    const int t0 = row_lo(a.p0 + r0, a.window) >> 6, t1 = (a.p0 + last) >> 6;
++    uint2 qf[8], ql[8];
++    const float sl = a.scale_log2 * load_q16(a.q, a.q_ld, rr, kvh, qf, ql);
++    f32x8 o[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) o[j] = f32x8{};
++    float l = 0.f;
++    StageI8<W * 32> st;
++    long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
++    st.fetch(a, base);
++    st.stash(sK[0], sS[0]);
++    __syncthreads();
++    int buf = 0;
++    for (int t = t0; t <= t1; ++t) {
++        const long long vbase = base;
++        const bool has_next = t < t1;
++        if (has_next) {
++            base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
++            st.fetch(a, base);
++        }
++        const int k0 = t * 64;
++        if (live && k0 + 63 >= lo && t <= tl) {
++            const uint2* k2 = reinterpret_cast<const uint2*>(sK[buf]);
++            const LdsScale sf{reinterpret_cast<const float*>(sS[buf])};
++            const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
++            const auto vf = [&](int b, int j) { return page_frag<CacheFmt::I8>(a.vpool, vbase, 4 * j + b); };
++            if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl, sf, kf, vf);
++            else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl, sf, kf, vf);
++        }
++        if (has_next) {
++            st.stash(sK[buf ^ 1], sS[buf ^ 1]);
++            __syncthreads();
++        }
++        buf ^= 1;
++    }
++    if (live) store_row<true>(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
++}
++
++#endif  // TF_DEVICE_WMMA_GFX12
++
++}  // namespace mg_attn
+diff --git a/zig/src/core/contract/hip_records_mg_attention.zig b/zig/src/core/contract/hip_records_mg_attention.zig
+index 607d779300..dbc3337cc8 100644
+--- a/zig/src/core/contract/hip_records_mg_attention.zig
++++ b/zig/src/core/contract/hip_records_mg_attention.zig
+@@ -79,7 +79,7 @@ pub const records = [_]Record{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 231, .sgprs = 78, .lds = 16896, .private = 0, .bound = 256, .wave = 32 },
++        .{ .vgprs = 240, .sgprs = 38, .lds = 17408, .private = 44, .bound = 256, .wave = 32 },
+     }),
+     gfx12("tf_mg_attn_decode_i8", 128, .{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
+diff --git a/zig/tests/hip/contract_mg_attn.zig b/zig/tests/hip/contract_mg_attn.zig
+index 98ee97ae9e..971dc4528f 100644
+--- a/zig/tests/hip/contract_mg_attn.zig
++++ b/zig/tests/hip/contract_mg_attn.zig
+@@ -16,8 +16,8 @@ pub const Path = enum { prefill, decode, verify };
+ /// The launch of a path a planted control takes the place of: the attention kernel or the merge.
+ pub const Slot = enum { attend, merge };
+ pub const Plant = struct { symbol: [:0]const u8, slot: Slot, gate: g.Gate };
+-/// f8mm: prefill over the FP8 cache with FP8 products (Q and P at e4m3), opt-in and lossy.
+-pub const Case = struct { name: []const u8, path: Path, window: u32, gated: bool, cache: mg.Cache = .bf16, f8mm: bool = false, plant: ?Plant = null };
++/// math: the prefill's products; f8mm is opt-in, i8mm serves the i8_wht cache.
++pub const Case = struct { name: []const u8, path: Path, window: u32, gated: bool, cache: mg.Cache = .bf16, math: ref.Math = .bf16, plant: ?Plant = null };
+ 
+ /// Each path at full and 2,048-key windows on both caches, then the controls: each turns on one Exact fault.
+ pub const cases = [_]Case{
+@@ -31,14 +31,14 @@ pub const cases = [_]Case{
+     .{ .name = "hip mg_attn verify then merge (window 2048)", .path = .verify, .window = 2048, .gated = false },
+     .{ .name = "hip mg_attn prefill fp8 (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .fp8 },
+     .{ .name = "hip mg_attn prefill fp8 (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .fp8 },
+-    .{ .name = "hip mg_attn prefill f8mm (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .fp8, .f8mm = true },
+-    .{ .name = "hip mg_attn prefill f8mm (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .fp8, .f8mm = true },
++    .{ .name = "hip mg_attn prefill f8mm (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .fp8, .math = .f8mm },
++    .{ .name = "hip mg_attn prefill f8mm (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .fp8, .math = .f8mm },
+     .{ .name = "hip mg_attn decode fp8 then merge (full, gate)", .path = .decode, .window = 0, .gated = true, .cache = .fp8 },
+     .{ .name = "hip mg_attn decode fp8 then merge (window 2048)", .path = .decode, .window = 2048, .gated = false, .cache = .fp8 },
+     .{ .name = "hip mg_attn verify fp8 then merge (full, gate)", .path = .verify, .window = 0, .gated = true, .cache = .fp8 },
+     .{ .name = "hip mg_attn verify fp8 then merge (window 2048)", .path = .verify, .window = 2048, .gated = false, .cache = .fp8 },
+-    .{ .name = "hip mg_attn prefill i8_wht (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .i8_wht },
+-    .{ .name = "hip mg_attn prefill i8_wht (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .i8_wht },
++    .{ .name = "hip mg_attn prefill i8_wht (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .i8_wht, .math = .i8mm },
++    .{ .name = "hip mg_attn prefill i8_wht (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .i8_wht, .math = .i8mm },
+     .{ .name = "hip mg_attn decode i8 then merge_wht (full, gate)", .path = .decode, .window = 0, .gated = true, .cache = .i8_wht },
+     .{ .name = "hip mg_attn decode i8 then merge_wht (window 2048)", .path = .decode, .window = 2048, .gated = false, .cache = .i8_wht },
+     .{ .name = "hip mg_attn verify i8 then merge_wht (full, gate)", .path = .verify, .window = 0, .gated = true, .cache = .i8_wht },
+@@ -53,7 +53,11 @@ pub const cases = [_]Case{
+     .{ .name = "control: mg_attn prefill fp8 keeps masked keys' V", .path = .prefill, .window = 0, .gated = true, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_prefill_fp8_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
+     .{ .name = "control: mg_attn decode fp8 drops each row's last tile", .path = .decode, .window = 2048, .gated = false, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_decode_fp8_drop_last_tile", .slot = .attend, .gate = .shapes } },
+     .{ .name = "control: mg_attn verify fp8 keeps masked keys' V", .path = .verify, .window = 0, .gated = true, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_verify_fp8_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
+-    .{ .name = "control: mg_attn prefill f8mm drops P's e4m3 lift", .path = .prefill, .window = 0, .gated = false, .cache = .fp8, .f8mm = true, .plant = .{ .symbol = "tf_ctl_mg_prefill_f8mm_drop_p_scale", .slot = .attend, .gate = .shapes } },
++    .{ .name = "control: mg_attn prefill f8mm drops P's e4m3 lift", .path = .prefill, .window = 0, .gated = false, .cache = .fp8, .math = .f8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_f8mm_drop_p_scale", .slot = .attend, .gate = .shapes } },
++    .{ .name = "control: mg_attn prefill i8_wht reads P as int8", .path = .prefill, .window = 0, .gated = false, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_signed_p", .slot = .attend, .gate = .shapes } },
++    .{ .name = "control: mg_attn prefill i8_wht drops Q's low bytes", .path = .prefill, .window = 0, .gated = false, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_drop_q_low", .slot = .attend, .gate = .shapes } },
++    .{ .name = "control: mg_attn prefill i8_wht weighs masked keys", .path = .prefill, .window = 2048, .gated = true, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_keep_masked_p", .slot = .attend, .gate = .nonfinite } },
++    .{ .name = "control: mg_attn prefill i8_wht drops each row's last tile", .path = .prefill, .window = 0, .gated = true, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_drop_last_tile", .slot = .attend, .gate = .shapes } },
+ };
+ 
+ /// Prompt chunks (rows from position k, n the query heads): from 0, after several pages, and across the window.
+@@ -159,7 +163,7 @@ pub const Attn = struct {
+         _ = self.arena.reset(.retain_capacity);
+         const a = self.arena.allocator();
+         const meta = if (p == .prefill) try ref.prefillRows(a, shape.rows, shape.k) else try ref.decodeRows(a, shape.rows, shape.n, shape.k);
+-        self.f = try ref.build(a, meta, self.case.window, self.case.cache, self.case.f8mm, self.case.gated, fill, seed);
++        self.f = try ref.build(a, meta, self.case.window, self.case.cache, self.case.math, self.case.gated, fill, seed);
+         const f = &self.f;
+         self.allow = try a.alloc(f64, self.count());
+         self.pool = if (f.cache == .bf16)
+@@ -208,7 +212,7 @@ pub const Attn = struct {
+         const st = self.rig.s.handle;
+         switch (self.case.path) {
+             .prefill => {
+-                const served_fn = if (self.case.f8mm) k.prefill_f8mm else switch (self.case.cache) {
++                const served_fn = if (self.case.math == .f8mm) k.prefill_f8mm else switch (self.case.cache) {
+                     .bf16 => k.prefill,
+                     .fp8 => k.prefill8,
+                     .i8_wht => k.prefill_i8_wht,
+@@ -334,7 +338,7 @@ pub const KvWrite = struct {
+         _ = self.arena.reset(.retain_capacity);
+         const a = self.arena.allocator();
+         const meta = try ref.decodeRows(a, shape.rows, shape.n, shape.k);
+-        const f = try ref.build(a, meta, if (shape.k >= 4096) 2048 else 0, .bf16, false, false, .random, seed);
++        const f = try ref.build(a, meta, if (shape.k >= 4096) 2048 else 0, .bf16, .bf16, false, .random, seed);
+         var prng = std.Random.DefaultPrng.init(seed ^ 0x6b76);
+         const rng = prng.random();
+         const n = meta.len * mg.kv_width;
+diff --git a/zig/tests/hip/contract_mg_attn_ref.zig b/zig/tests/hip/contract_mg_attn_ref.zig
+index 61acdc5b12..ce95a2d489 100644
+--- a/zig/tests/hip/contract_mg_attn_ref.zig
++++ b/zig/tests/hip/contract_mg_attn_ref.zig
+@@ -14,16 +14,23 @@ const q_row = mg.q_width;
+ const nan = std.math.nan(f64);
+ const inf = std.math.inf(f64);
+ 
++/// The products a prefill runs: BF16, FP8 over the FP8 cache (f8mm) or INT8 over the WHT INT8 cache (i8mm).
++pub const Math = enum { bf16, f8mm, i8mm };
++
+ /// The softmax scale the rows run at: 1 / sqrt(128) in fp32.
+ pub const scale: f32 = 1.0 / @sqrt(@as(f32, d));
+ /// Stress inputs: q and k zero, so each visible key weighs one; every row sees all of its sequence's nonzero V.
+ const stress_v = 255;
+ 
+-/// Stress V `i` keys into the shared span: 255, 253, 251 (f8mm: 225, 195, 169) in turn, negated in turn, then 1.
+-fn stressV(i: usize, len: usize, f8mm: bool) f64 {
++/// Stress V `i` keys into the shared span: 255, 253, 251 (f8mm: 225, 195, 169; i8mm: 255), negated in turn, then 1.
++fn stressV(i: usize, len: usize, math: Math) f64 {
+     const n = (len - 1) / 6 * 6;
+     if (i >= n) return if (i == n) 1 else 0;
+-    const cycle: [3]f64 = if (f8mm) .{ 225, 195, 169 } else .{ stress_v, stress_v - 2, stress_v - 4 };
++    const cycle: [3]f64 = switch (math) {
++        .bf16 => .{ stress_v, stress_v - 2, stress_v - 4 },
++        .f8mm => .{ 225, 195, 169 },
++        .i8mm => @splat(stress_v), // uint8 P is exact where a tile's V scales are equal
++    };
+     return if (i < n / 2) cycle[i % 3] else -cycle[(i + 1) % 3];
+ }
+ 
+@@ -57,8 +64,8 @@ pub const Fixture = struct {
+     vbytes: []u8 = &.{},
+     kscale: []f32 = &.{},
+     vscale: []f32 = &.{},
+-    /// The f8mm prefill reads this cache with Q and P at e4m3.
+-    f8mm: bool = false,
++    /// f8mm reads the FP8 cache with Q and P at e4m3, i8mm the INT8 one with Q at int16 and P at uint8.
++    math: Math = .bf16,
+ 
+     /// Element e of key p's K (or V) for KV head h as the kernels read it: BF16, or byte x scale.
+     pub fn elem(f: *const Fixture, comptime which: enum { k, v }, s: usize, p: usize, h: usize, e: usize) f64 {
+@@ -142,12 +149,12 @@ fn odd(i: usize) f64 {
+ }
+ 
+ /// The pages, tables and values of `meta`'s sequences: masked keys hold non-finite values when fill is nonfinite.
+-pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Cache, f8mm: bool, gated: bool, fill: g.Fill, seed: u64) !Fixture {
++pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Cache, math: Math, gated: bool, fill: g.Fill, seed: u64) !Fixture {
+     var prng = std.Random.DefaultPrng.init(seed);
+     const rng = prng.random();
+     var nseq: usize = 0;
+     for (meta) |m| nseq = @max(nseq, @as(usize, @intCast(m.seq)) + 1);
+-    var f: Fixture = .{ .window = window, .cache = cache, .wrap = 0, .table_ld = 0, .count = 0, .fill = fill, .f8mm = f8mm, .meta = meta, .first = try a.alloc(u32, nseq), .held = try a.alloc(u32, nseq), .end = try a.alloc(u32, nseq), .k = try a.alloc([]u16, nseq), .v = try a.alloc([]u16, nseq), .q = &.{}, .gate = &.{}, .tables = &.{}, .kpool = &.{}, .vpool = &.{} };
++    var f: Fixture = .{ .window = window, .cache = cache, .wrap = 0, .table_ld = 0, .count = 0, .fill = fill, .math = math, .meta = meta, .first = try a.alloc(u32, nseq), .held = try a.alloc(u32, nseq), .end = try a.alloc(u32, nseq), .k = try a.alloc([]u16, nseq), .v = try a.alloc([]u16, nseq), .q = &.{}, .gate = &.{}, .tables = &.{}, .kpool = &.{}, .vpool = &.{} };
+     var span: u32 = 1;
+     @memset(f.end, 0);
+     for (meta) |m| {
+@@ -191,7 +198,7 @@ pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Ca
+                 if (fill == .stress) {
+                     f.k[s][j] = 0;
+                     const inside = p >= shared_lo and p < shared_hi;
+-                    f.v[s][j] = bits(if (inside) stressV(p - shared_lo, shared_hi - shared_lo, f8mm) else 0);
++                    f.v[s][j] = bits(if (inside) stressV(p - shared_lo, shared_hi - shared_lo, math) else 0);
+                     continue;
+                 }
+                 const masked = p >= f.end[s] or (p < lo and p >= lo / page * page);
+@@ -261,6 +268,16 @@ fn quantizeI8(x: []const f32, out: []u8) f32 {
+     return amax / 127.0;
+ }
+ 
++/// i8mm's Q row of one head: int16 at 127 * 256 / absmax, to nearest even by the kernel's own fp32 step; the step.
++fn quantizeQ(x: []const f32, out: []i16) f32 {
++    var amax: f32 = 0;
++    for (x) |v| amax = @max(amax, @abs(v));
++    const inv: f32 = if (amax > 0) 32512.0 / amax else 0;
++    const lift: f32 = 1.5 * 0x1p23;
++    for (x, out) |v, *b| b.* = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(@mulAdd(f32, v, inv, lift))))));
++    return amax / 32512.0;
++}
++
+ /// Each key's K and V as the 8-bit cache stores them; stress keys +-1 at scale |v| (f8mm: e4m3 factors); masked bad.
+ fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
+     const n = f.seqs();
+@@ -278,7 +295,7 @@ fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
+             for ([2][]u16{ f.k[s], f.v[s] }, [2][]u8{ f.k8[s], f.v8[s] }, [2][]f32{ f.ks[s], f.vs[s] }, 0..) |src, dst, sc, w| {
+                 const x = src[j * d ..][0..d];
+                 const out = dst[j * d ..][0..d];
+-                if (fill == .stress and f.f8mm) {
++                if (fill == .stress and f.math == .f8mm) {
+                     const v: f32 = @floatCast(c.fromBf16(x[0]));
+                     const pair: [2]f32 = switch (@as(u32, @intFromFloat(@abs(v)))) {
+                         225 => .{ 15, 15 },
+@@ -361,6 +378,16 @@ const Job = struct {
+         while (r < j.f.meta.len) : (r += j.jobs) j.row(r);
+     }
+ 
++    /// Each head's largest weight x V scale over the tile's visible keys from p (score index i): i8mm's P range.
++    fn tilePeaks(j: *const Job, s: usize, h: usize, p: usize, pos: usize, i: usize, m: *const [16]f64, out: *[16]f64) void {
++        const f = j.f;
++        out.* = @splat(0);
++        for (p..@min(pos, p / page * page + page - 1) + 1, i..) |key, at| {
++            const vs: f64 = f.vs[s][(key - f.first[s]) * mg.kv_heads + h];
++            for (out, m, 0..) |*x, top, hh| x.* = @max(x.*, @exp(j.scores[at * 16 + hh] - top) * vs);
++        }
++    }
++
+     fn row(j: *Job, r: usize) void {
+         const f = j.f;
+         const s: usize = @intCast(f.meta[r].seq);
+@@ -373,13 +400,19 @@ const Job = struct {
+             var qd: [16][d]f64 = undefined;
+             for (0..16) |hh| {
+                 const qh = q[(h * 16 + hh) * d ..][0..d];
+-                if (!f.f8mm) {
++                if (f.math == .bf16) {
+                     for (&qd[hh], qh) |*x, b| x.* = val(b);
+                     continue;
+                 }
+                 var row32: [d]f32 = undefined;
+                 var qb: [d]u8 = undefined;
+                 for (&row32, qh) |*x, b| x.* = @floatCast(val(b));
++                if (f.math == .i8mm) {
++                    var qi: [d]i16 = undefined;
++                    const qs: f64 = quantizeQ(&row32, &qi);
++                    for (&qd[hh], qi) |*x, b| x.* = @as(f64, @floatFromInt(b)) * qs;
++                    continue;
++                }
+                 const qs: f64 = fp8.quantize(&row32, &qb);
+                 for (&qd[hh], qb) |*x, b| x.* = fp8.decode(b) * qs;
+             }
+@@ -409,17 +442,21 @@ const Job = struct {
+             var ab: [16][d]f64 = @splat(@splat(0));
+             var pq: [16][d]f64 = @splat(@splat(0));
+             var inv_c: f64 = 1;
++            var tile_p: [16]f64 = @splat(0); // i8mm: the tile's largest weight x V scale, 255 steps of P
+             for (0..span) |i| {
+                 var v: [d]f64 = undefined;
+                 for (&v, 0..) |*x, e| x.* = f.elem(.v, s, lo + i, h, e);
+-                if (f.f8mm and (i == 0 or (lo + i) % page == 0)) inv_c = std.math.ldexp(@as(f64, 1), -f.lift(s, h, lo, pos, (lo + i) / page * page));
++                if (f.math == .f8mm and (i == 0 or (lo + i) % page == 0)) inv_c = std.math.ldexp(@as(f64, 1), -f.lift(s, h, lo, pos, (lo + i) / page * page));
++                if (f.math == .i8mm and (i == 0 or (lo + i) % page == 0)) j.tilePeaks(s, h, lo + i, pos, i, &m, &tile_p);
+                 for (0..16) |hh| {
+                     const w = @exp(j.scores[i * 16 + hh] - m[hh]);
+                     l[hh] += w;
+                     for (0..d) |e| {
+                         o[hh][e] += w * v[e];
+                         ab[hh][e] += w * @abs(v[e]);
+-                        if (f.f8mm) pq[hh][e] += @max(0x1p-4 * w * @abs(v[e]), 0x1p-10 * @abs(fp8.decode(f.v8[s][f.at(s, lo + i, h) + e])) * inv_c);
++                        if (f.math == .f8mm) pq[hh][e] += @max(0x1p-4 * w * @abs(v[e]), 0x1p-10 * @abs(fp8.decode(f.v8[s][f.at(s, lo + i, h) + e])) * inv_c);
++                        // half a step of P, and the fp32 score's error in it
++                        if (f.math == .i8mm) pq[hh][e] += 0x1.02p-9 * tile_p[hh] * @abs(@as(f64, @floatFromInt(@as(i8, @bitCast(f.v8[s][f.at(s, lo + i, h) + e])))));
+                     }
+                 }
+             }
+@@ -430,6 +467,9 @@ const Job = struct {
+                     var ab_sum: f64 = 0;
+                     for (0..d) |e| ab_sum += ab[hh][e];
+                     @memset(&ab[hh], ab_sum / @sqrt(@as(f64, d)));
++                    var pq_sum: f64 = 0;
++                    for (pq[hh]) |x| pq_sum += x;
++                    @memset(&pq[hh], pq_sum / @sqrt(@as(f64, d)));
+                 }
+                 const e_w = sc * gamma(24) * most[hh] + 0x1p-20 * (1 + top[hh]);
+                 for (0..d) |e| {
+@@ -437,7 +477,7 @@ const Job = struct {
+                     const sig = if (f.gate.len > 0) 1 / (1 + @exp(-val(f.gate[i]))) else 1;
+                     const want = o[hh][e] / l[hh] * sig;
+                     const mag = ab[hh][e] / l[hh] * sig;
+-                    const p_round = if (f.f8mm) pq[hh][e] / l[hh] * sig else mag * 0x1p-8;
++                    const p_round = if (f.math != .bf16) pq[hh][e] / l[hh] * sig else mag * 0x1p-8;
+                     const work = mag * (4 * e_w + gm) + @abs(want) * (gm + 0x1p-20) + p_round;
+                     j.want[i] = want;
+                     j.mag[i] = mag;
+@@ -487,7 +527,7 @@ fn stressSum(f: *const Fixture, r: usize, acc: c.Accum, order: g.Order, a: std.m
+     const lo: usize = mg.rowLo(@intCast(pos), f.window);
+     const terms = try a.alloc(f64, pos - lo + 1);
+     defer a.free(terms);
+-    for (terms, lo..) |*t, p| t.* = if (f.f8mm) f.liftedV(s, p, 0, 0, lo, pos) else f.elem(.v, s, p, 0, 0);
++    for (terms, lo..) |*t, p| t.* = if (f.math == .f8mm) f.liftedV(s, p, 0, 0, lo, pos) else f.elem(.v, s, p, 0, 0);
+     return core.contract.rows.sumIn(acc, order, terms);
+ }
+ 

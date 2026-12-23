@@ -1,0 +1,59 @@
+From e7f47ddc424e70b39f762f632e1be7fb59f543e1 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:19:08 +0700
+Subject: [PATCH 002/146] muse_glimmer: serve CUDA muse_glimmer from the paged
+ NVFP4/BF16 family
+
+The CUDA registry entry for muse_glimmer and muse_glimmer_text now opens
+the cuda_q family (BF16 and ModelOpt NVFP4, paged KV, host prompt cache,
+DFlash-2), replacing the BF16/FP16-only cuda_* entry, which cannot load
+ModelOpt checkpoints. The cuda_* family keeps its build and host tests.
+The family's snapshots join the CUDA host prompt cache row.
+---
+ zig/src/core/profile.zig         | 2 +-
+ zig/src/native/cuda_families.zig | 6 +++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/core/profile.zig b/zig/src/core/profile.zig
+index da2d100f66..ab8fe58b46 100644
+--- a/zig/src/core/profile.zig
++++ b/zig/src/core/profile.zig
+@@ -210,7 +210,7 @@ const qwen4_scopes: []const Scope = &.{ .{ .backend = "cuda", .families = qwen4_
+ /// GLM-5.3-Flash and full GLM-5.3 on the one GLM CUDA engine.
+ const glm: []const []const u8 = &.{ "glm5_next", "glm_moe_dsa" };
+ /// The CUDA families whose host prompt cache the generic CUDA host builds (cuda_keep_others_test.zig checks the list).
+-pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "hy_v4_flash", "ricursive", "inkling2_loop", "lfm3", "ernie5_5_moe", "nanbeige" };
++pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "muse_glimmer", "hy_v4_flash", "ricursive", "inkling2_loop", "lfm3", "ernie5_5_moe", "nanbeige" };
+ 
+ pub const entries = [_]Entry{
+     .{ .id = .TF_CUDA_ROUND_TRACE, .families = &.{"qwen3_5"}, .class = .debug, .syntax = .one, .report_values = &.{"1"}, .effect = "Record complete CUDA round attribution in an instrumentation build", .evidence = "Default compiled out; device measurement pending" },
+diff --git a/zig/src/native/cuda_families.zig b/zig/src/native/cuda_families.zig
+index 55a0664bd7..c772d7bae9 100644
+--- a/zig/src/native/cuda_families.zig
++++ b/zig/src/native/cuda_families.zig
+@@ -13,7 +13,7 @@ const spark25 = @import("spark25");
+ const dory = @import("dory");
+ const qwen3 = @import("qwen3_cuda");
+ const inkling2 = @import("inkling2");
+-const muse_glimmer = @import("muse_glimmer_cuda");
++const muse_glimmer = @import("muse_glimmer_q");
+ 
+ /// CUDA families provide metadata, open their lane backend and explain their refusals.
+ pub const registry = .{ nemotron.native, nemotron.omni, nemotron.transcribe, glm.native, glm.native_dsa, minimax.native, qwen35.native, qwen35.native_moe, qwen35.native_loop, flashnext.native, kolibri1.native, gemma4.native, gemma4.native31, spark25.native, dory.native, @import("dots_mocr_cuda").native, @import("nanbeige43_cuda").native, @import("muse_spark").native, @import("hy4_flash_fp8").native, @import("ernie5_5_cuda").native, @import("ricursive_cuda").tp2.native, @import("ricursive_cuda").native, @import("lfm3_cuda").native, @import("lfm2_moe_cuda").native, inkling2.native, muse_glimmer.native };
+@@ -167,14 +167,14 @@ test "CUDA aliases: Qwen4 EXLR8 format joins the native release owner and retain
+     return error.MissingQwen4Family;
+ }
+ 
+-test "CUDA capabilities: muse_glimmer and muse_glimmer_text advertise verbatim bf16 and fp16" {
++test "CUDA capabilities: muse_glimmer and muse_glimmer_text advertise bf16 and ModelOpt NVFP4" {
+     for ([_][]const u8{ "muse_glimmer", "muse_glimmer_text" }) |mt| {
+         const f = for (families) |f| {
+             if (std.mem.eql(u8, f.model_type, mt)) break f;
+         } else return error.MissingMuseGlimmerFamily;
+         try std.testing.expectEqual(@as(usize, 2), f.formats.len);
+         try std.testing.expectEqualStrings("bf16", f.formats[0]);
+-        try std.testing.expectEqualStrings("fp16", f.formats[1]);
++        try std.testing.expectEqualStrings("modelopt-nvfp4", f.formats[1]);
+     }
+ }
+ 

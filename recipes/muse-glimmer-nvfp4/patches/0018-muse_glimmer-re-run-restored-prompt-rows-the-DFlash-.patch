@@ -1,0 +1,33 @@
+From f0a7f56f6f4c94d366fffdfa39ec2ebb577851fb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 01:51:29 +0700
+Subject: [PATCH 018/146] muse_glimmer: re-run restored prompt rows the
+ DFlash-2 drafter reads
+
+A prompt-cache restore started the target pass at the restore point, so the
+drafter never absorbed taps for the cached prefix and drafted without it.
+Restart the pass at the drafter reach (window plus one block) and mark the
+stream rebuilt so the drafted wrapper absorbs those rows.
+---
+ zig/src/families/muse_glimmer/cuda_q/backend.zig | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/backend.zig b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+index e64af2c086..95eb38dbc4 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/backend.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+@@ -332,6 +332,14 @@ pub const Backend = struct {
+             return 0;
+         };
+         s.cached = k.at;
++        // The drafter keeps no taps in the prompt cache: re-run the restored rows it reads (window plus a block).
++        if (s.drafts) {
++            const from = (len - 1) -| (c.sliding_window + 16);
++            if (from < k.at) {
++                s.rebuilt = @intCast(from);
++                return from;
++            }
++        }
+         return k.at;
+     }
+ 

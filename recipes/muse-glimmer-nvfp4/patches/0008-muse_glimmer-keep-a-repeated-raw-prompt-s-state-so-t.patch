@@ -1,0 +1,73 @@
+From 83876337456b1625c2209456db08278f853aa7a3 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:18:44 +0700
+Subject: [PATCH 008/146] muse_glimmer: keep a repeated raw prompt's state so
+ the next send resumes
+
+Raw completions keep a state only through the repeat log, which a family
+turns on with snap_repeat_min; muse_glimmer cuts at any row (as Flash
+Next), so it now keeps the second send's state one row from the end and
+the third resumes there with the same tokens.
+---
+ zig/build/disk_identity_host.zig              |  3 +++
+ .../families/muse_glimmer/cuda_q/native.zig   |  2 ++
+ zig/src/native/cuda_snaps_test.zig            | 19 +++++++++++++++++++
+ 3 files changed, 24 insertions(+)
+
+diff --git a/zig/build/disk_identity_host.zig b/zig/build/disk_identity_host.zig
+index 2e29460b46..bb1e3ae295 100644
+--- a/zig/build/disk_identity_host.zig
++++ b/zig/build/disk_identity_host.zig
+@@ -8,6 +8,9 @@ pub fn steps(b: *std.Build, native: *std.Build.Module, all: *std.Build.Step, hos
+     const kept = b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"CUDA kept:"} }));
+     b.step("test-cuda-kept-host", "The shared kept image over host memory, stale keys through the real store").dependOn(&kept.step);
+     all.dependOn(&kept.step);
++    const repeat = b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"snap repeat:"} }));
++    b.step("test-snap-repeat-host", "CUDA prompt-cache rules: a family's snap_repeat_min keeps a repeated raw prompt").dependOn(&repeat.step);
++    all.dependOn(&repeat.step);
+     const identity = b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"disk identity:"} }));
+     b.step("test-disk-identity-host", "Actual CUDA identity, resolved profile values and stale disk misses").dependOn(&identity.step);
+     all.dependOn(&identity.step);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/native.zig b/zig/src/families/muse_glimmer/cuda_q/native.zig
+index 4c6839115c..69809c065c 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/native.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/native.zig
+@@ -19,6 +19,8 @@ pub const default_context: i64 = 32768;
+ pub const max_segments: u32 = 1;
+ pub const prompt_rows: u32 = be.prompt_rows;
+ pub const snap_lookahead: u32 = 0;
++/// A raw prompt sent again keeps its state near the end, so a third send resumes (any-row cuts, as Flash Next).
++pub const snap_repeat_min: u32 = 16;
+ pub const window_rows: u32 = be.max_window;
+ pub const explains_open = true;
+ pub const takes_drafter = true;
+diff --git a/zig/src/native/cuda_snaps_test.zig b/zig/src/native/cuda_snaps_test.zig
+index f9fdb1cf07..e4fb0ce014 100644
+--- a/zig/src/native/cuda_snaps_test.zig
++++ b/zig/src/native/cuda_snaps_test.zig
+@@ -108,6 +108,25 @@ test "snap fork: Flash Next opts in so prompts parting mid-message resume at par
+     try std.testing.expectEqualSlices(u32, &.{ 299, 1299, 1600, 1600, 1600 }, resumed.kept);
+ }
+ 
++test "snap repeat: a Muse Glimmer raw prompt kept on its first repeat resumes on the next, one row from its end" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const F = @import("muse_glimmer_q").native;
++    var store = api.prompt_cache.Store.init(std.testing.allocator, .{ .ptr = &Held.one, .vtable = &Held.vtable }, storeRules(F, 1, F.prompt_rows), 1 << 30);
++    defer store.deinit();
++    const prompt = try a.alloc(u32, 250);
++    for (prompt, 0..) |*t, j| t.* = @intCast(j + 1);
++    var from: [3]u32 = undefined;
++    for (&from) |*f| {
++        const p = try store.begin(a, prompt, 0, &.{}, &.{}, null, &.{});
++        for (p.marks) |m| try std.testing.expect(store.keep(prompt, m, null, &.{}, &.{}));
++        store.repeat_log.note(store.gpa, store.rules.repeat_min, prompt);
++        f.* = p.from;
++    }
++    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 249 }, &from);
++}
++
+ test "CUDA warm rules: a warm end stays usable only where a family declares it, and its own wait comes through" {
+     const Both = struct {
+         pub const warm_quiet: u64 = 7;

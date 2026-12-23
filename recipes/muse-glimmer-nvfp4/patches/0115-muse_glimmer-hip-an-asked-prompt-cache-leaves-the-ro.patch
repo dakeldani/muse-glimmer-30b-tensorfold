@@ -1,0 +1,121 @@
+From 8c1bb32b450e6ac5d7a9d5cdd1b4c11a3fe788c1 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:25:16 +0700
+Subject: [PATCH 115/146] muse_glimmer hip: an asked prompt cache leaves the
+ room once; the pages grow into what the drafter measurably left
+
+---
+ zig/src/families/muse_glimmer/hip/engine.zig | 22 ++++++++++++-
+ zig/src/families/muse_glimmer/hip/kv.zig     | 34 ++++++++++++++++++++
+ zig/src/families/muse_glimmer/hip/native.zig |  2 ++
+ 3 files changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index c1438ad8b7..396d7589db 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -22,6 +22,8 @@ pub const round_rows = 256;
+ pub const default_chunk: usize = 4096;
+ /// Device bytes kept free past the planned buffers.
+ const reserve: usize = 768 << 20;
++/// What `grow` leaves free past the reserve: a full load's transients (prefill, drafts, images) still leave this much.
++const floor: usize = 256 << 20;
+ 
+ /// Rows of one stream in a forward: its page table row, its tokens and the position of the first.
+ pub const Segment = struct {
+@@ -146,7 +148,8 @@ pub const Engine = struct {
+         const left = room - plan.fixedBytes(o.window, fit, chunk, o.stream_spare);
+         const least = plan.minPages(chunk) * kv.fullPageBytes();
+         const cache = asked orelse @min(default_cache, left - least);
+-        const pages = @min((left - cache) / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
++        // an asked cache has already left `room`; the default one comes out of what the streams leave
++        const pages = @min((left - if (asked == null) cache else 0) / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
+         e.chunk = chunk;
+         e.window = o.window;
+         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
+@@ -160,6 +163,23 @@ pub const Engine = struct {
+         e.sized = true;
+     }
+ 
++    /// Once all else has loaded: the free bytes past `keep`, the reserve and the floor become more pages.
++    pub fn grow(e: *Engine, keep: usize) !usize {
++        const free = (try e.ctx.memInfo()).free;
++        const fit = e.kv.plan.streams;
++        const most = @min(fit * kv.pagesFor(e.window), plan.max_pages);
++        const extra = (free -| reserve -| floor -| keep -| e.cache_bytes) / kv.fullPageBytes();
++        const pages = @min(e.kv.plan.pages + extra, most);
++        if (pages <= e.kv.plan.pages) return 0;
++        const had = e.kv.plan.pages;
++        try e.stream.synchronize();
++        try e.kv.grow(e.gpa, &e.driver, @intCast(pages));
++        // captured graphs hold the old pages' addresses
++        e.graphs.deinit();
++        e.graphs = Graphs.init(e.gpa);
++        return pages - had;
++    }
++
+     pub fn deinit(e: *Engine) void {
+         e.ctx.makeCurrent() catch {};
+         e.stream.synchronize() catch {};
+diff --git a/zig/src/families/muse_glimmer/hip/kv.zig b/zig/src/families/muse_glimmer/hip/kv.zig
+index 93d05fc3ff..fb00ceb6c6 100644
+--- a/zig/src/families/muse_glimmer/hip/kv.zig
++++ b/zig/src/families/muse_glimmer/hip/kv.zig
+@@ -254,6 +254,36 @@ pub const Kv = struct {
+         try kv.book.coverRun(l, n, 1, .{ .ctx = &row, .write = Row.write });
+     }
+ 
++    /// The pool remade at `count` global pages (before any lease): its layers' buffers and book; else as it was.
++    pub fn grow(kv: *Kv, a: std.mem.Allocator, r: *const hip.Runtime, count: u32) !void {
++        for (kv.leases) |l| if (l.ids.items.len != 0 or l.promised != 0) return error.SlotLeased;
++        if (count <= kv.plan.pages) return;
++        var p = kv.plan;
++        p.pages = count;
++        var book = try kv_pool.Pool.init(a, count, fullPageBytes());
++        errdefer book.deinit();
++        for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full) b.free();
++        allocFull(kv, r, p) catch |err| {
++            allocFull(kv, r, kv.plan) catch @panic("muse_glimmer hip: the global pages freed for growing cannot be had back");
++            return err;
++        };
++        kv.book.deinit();
++        kv.book = book;
++        kv.plan = p;
++    }
++
++    fn allocFull(kv: *Kv, r: *const hip.Runtime, p: Plan) !void {
++        var made: usize = 0;
++        errdefer for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full and made > 0) {
++            b.free();
++            made -= 1;
++        };
++        for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full) {
++            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(.full)) * page_bytes);
++            made += 1;
++        };
++    }
++
+     /// `slot`'s global pages go back to the pool.
+     pub fn close(kv: *Kv, slot: usize) void {
+         kv.book.finish(&kv.leases[slot]);
+@@ -381,3 +411,7 @@ test "muse_glimmer hip kv: a lease covers its positions' pages and gives them ba
+     try std.testing.expectEqual(@as(usize, 0), kv.covered(0));
+     try std.testing.expect(kv.fits(100 * 64));
+ }
++
++test "muse_glimmer hip kv: growing the pool compiles for the device" {
++    _ = &Kv.grow;
++}
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 8b764fbff8..50fc87fc6f 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -106,6 +106,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+     errdefer if (d) |x| x.deinit();
+     if (d) |x| try x.reserve(e.streams());
+     if (d) |x| try x.timeHolds();
++    // the drafter's estimate sized the pages; what it measurably left beside the images' rows and the cache grows them
++    _ = e.grow(image_rows) catch |err| std.log.warn("muse_glimmer hip: the global pages stay as sized ({s})", .{@errorName(err)});
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+     own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };

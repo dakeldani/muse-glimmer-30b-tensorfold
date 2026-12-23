@@ -1,0 +1,51 @@
+From 5e574f68cce382676c411e7030b66122c631cc52 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:48:17 +0700
+Subject: [PATCH 128/146] cuda muse_glimmer: two-term W4A4 lm_head and >128-row
+ decode amax FFN
+
+---
+ zig/src/families/muse_glimmer/cuda_q/forward.zig | 10 +++++++---
+ zig/src/families/muse_glimmer/cuda_q/kernels.zig |  2 +-
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index 68cd58f910..3d382627b4 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -491,8 +491,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+         const w4a4 = if (mlp4) mlpW4a4(l) else null;
+         if (two) |gu| {
+-            // prompt rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down; decode: 1-row tiles
+-            if (prompt and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
++            // prompt or >128 verify rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down
++            if ((prompt or rows > 128) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
+                 try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                 try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+             } else {
+@@ -541,6 +541,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         }
+         hx = x.r;
+     }
+-    try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
++    if (k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
++        try k.w4a4.?.rows2(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, x.logits, heads);
++    } else {
++        try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
++    }
+     try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
+ }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 725987f767..80d403ba93 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -463,7 +463,7 @@ pub const W4a4 = struct {
+         a.add(y);
+         for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+         a.add(row_amax);
+-        try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
++        try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, rows <= 256);
+     }
+ 
+     /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.

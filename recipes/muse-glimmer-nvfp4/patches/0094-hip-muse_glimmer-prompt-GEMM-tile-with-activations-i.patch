@@ -1,0 +1,422 @@
+From 183c11795f481eb49b94fddfae4044a3849c42d4 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:45:18 +0700
+Subject: [PATCH 094/146] hip(muse_glimmer): prompt GEMM tile with activations
+ in registers
+
+Activations go global -> registers in WMMA operand order, as in the
+hipBLASLt gfx1201 winners for these shapes; only the dequantised weight tile
+is staged in LDS. 8 waves of 32 rows x 128 columns, K steps of 64, 36 KB LDS,
+256-thread blocks. Output bytes keep the same K order per output. The ABI is
+unchanged; the launch binding moves to 256 threads and one K step.
+
+Receipts add the same-session comparison with the previous tile, the measured
+52-layer sequences and the W4A8 INT8 probe.
+---
+ .../muse-glimmer-r9700-prefill/README.md      |  63 +++++++---
+ .../hip/muse_glimmer/nvfp4_prefill.hpp        | 108 ++++++++++--------
+ zig/src/core/contract/hip_gfx942_records.zig  |   8 +-
+ .../core/contract/hip_records_mg_prefill.zig  |  10 +-
+ zig/src/hip/launches/mg_prefill.zig           |  12 +-
+ zig/tests/hip/contract_mg_prefill.zig         |   2 +-
+ 6 files changed, 119 insertions(+), 84 deletions(-)
+
+diff --git a/docs/receipts/muse-glimmer-r9700-prefill/README.md b/docs/receipts/muse-glimmer-r9700-prefill/README.md
+index b4baf75ed7..4706a6e56b 100644
+--- a/docs/receipts/muse-glimmer-r9700-prefill/README.md
++++ b/docs/receipts/muse-glimmer-r9700-prefill/README.md
+@@ -23,40 +23,45 @@ exclude attention, norms and the router.
+ 0 rows outside the float64 bound for every shape at M = 512, 1000, 2048, 4096,
+ native and records layouts.
+ 
+-Cold TF at M = 4096, native layout (same session):
++The tile follows hipBLASLt's gfx1201 winners for these shapes (`MT96x128x64` and
++`MT128x256x32`, both with activations read straight into registers, `DTVB1`): 8 waves
++own 32 rows x 128 columns each, activations go global -> registers in WMMA operand
++order, and only the dequantised weight tile is staged in LDS (K steps of 64).
+ 
+-| shape | TF | % of 162 |
+-|---|---|---|
+-| q/k/v/gate 8704 x 6656 | 112.1 | 69 |
+-| o 6656 x 4096 | 104.9 | 65 |
+-| gate/up 2 x 19968 x 6656 + SwiGLU | 119.0 | 73 |
+-| down 6656 x 19968 | 116.9 | 72 |
++Cold TF, native layout. The current tile and the previous LDS-staged tile (16 waves,
++both operands in LDS, K steps of 32) were run in the same session, as A B B A:
+ 
+-Records layout, same session: 108.5 / 102.1 / 116.0 / 112.8 TF (2.5-3.5% slower).
++| M | q/k/v/gate | o | gate/up + SwiGLU | down | layer |
++|---|---|---|---|---|---|
++| 2048 | 114.2 (108.0) | 115.1 (109.6) | 120.3 (113.8) | 122.5 (112.3) | 16.54 ms (17.64) |
++| 4096 | 121.2 (110.8) | 110.7 (106.5) | 126.0 (117.7) | 125.0 (115.8) | 31.94 ms (34.29) |
++| 8192 | 123.0 (114.4) | 117.0 (110.1) | 125.0 (115.2) | 129.7 (119.6) | 63.18 ms (68.38) |
++
++Previous tile in parentheses. The sustained BF16 roof is 162 TF; this kernel holds
++about 2.43 GHz at the 300 W cap, where that roof scales to about 146 TF. Gate/up
++held 118.3 TF over a 40 s run at 298-309 W.
+ 
+ Reference point: hipBLASLt on dense BF16 copies of the same shapes, random data,
+-best of 16 algorithms: 132-139 TF.
++best of 16 algorithms, M = 4096: 137.9 / 131.0 / 136.5 / 134.2 TF.
+ 
+ ## 52-layer prefill-linear sequence (measured)
+ 
+ Every layer runs q/k/v/gate -> o -> gate/up+SwiGLU -> down on chained activation
+ buffers in passes of 8192 rows; layer L uses weight set L % 8. 50.33 GFLOP/row.
+-Median of 3 runs:
++Medians, same session as A B B A (previous tile in parentheses):
+ 
+ | rows | native | records |
+ |---|---|---|
+-| 8192 | 3617 ms (114.0 TF, 2265 rows/s) | 3663 ms (112.6 TF) |
+-| 32768 | 14733 ms (111.9 TF, 2224 rows/s) | 14991 ms (110.0 TF) |
++| 8192 | 3388 ms, 121.6 TF (3681 ms) | 3470 ms, 118.8 TF (3700 ms) |
++| 32768 | 13606 ms, 121.2 TF (14764 ms) | |
+ 
+-The 32K run is about 45 s of continuous load: the board sat at 290-317 W with
+-the shader clock at 2.38-2.52 GHz throughout. The projection from the M = 4096
+-microbench (2 x 52 x 33.97 ms = 3533 ms for 8K) is within 2.4% of the measured
+-8K sequence.
++One 32K run of the current tile took 15468 ms. It did not recur across four
++further runs in the same session (13521-13694 ms).
+ 
+ ## Fast arm (FP8, opt-in, lossy, needs the KL gate)
+ 
+ Folds e2m1 x E4M3 into one e4m3 per weight with a per-column power-of-two `c`,
+-activations quantised per row (amax / 448). Cold: 134-172 TF across shapes and M.
++activations quantised per row (amax / 448). Cold at M = 4096: 141-162 TF.
+ Relative MSE against the exact arm on real layers 0/26/51 at M = 1024:
+ q/k/v/gate 1.0e-3, o 0.9e-3, gate/up+SwiGLU 2.0e-3, down 0.8-1.1e-3, chained
+ FFN 2.4-3.1e-3. Not qualified; it must pass a KL gate before any default use.
+@@ -65,3 +70,27 @@ On gfx1201 VALU work does not overlap WMMA, so an exact W4A8 path that applies
+ per-16-K scales to the accumulator runs at about the BF16 rate (158 TF register
+ bound against 284 TF chained FP8). That is why the fast arm folds scales into
+ the weights instead.
++
++## W4A8 INT8 probe (not built)
++
++Weights exact as int8 (2 x e2m1) with their E4M3 group scale; activations int8
++per row per G-K group (round to nearest even, scale amax / 127). One IU8 WMMA
++covers one 16-K group, so each group's i32 sums need a convert and a scaled
++add on the fp32 accumulator.
++
++Relative MSE against the exact arm, real layers 0/26/51, M = 256, three
++synthetic activation shapes (1/64 outliers x8, 16 hot channels x40, Student t3):
++
++| group | q/k/v/gate slice | down (exact SwiGLU input) |
++|---|---|---|
++| 16 K | 4.2e-5 - 6.9e-5 | 2.9e-5 - 4.9e-5 |
++| 32 K | 7.1e-5 - 1.4e-4 | 4.6e-5 - 8.3e-5 |
++| 64 K | 1.2e-4 - 2.6e-4 | 7.0e-5 - 1.3e-4 |
++| row | 1.3e-3 - 8.2e-3 | 6.1e-4 - 1.7e-3 |
++
++Register-only bound, 4 x 4 WMMA tile, same session: BF16 chained 161-163 TF;
++IU8 with a column-scale fma per group 104-105 TF; IU8 with row and column scales
++per group 77-78 TF. VALU does not overlap WMMA on gfx1201, so the per-group
++epilogue costs more than the doubled IU8 rate gains. 16-K groups meet a 1e-4
++error bar, but the best case is slower than the exact arm, so the path was not
++built.
+diff --git a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+index d4c61126a9..7159f739dd 100644
+--- a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
++++ b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+@@ -41,13 +41,13 @@ struct Args {
+ };
+ static_assert(sizeof(Seg) == 48 && sizeof(Args) == 240, "launches/mg_prefill.zig mirrors this ABI");
+ 
+-// 256 x 128 outputs a block, 16 waves of 64 x 32, K steps of 64 staged bytes (32 BF16 or 64 FP8) double-buffered in
+-// LDS, global reads two steps ahead. Rows of a staged step are padded 64 -> 80 bytes.
+-constexpr int BM = 256, BN = 128, RB = 64, RS = RB + 16;
+-constexpr int WM = 4, WN = 4, THREADS = 32 * WM * WN, PGR = 2;
+-constexpr int TM = BM / WM / 16, TN = BN / WN / 16;
+-constexpr int ACH = BM * 4 / THREADS;  // 16-byte activation chunks a thread a step
+-constexpr int BAND = 4;                // row blocks a band of the launch order walks the column blocks with
++// 256 x 128 outputs a block of 8 waves, each 32 rows x all 128 columns. Weights: K steps of 64 (128 staged bytes BF16,
++// 64 FP8), dequantised once a block into double-buffered LDS rows padded by 16 bytes, global reads two steps ahead.
++// Activations go global -> registers in WMMA operand order, each K slice re-read for the next step once consumed.
++constexpr int BM = 256, BN = 128, NW = 8, THREADS = 32 * NW, PGR = 2;
++constexpr int TM = BM / NW / 16, TN = BN / 16;
++constexpr int RSMAX = 128 + 16;  // the widest staged row
++constexpr int BAND = 4;          // row blocks a band of the launch order walks the column blocks with
+ 
+ __device__ __forceinline__ float e4m3f(uint32_t b) { return __builtin_amdgcn_cvt_f32_fp8(b, 0); }
+ 
+@@ -121,22 +121,34 @@ __device__ __forceinline__ void band(int& bx, int& by) {
+     bx = in_band / height;
+ }
+ 
++template <bool F8>
++struct Operand {
++    using type = u32x4;
++};
++template <>
++struct Operand<true> {
++    using type = i32x2;
++};
++
+ // PAIR: seg[0] gate and seg[1] up of BN / 2 features a block, out = bf16(bf16(silu(g)) * u) with g and u the bf16
+ // products (ops/elementwise.hpp's tf_silu_mul on bf16 operands). F8: the FP8 arm.
+ template <bool PAIR, bool F8, bool REC, class Fault>
+-__device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS], uint8_t (*ws)[BN * RS]) {
++__device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*ws)[BN * RSMAX]) {
+     constexpr int E = F8 ? 1 : 2;           // operand bytes
++    constexpr int RB = F8 ? 64 : 128;       // staged bytes a row a step
++    constexpr int RS = RB + 16;             // a staged row's LDS stride
+     constexpr int KS = RB / E;              // K a step
+     constexpr int WPC = KS / 8;             // code words a column a step
+     constexpr int BU = BN * WPC / THREADS;  // code words a thread a step
+     constexpr int KK = 16 * E;              // bytes of a WMMA's K
+-    static_assert(ACH >= 1 && BU >= 1, "staging divides the block");
++    constexpr int NK = RB / KK;             // WMMA K slices a step
++    using XV = typename Operand<F8>::type;  // a lane's operand of one WMMA
++    static_assert(BU >= 1 && TM >= 1, "staging divides the block");
+     int bx, by;
+     band(bx, by);
+     const int m0 = by * BM, n0 = bx * BN;
+     const int tid = threadIdx.x, lane = tid & 31;
+     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+-    const int wr = wave / WN, wc = wave % WN;
+     const int K = a.k;
+ 
+     // constant-index selection keeps the descriptors out of scratch
+@@ -173,18 +185,23 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS],
+         }
+         cfold[q] = F8 ? 1.0f / p->c[col] : 1.0f;
+     }
+-    const u32x4* xsrc[ACH];
++    // gfx12 wave32 operands: A lane l holds row l%16 at k 8(l/16)..+8 (FP8: 8 bytes, BF16: 16), B column l%16 alike;
++    // D lane l element e is row 8(l/16) + e, column l%16.
++    const uint8_t* xrow[TM];
+ #pragma unroll
+-    for (int q = 0; q < ACH; ++q) {
+-        const int p = tid + q * THREADS;
+-        const int r = m0 + (p >> 2);
+-        xsrc[q] = reinterpret_cast<const u32x4*>(a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * a.ldx * E) + (p & 3);
++    for (int i = 0; i < TM; ++i) {
++        const int r = m0 + wave * (BM / NW) + 16 * i + (lane & 15);
++        xrow[i] = a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * a.ldx * E + (KK / 2) * (lane >> 4);
+     }
+-    u32x4 rx[PGR][ACH];
++    XV rx[TM][NK];
+     unsigned rw[PGR][BU], rs[PGR][BU];
+-    auto fetch = [&](int s, int sl) {
++    auto xfetch = [&](int s) {
+ #pragma unroll
+-        for (int q = 0; q < ACH; ++q) rx[sl][q] = xsrc[q][s * 4];
++        for (int i = 0; i < TM; ++i)
++#pragma unroll
++            for (int kk = 0; kk < NK; ++kk) rx[i][kk] = *reinterpret_cast<const XV*>(xrow[i] + s * RB + kk * KK);
++    };
++    auto wfetch = [&](int s, int sl) {
+ #pragma unroll
+         for (int q = 0; q < BU; ++q) {
+             if constexpr (REC) {
+@@ -199,11 +216,6 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS],
+         }
+     };
+     auto stash = [&](int buf, int sl) {
+-#pragma unroll
+-        for (int q = 0; q < ACH; ++q) {
+-            const int p = tid + q * THREADS;
+-            *reinterpret_cast<u32x4*>(&xs[buf][(p >> 2) * RS + 16 * (p & 3)]) = rx[sl][q];
+-        }
+ #pragma unroll
+         for (int q = 0; q < BU; ++q) {
+             const int u = tid + q * THREADS, c = u / WPC, w = u % WPC;
+@@ -219,19 +231,14 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS],
+ #pragma unroll
+         for (int j = 0; j < TN; ++j) acc[i][j] = f32x8{};
+     const int steps = Fault::full_tail ? K / KS : K / KS - 1;
+-    const int arow = wr * (BM / WM) + (lane & 15);
+     const int koff = (KK / 2) * (lane >> 4);
+     int brow[TN];
+ #pragma unroll
+-    for (int j = 0; j < TN; ++j) {
+-        if constexpr (PAIR) brow[j] = (j < TN / 2 ? 0 : BN / 2) + wc * (BN / WN / 2) + 16 * (j % (TN / 2)) + (lane & 15);
+-        else brow[j] = wc * (BN / WN) + 16 * j + (lane & 15);
+-    }
+-    // gfx12 wave32 operands: A lane l holds row l%16 at k 8(l/16)..+8 (FP8: 8 bytes, BF16: 16), B column l%16 alike;
+-    // D lane l element e is row 8(l/16) + e, column l%16.
++    for (int j = 0; j < TN; ++j) brow[j] = (16 * j + (lane & 15)) * RS + koff;
+ #pragma unroll
+     for (int d = 0; d < PGR; ++d)
+-        if (d < steps) fetch(d, d);
++        if (d < steps) wfetch(d, d);
++    xfetch(0);
+     stash(0, 0);
+     lds_sync<Fault>();
+     for (int s0 = 0; s0 < steps; s0 += PGR) {
+@@ -240,29 +247,31 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS],
+             const int s = s0 + d;
+             if (s >= steps) break;
+             const int buf = s & 1;
+-            if (s + PGR < steps) fetch(s + PGR, d);
++            if (s + PGR < steps) wfetch(s + PGR, d);
+ #pragma unroll
+-            for (int kk = 0; kk < RB; kk += KK) {
++            for (int kk = 0; kk < NK; ++kk) {
+                 if constexpr (F8) {
+-                    i32x2 av[TM], bv[TN];
++                    i32x2 bv[TN];
+ #pragma unroll
+-                    for (int i = 0; i < TM; ++i) av[i] = *reinterpret_cast<const i32x2*>(&xs[buf][(arow + 16 * i) * RS + kk + koff]);
+-#pragma unroll
+-                    for (int j = 0; j < TN; ++j) bv[j] = *reinterpret_cast<const i32x2*>(&ws[buf][brow[j] * RS + kk + koff]);
++                    for (int j = 0; j < TN; ++j) bv[j] = *reinterpret_cast<const i32x2*>(&ws[buf][brow[j] + kk * KK]);
+ #pragma unroll
+                     for (int i = 0; i < TM; ++i)
+ #pragma unroll
+-                        for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(av[i], bv[j], acc[i][j]);
++                        for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[i][kk], bv[j], acc[i][j]);
+                 } else {
+-                    bf16x8 av[TM], bv[TN];
++                    bf16x8 bv[TN];
+ #pragma unroll
+-                    for (int i = 0; i < TM; ++i) av[i] = *reinterpret_cast<const bf16x8*>(&xs[buf][(arow + 16 * i) * RS + kk + koff]);
++                    for (int j = 0; j < TN; ++j) bv[j] = *reinterpret_cast<const bf16x8*>(&ws[buf][brow[j] + kk * KK]);
+ #pragma unroll
+-                    for (int j = 0; j < TN; ++j) bv[j] = *reinterpret_cast<const bf16x8*>(&ws[buf][brow[j] * RS + kk + koff]);
++                    for (int i = 0; i < TM; ++i) {
++                        const bf16x8 av = __builtin_bit_cast(bf16x8, rx[i][kk]);
+ #pragma unroll
+-                    for (int i = 0; i < TM; ++i)
++                        for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[j], acc[i][j]);
++                    }
++                }
++                if (s + 1 < steps) {
+ #pragma unroll
+-                        for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av[i], bv[j], acc[i][j]);
++                    for (int i = 0; i < TM; ++i) rx[i][kk] = *reinterpret_cast<const XV*>(xrow[i] + (s + 1) * RB + kk * KK);
+                 }
+             }
+             if constexpr (!Fault::fp32_sums) {
+@@ -277,12 +286,12 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS],
+             lds_sync<Fault>();
+         }
+     }
+-    const int rbase = m0 + wr * (BM / WM) + 8 * (lane >> 4);
++    const int rbase = m0 + wave * (BM / NW) + 8 * (lane >> 4);
+     if constexpr (PAIR) {
+         uint16_t* y = static_cast<uint16_t*>(a.seg[0].y);
+ #pragma unroll
+         for (int j = 0; j < TN / 2; ++j) {
+-            const int f = n0 / 2 + wc * (BN / WN / 2) + 16 * j + (lane & 15);
++            const int f = n0 / 2 + 16 * j + (lane & 15);
+             const float fg = a.seg[0].s2 * (F8 ? a.seg[0].c[f] : 1.0f), fu = a.seg[1].s2 * (F8 ? a.seg[1].c[f] : 1.0f);
+ #pragma unroll
+             for (int i = 0; i < TM; ++i)
+@@ -299,7 +308,7 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS],
+     } else {
+ #pragma unroll
+         for (int j = 0; j < TN; ++j) {
+-            const int col = n0 - sg.n0 + wc * (BN / WN) + 16 * j + (lane & 15);
++            const int col = n0 - sg.n0 + 16 * j + (lane & 15);
+             const float fc = sg.s2 * (F8 ? sg.c[col] : 1.0f);
+ #pragma unroll
+             for (int i = 0; i < TM; ++i)
+@@ -320,10 +329,9 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS],
+ // The layout is a launch argument; each layout gets its own loop, both on the same LDS.
+ template <bool PAIR, bool F8, class Fault = Exact>
+ __device__ __forceinline__ void gemm(const Args& a) {
+-    __shared__ __attribute__((aligned(16))) uint8_t xs[2][BM * RS];
+-    __shared__ __attribute__((aligned(16))) uint8_t ws[2][BN * RS];
+-    if (a.rec) gemm_body<PAIR, F8, true, Fault>(a, xs, ws);
+-    else gemm_body<PAIR, F8, false, Fault>(a, xs, ws);
++    __shared__ __attribute__((aligned(16))) uint8_t ws[2][BN * RSMAX];
++    if (a.rec) gemm_body<PAIR, F8, true, Fault>(a, ws);
++    else gemm_body<PAIR, F8, false, Fault>(a, ws);
+ }
+ 
+ // The FP8 arm's activations: row r's e4m3 codes q = rne(x / sc[r]) with sc[r] = amax / 448 (1 for a zero row).
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index d6b79f883d..a524b6eef3 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -36,10 +36,10 @@ const affine_traps = [_]Row{
+ 
+ // Group 29 (muse_glimmer/nvfp4_prefill.hip) keeps empty bodies off gfx12, with the same wave64 resources.
+ const mg_prefill_traps = [_]Row{
+-    affineTrap("tf_mg_pre_gemm_bf16", 512),
+-    affineTrap("tf_mg_pre_swiglu_bf16", 512),
+-    affineTrap("tf_mg_pre_gemm_fp8", 512),
+-    affineTrap("tf_mg_pre_swiglu_fp8", 512),
++    affineTrap("tf_mg_pre_gemm_bf16", 256),
++    affineTrap("tf_mg_pre_swiglu_bf16", 256),
++    affineTrap("tf_mg_pre_gemm_fp8", 256),
++    affineTrap("tf_mg_pre_swiglu_fp8", 256),
+     affineTrap("tf_mg_pre_quant_rows", 256),
+ };
+ 
+diff --git a/zig/src/core/contract/hip_records_mg_prefill.zig b/zig/src/core/contract/hip_records_mg_prefill.zig
+index 1012a6c357..bfb34c67c9 100644
+--- a/zig/src/core/contract/hip_records_mg_prefill.zig
++++ b/zig/src/core/contract/hip_records_mg_prefill.zig
+@@ -12,11 +12,11 @@ fn launch(comptime symbol: []const u8, threads: u32, u: [4]u32) Record {
+ }
+ 
+ pub const records = [_]Record{
+-    // 256 x 128 outputs a 512-thread block, two LDS buffers of 256 + 128 rows of 80 bytes
+-    launch("tf_mg_pre_gemm_bf16", 512, .{ 150, 50, 61440, 512 }),
+-    launch("tf_mg_pre_swiglu_bf16", 512, .{ 151, 38, 61440, 512 }),
+-    launch("tf_mg_pre_gemm_fp8", 512, .{ 164, 54, 61440, 512 }),
+-    launch("tf_mg_pre_swiglu_fp8", 512, .{ 164, 46, 61440, 512 }),
++    // 256 x 128 outputs a 256-thread block, two LDS buffers of 128 weight rows of 144 bytes
++    launch("tf_mg_pre_gemm_bf16", 256, .{ 249, 36, 36864, 256 }),
++    launch("tf_mg_pre_swiglu_bf16", 256, .{ 249, 40, 36864, 256 }),
++    launch("tf_mg_pre_gemm_fp8", 256, .{ 243, 44, 36864, 256 }),
++    launch("tf_mg_pre_swiglu_fp8", 256, .{ 222, 46, 36864, 256 }),
+     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
+     launch("tf_mg_pre_quant_rows", 256, .{ 10, 16, 32, 256 }),
+ };
+diff --git a/zig/src/hip/launches/mg_prefill.zig b/zig/src/hip/launches/mg_prefill.zig
+index b2eff23584..28d0bb5a49 100644
+--- a/zig/src/hip/launches/mg_prefill.zig
++++ b/zig/src/hip/launches/mg_prefill.zig
+@@ -52,12 +52,11 @@ comptime {
+ /// Output columns and rows a block, and its threads.
+ pub const block_n: c_int = 128;
+ pub const block_m: c_int = 256;
+-pub const threads: c_int = 512;
++pub const threads: c_int = 256;
+ /// Threads a row of `quantRows`.
+ pub const quant_threads: c_int = 256;
+-/// K a staged step: 32 BF16 (exact) or 64 FP8; the decode lane's records hold 256 K a column tile.
+-pub const k_step: c_int = 32;
+-pub const k_step_fp8: c_int = 64;
++/// K a staged step, both arms; the decode lane's records hold 256 K a column tile.
++pub const k_step: c_int = 64;
+ pub const k_record: c_int = 256;
+ 
+ /// Which arm and epilogue a launch runs; the default is the exact arm, and FP8 is reached only by asking for it.
+@@ -95,8 +94,7 @@ pub const Refusal = error{
+ pub fn validate(a: Args, mode: Mode) Refusal!void {
+     if (a.m < 1) return error.RowsBelowOne;
+     if (a.n < block_n or @rem(a.n, block_n) != 0) return error.ColumnsNotTiles;
+-    const step = if (mode.fp8) k_step_fp8 else k_step;
+-    if (a.k < step or @rem(a.k, step) != 0) return error.KNotSteps;
++    if (a.k < k_step or @rem(a.k, k_step) != 0) return error.KNotSteps;
+     if (a.rec != 0 and @rem(a.k, k_record) != 0) return error.RecordsKNot256;
+     if (a.nseg < 1 or a.nseg > 4) return error.SegmentCount;
+     const unit: c_int = if (mode.fp8) 16 else 8; // 16-byte activation loads
+@@ -221,7 +219,7 @@ test "mg_prefill refuses each invalid shape by name" {
+     const v = validate;
+     try v(testArgs(&.{ 4096, 256, 256, 4096 }, 8192, 6656), .{});
+     try v(testArgs(&.{19968}, 1, 19968), .{});
+-    var a = testArgs(&.{ 128, 256 }, 300, 480);
++    var a = testArgs(&.{ 128, 256 }, 300, 320);
+     a.rec = 1;
+     try std.testing.expectError(error.RecordsKNot256, v(a, .{}));
+     a.k = 768;
+diff --git a/zig/tests/hip/contract_mg_prefill.zig b/zig/tests/hip/contract_mg_prefill.zig
+index cd4ccf7fa3..0e4fed9eee 100644
+--- a/zig/tests/hip/contract_mg_prefill.zig
++++ b/zig/tests/hip/contract_mg_prefill.zig
+@@ -117,7 +117,7 @@ fn served(reg: Reg, profile: Profile) []const c.Shape {
+ fn spec(reg: Reg, profile: Profile) c.Spec {
+     const k_tile: c.Tile = if (reg.check != null) .{ .size = 512, .step = 256, .min = 256 } else switch (reg.layout) {
+         .records => .{ .size = 512, .step = 256, .min = 256 },
+-        .native => if (reg.arm == .fp8) .{ .size = 128, .step = 64, .min = 64 } else .{ .size = 64, .step = 32, .min = 32 },
++        .native => .{ .size = 128, .step = 64, .min = 64 },
+     };
+     const n_unit: usize = if (reg.bytes) 256 else 128;
+     return .{

@@ -1,0 +1,216 @@
+From 45e5c0199420021e6841c7c839c2646cb9c15c93 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:49:41 +0700
+Subject: [PATCH 017/146] muse_glimmer drafter: top-16 candidates in two
+ launches
+
+tf_fn_df2_topk16 scanned each 202048-logit row with one block, 15 blocks on 48
+SMs. The draft block now runs tf_fn_df2_topk16_part (16 vocab chunks a row,
+each keeping its top 16) and tf_fn_df2_topk16_merge (the 256 chunk winners).
+The same (score desc, id asc) order and nonfinite rule give identical output.
+GB10 draft block 11.55 -> 11.10 ms; tokens unchanged.
+---
+ zig/kernels/cuda/flashnext_dflash2.cu         | 105 ++++++++++++++++++
+ .../families/muse_glimmer/cuda_q/dflash2.zig  |   6 +
+ .../muse_glimmer/cuda_q/dflash2_config.zig    |   6 +
+ .../muse_glimmer/cuda_q/dflash2_run.zig       |  14 ++-
+ 4 files changed, 127 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_dflash2.cu b/zig/kernels/cuda/flashnext_dflash2.cu
+index 7f451e3fa3..2614d580f3 100644
+--- a/zig/kernels/cuda/flashnext_dflash2.cu
++++ b/zig/kernels/cuda/flashnext_dflash2.cu
+@@ -369,6 +369,111 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16(
+   }
+ }
+ 
++// The block's top TOPK (score, id) pairs, best first, from each thread's sorted v/id (tf_fn_df2_topk16's tail).
++__device__ __forceinline__ void block_top(float (&v)[TOPK], int (&id)[TOPK], float* hv, int* hi, int* ht,
++                                          float* v_out, int* i_out) {
++  const int t = threadIdx.x;
++  int ptr = 0;
++  for (int pick = 0; pick < TOPK; ++pick) {
++    hv[t] = ptr < TOPK ? v[ptr] : -CUDART_INF_F;
++    hi[t] = ptr < TOPK ? id[ptr] : 0x7fffffff;
++    ht[t] = t;
++    __syncthreads();
++#pragma unroll
++    for (int o = 128; o > 0; o >>= 1) {
++      if (t < o && beats(hv[t + o], hi[t + o], hv[t], hi[t])) {
++        hv[t] = hv[t + o];
++        hi[t] = hi[t + o];
++        ht[t] = ht[t + o];
++      }
++      __syncthreads();
++    }
++    if (t == 0) {
++      v_out[pick] = hv[0];
++      i_out[pick] = hi[0];
++    }
++    const int won = ht[0];
++    __syncthreads();
++    if (t == won) ++ptr;
++  }
++}
++
++constexpr int TOPK_CHUNKS = 16;  // vocab chunks a row: tf_fn_df2_topk16_part's blocks, 256 merge candidates
++
++// tf_fn_df2_topk16 in two launches with the same total order: chunk c of row r keeps its top TOPK in part.
++extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16_part(
++    const uint16_t* __restrict__ logits, TopkArgs a, float* __restrict__ pv, int* __restrict__ pi,
++    int* __restrict__ pbad) {
++  __shared__ float hv[256];
++  __shared__ int hi[256], ht[256], nonfinite;
++  const int row = blockIdx.x, chunk = blockIdx.y, t = threadIdx.x;
++  const uint32_t span = (a.vocab + TOPK_CHUNKS - 1) / TOPK_CHUNKS;
++  const uint32_t lo = chunk * span, hi_tok = min(a.vocab, lo + span);
++  const uint16_t* x = logits + (size_t)row * a.stride;
++  if (t == 0) nonfinite = 0;
++  __syncthreads();
++  float v[TOPK];
++  int id[TOPK];
++#pragma unroll
++  for (int k = 0; k < TOPK; ++k) {
++    v[k] = -CUDART_INF_F;
++    id[k] = 0x7fffffff;
++  }
++  for (uint32_t tok = lo + t; tok < hi_tok; tok += 256) {
++    const uint16_t raw = x[tok];
++    if ((raw & 0x7f80u) == 0x7f80u) {
++      nonfinite = 1;
++      continue;
++    }
++    const float score = bf(raw);
++    if (!beats(score, tok, v[TOPK - 1], id[TOPK - 1])) continue;
++    int k = TOPK - 1;
++    while (k > 0 && beats(score, tok, v[k - 1], id[k - 1])) {
++      v[k] = v[k - 1];
++      id[k] = id[k - 1];
++      --k;
++    }
++    v[k] = score;
++    id[k] = tok;
++  }
++  const size_t at = ((size_t)row * TOPK_CHUNKS + chunk) * TOPK;
++  block_top(v, id, hv, hi, ht, pv + at, pi + at);
++  if (t == 0) pbad[row * TOPK_CHUNKS + chunk] = nonfinite;
++}
++
++// The row's TOPK_CHUNKS * TOPK chunk winners, one a thread, reduced as tf_fn_df2_topk16 reduces its threads' lists.
++extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16_merge(
++    const float* __restrict__ pv, const int* __restrict__ pi, const int* __restrict__ pbad, TopkArgs a,
++    float* __restrict__ vals, uint32_t* __restrict__ ids) {
++  static_assert(TOPK_CHUNKS * TOPK == 256, "one candidate a thread");
++  __shared__ float hv[256], ov[TOPK];
++  __shared__ int hi[256], ht[256], oi[TOPK];
++  const int row = blockIdx.x, t = threadIdx.x;
++  const int bad = __syncthreads_or(t < TOPK_CHUNKS ? pbad[row * TOPK_CHUNKS + t] : 0);
++  if (bad) {
++    if (t < (int)a.k) {
++      vals[(size_t)row * a.k + t] = -CUDART_INF_F;
++      ids[(size_t)row * a.k + t] = 0xffffffffu;
++    }
++    return;
++  }
++  float v[TOPK];
++  int id[TOPK];
++  v[0] = pv[(size_t)row * 256 + t];
++  id[0] = pi[(size_t)row * 256 + t];
++#pragma unroll
++  for (int k = 1; k < TOPK; ++k) {
++    v[k] = -CUDART_INF_F;
++    id[k] = 0x7fffffff;
++  }
++  block_top(v, id, hv, hi, ht, ov, oi);
++  __syncthreads();
++  if (t < (int)a.k) {
++    vals[(size_t)row * a.k + t] = ov[t];
++    ids[(size_t)row * a.k + t] = (uint32_t)oi[t];
++  }
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_walk(
+     const float* __restrict__ uv, const uint32_t* __restrict__ ui, const uint16_t* __restrict__ h,
+     const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, WalkArgs a, uint32_t* __restrict__ seq) {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+index 553254c606..d5e71e4019 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+@@ -89,6 +89,9 @@ pub const Drafter = struct {
+     logits: u64 = 0, // bf16 [max_batch * draft_depth, vocab]
+     vals: u64 = 0, // f32 [max_batch * draft_depth, 16]
+     top_ids: u64 = 0, // u32 [max_batch * draft_depth, 16]
++    topk_v: u64 = 0, // f32 [max_batch * draft_depth, topk_chunks, 16]: chunk winners
++    topk_i: u64 = 0, // i32, the same shape
++    topk_bad: u64 = 0, // i32 [max_batch * draft_depth, topk_chunks]: a nonfinite logit in the chunk
+     hid: u64 = 0, // bf16 [max_batch * draft_depth, 256]
+     fcx: u64 = 0, // bf16 [absorb_rows, hidden]
+     hctx: u64 = 0, // bf16 [absorb_rows, hidden]
+@@ -253,6 +256,9 @@ pub const Drafter = struct {
+         self.logits = try self.allocS(max_n1 * cfg.vocab * 2);
+         self.vals = try self.allocS(max_n1 * cfg.sel_top_k * 4);
+         self.top_ids = try self.allocS(max_n1 * cfg.sel_top_k * 4);
++        self.topk_v = try self.allocS(max_n1 * dc.topk_chunks * 16 * 4);
++        self.topk_i = try self.allocS(max_n1 * dc.topk_chunks * 16 * 4);
++        self.topk_bad = try self.allocS(max_n1 * dc.topk_chunks * 4);
+         self.hid = try self.allocS(max_n1 * cfg.sel_rank * 2);
+         self.fcx = try self.allocS(absorb_rows * cfg.hidden * 2);
+         self.hctx = try self.allocS(absorb_rows * cfg.hidden * 2);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+index 440c8cf4a7..993244b1cc 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+@@ -162,6 +162,8 @@ pub const DKernels = struct {
+     attn_part: Function,
+     attn_merge: Function,
+     topk16: Function,
++    topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
++    topk_merge: Function,
+ 
+     pub fn load(d: *const cuda.Driver) !DKernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -183,6 +185,8 @@ pub const DKernels = struct {
+             .attn_part = attn_part,
+             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
+             .topk16 = try mod_t.function("tf_fn_df2_topk16"),
++            .topk_part = try mod_t.function("tf_fn_df2_topk16_part"),
++            .topk_merge = try mod_t.function("tf_fn_df2_topk16_merge"),
+         };
+     }
+ 
+@@ -234,6 +238,8 @@ pub fn streamBytes(cfg: DConfig) usize {
+ }
+ 
+ /// Host selector walk: greedy chain over each slot top-k candidates scoring logit + <pred[prev]*hid[e], succ[cand]>.
++pub const topk_chunks = 16; // tf_fn_df2_topk16_part's vocab chunks a row, 16 candidates each
++
+ pub fn selWalk(
+     top: usize,
+     rank: usize,
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+index 592b2e74f3..13466fdae2 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+@@ -362,12 +362,18 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
+     {
+         if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
+         {
++            const ta: TopkArgs = .{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) };
+             var a: cuda.Args = .{};
+             a.add(self.logits);
+-            a.add(TopkArgs{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) });
+-            a.add(self.vals);
+-            a.add(self.top_ids);
+-            try cuda.launch.launch(self.dk.topk16, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &a);
++            a.add(ta);
++            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| a.add(v);
++            try cuda.launch.launch(self.dk.topk_part, .{ .grid = .{ .x = @intCast(n1), .y = dc.topk_chunks }, .block = .{ .x = 256 } }, self.s, &a);
++            var b: cuda.Args = .{};
++            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| b.add(v);
++            b.add(ta);
++            b.add(self.vals);
++            b.add(self.top_ids);
++            try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
+         }
+         try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
+     }

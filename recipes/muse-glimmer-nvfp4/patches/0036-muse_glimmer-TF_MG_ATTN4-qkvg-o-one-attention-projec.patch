@@ -1,0 +1,97 @@
+From 0accd9f57a6b945590d6ce0adc58d25267958a60 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:21:22 +0700
+Subject: [PATCH 036/146] muse_glimmer: TF_MG_ATTN4=qkvg|o, one attention
+ projection on two-term rows
+
+---
+ zig/src/families/muse_glimmer/cuda_q/forward.zig   | 10 +++++-----
+ zig/src/families/muse_glimmer/cuda_q/kernels.zig   | 14 ++++++++++++--
+ .../platform/environment_muse_glimmer_rules.zig    |  2 +-
+ .../platform/environment_muse_glimmer_valid.zig    |  2 ++
+ 4 files changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index da3b99cff5..d5970c2495 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -68,9 +68,9 @@ const Pass = struct {
+         } else try p.project(l.mlp_down, x.y, x.o, rows);
+     }
+ 
+-    /// A prompt attention projection on two-term W4A4 rows (TF_MG_ATTN4=two), or as project() takes it.
+-    fn attnProject(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
+-        if (p.prompt and p.k.attn4 == .two and w == .nvfp4 and kern.W4a4.eligible2(w.nvfp4)) {
++    /// A prompt attention projection (qkvg, else o) on two-term W4A4 rows as TF_MG_ATTN4 takes it, or project().
++    fn attnProject(p: Pass, w: wts.Proj, qkvg: bool, x: u64, out: u64, rows: usize) !void {
++        if (p.prompt and p.k.attn4.takes(qkvg) and w == .nvfp4 and kern.W4a4.eligible2(w.nvfp4)) {
+             if (p.k.w4a4) |*q| return q.rows2(p.s, w.nvfp4, x, p.m.s.q4_codes, p.m.s.q4_scales, p.m.s.q4_inv, out, rows);
+         }
+         return p.project(w, x, out, rows);
+@@ -326,7 +326,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         var ld: [4]usize = .{ qw, kvw, kvw, qw };
+         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
+         if (one) |f| {
+-            try p.attnProject(f, x.x, x.wide, rows);
++            try p.attnProject(f, true, x.x, x.wide, rows);
+             ld = @splat(qkvg_w);
+             at = .{ x.wide, x.wide + qw * 2, x.wide + (qw + kvw) * 2, x.wide + (qw + 2 * kvw) * 2 };
+         } else {
+@@ -378,7 +378,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+ 
+         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
+         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+-        try p.attnProject(l.o, x.y, x.o, rows);
++        try p.attnProject(l.o, false, x.y, x.o, rows);
+         try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
+         try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+ 
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 00770a04d4..519b108292 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -193,8 +193,18 @@ pub const Kernels = struct {
+ pub const Down4 = enum(u32) { off, one, two };
+ /// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up.
+ pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
+-/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default) or on two-term W4A4 rows.
+-pub const Attn4 = enum(u32) { off, two };
++/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default), both on two-term W4A4 rows, or only qkvg or o.
++pub const Attn4 = enum(u32) {
++    off,
++    two,
++    qkvg,
++    o,
++
++    /// Whether the qkvg (else the o) projection takes two-term rows.
++    pub fn takes(a: Attn4, qkvg_proj: bool) bool {
++        return a == .two or a == (if (qkvg_proj) Attn4.qkvg else Attn4.o);
++    }
++};
+ 
+ /// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
+ pub const W4a4 = struct {
+diff --git a/zig/src/platform/environment_muse_glimmer_rules.zig b/zig/src/platform/environment_muse_glimmer_rules.zig
+index e3f3da6ebf..007ec31468 100644
+--- a/zig/src/platform/environment_muse_glimmer_rules.zig
++++ b/zig/src/platform/environment_muse_glimmer_rules.zig
+@@ -4,5 +4,5 @@ const Rule = @import("environment.zig").Rule;
+ pub const rules = [_]Rule{
+     .{ .name = "TF_MG_DOWN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "one", "two" }, .forms = "off (prompt MLP down on W4A16, the default), one (one-term per-token W4A4 rows) or two (two-term hi + lo W4A4 rows)" },
+     .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off", "two" }, .forms = "prompt (W4A4 gate|up on prompt rows, the default), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down), off (W4A16) or two (two-term W4A4 gate|up on prompt rows)" },
+-    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two" }, .forms = "off (prompt attention projections on W4A16, the default) or two (qkvg and o on two-term W4A4 rows)" },
++    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two", "qkvg", "o" }, .forms = "off (prompt attention projections on W4A16, the default), two (qkvg and o on two-term W4A4 rows), qkvg or o (that one only)" },
+ };
+diff --git a/zig/src/platform/environment_muse_glimmer_valid.zig b/zig/src/platform/environment_muse_glimmer_valid.zig
+index 75e7740191..90855b165e 100644
+--- a/zig/src/platform/environment_muse_glimmer_valid.zig
++++ b/zig/src/platform/environment_muse_glimmer_valid.zig
+@@ -15,6 +15,8 @@ fn Cases(comptime Case: type) type {
+             .{ .name = "TF_MG_MLP4", .raw = "two", .n = 3 },
+             .{ .name = "TF_MG_ATTN4", .raw = "off", .n = 0 },
+             .{ .name = "TF_MG_ATTN4", .raw = "two", .n = 1 },
++            .{ .name = "TF_MG_ATTN4", .raw = "qkvg", .n = 2 },
++            .{ .name = "TF_MG_ATTN4", .raw = "o", .n = 3 },
+         };
+     };
+ }

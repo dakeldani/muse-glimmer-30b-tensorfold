@@ -1,0 +1,1097 @@
+From ebeeeef4d38ffcf3438c9ed0197d9b65d15ea51b Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:05:55 +0700
+Subject: [PATCH 138/146] muse_glimmer hip: shared prefill, batched absorb,
+ graph precapture and draft chances
+
+Four lossless x16 serving wins on R9700 (gfx1201):
+- Multi-stream prefillMany (up to 16 streams / 512 rows per forward) and direct-ring
+  small-chunk prefill skipping KV stage/unstage copies when the prompt fits the ring.
+- Batched contiguous tap gather (tf_draft_gather_batch) and ring put
+  (tf_draft_ring_put_batch) cutting 16-stream absorb launches from 96 to 6.
+- Load-time HIP graph pre-capture across stream counts 1..cap inside timeHolds.
+- Exact greedy chain probabilities (chainProbs), timed absorb_ms and lazy_rows in
+  draft facts so the scheduler prices shared rounds accurately.
+
+One R9700, alternating ABBA (2 reps per arm, untraced, identical greedy SHA across
+every prompt and mode; conc16 equal_solo 4/4 and 16/16 in default and off):
+- code-fib x16 default: 578.3 -> 615.3 tok/s pass 1 (+6.4%), 532.3 -> 610.5 pass 2 (+14.7%)
+- code-fib x16 off: 505.5 -> 557.5 tok/s (+10.3%)
+- chat-gpu x16 default: 480.7 -> 498.2 tok/s (+3.6%)
+- code-fib x1: 130.7 -> 131.7 tok/s; chat-gpu x1: 86.6 -> 87.6 tok/s
+- Drafter graphs: 16 captured at load, 100% live replay.
+
+Tests: host suites pass, on-device batched draft kernel test passes on gfx1201,
+zig fmt --check and pr_check.py clean.
+---
+ zig/build/hip.zig                            |   3 +-
+ zig/kernels/hip/draft/draft.hip              |  83 ++++++++++++++
+ zig/src/core/lanes/draft_tree.zig            |  38 ++++++-
+ zig/src/families/muse_glimmer/hip/engine.zig |  83 +++++++++-----
+ zig/src/families/muse_glimmer/hip/kv.zig     |   5 +
+ zig/src/families/muse_glimmer/hip/lanes.zig  |  62 +++++++++++
+ zig/src/hip/kernel_tests/draft.zig           | 111 +++++++++++++++++++
+ zig/src/hip/launches/draft.zig               |  45 +++++++-
+ zig/src/hip/launches/mg_attention.zig        |  16 ++-
+ zig/src/hip/ops/draft.zig                    |  15 +++
+ zig/src/hip_serve/backend.zig                |  16 ++-
+ zig/src/hip_serve/draft/context.zig          |   2 +
+ zig/src/hip_serve/draft/draft.zig            |  52 +++++++--
+ zig/src/hip_serve/draft/frame.zig            |  76 +++++++++++--
+ zig/src/hip_serve/draft/select.zig           |   1 +
+ 15 files changed, 551 insertions(+), 57 deletions(-)
+
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index 6c191242ed..be33440443 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -143,7 +143,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+     kernel_module.addCSourceFile(.{ .file = b.path("zig/src/hip/device_arch.c"), .flags = &.{"-D__HIP_PLATFORM_AMD__"} });
+     kernel_module.addImport("hip_kernels", objects);
+     @import("flashnext_reach.zig").wire(b, target, kernel_module, coreModule(b, target));
+-    const kernel_test = b.addTest(.{ .root_module = kernel_module });
++    const kernel_filter = b.option([]const u8, "hip-kernel-filter", "Run one hip-kernel-test filter");
++    const kernel_test = b.addTest(.{ .root_module = kernel_module, .filters = if (kernel_filter) |f| &.{f} else &.{} });
+     b.step("hip-kernel-build", "Compile the model-free kernels and their GPU tests without running them").dependOn(&kernel_test.step);
+     b.step("hip-kernel-test", "Every model-free kernel against its host reference on the GPU").dependOn(&b.addRunArtifact(kernel_test).step);
+     const tune_module = b.createModule(.{ .root_source_file = b.path("zig/src/hip/affine_tune.zig"), .target = target, .link_libc = true });
+diff --git a/zig/kernels/hip/draft/draft.hip b/zig/kernels/hip/draft/draft.hip
+index cd80f338bf..8fdfdd70ee 100644
+--- a/zig/kernels/hip/draft/draft.hip
++++ b/zig/kernels/hip/draft/draft.hip
+@@ -14,6 +14,39 @@ struct DraftSegment {
+     long long begin, position;
+ };
+ 
++constexpr int kDraftBatchMax = 16;
++
++// One contiguous stream slice in a batched tap gather.
++struct DraftGatherItem {
++    unsigned long long ring;
++    long long start;
++    int R;
++    int out_row;
++    int n;
++    int pad;
++};
++
++struct DraftGatherBatch {
++    int count;
++    int pad;
++    DraftGatherItem items[kDraftBatchMax];
++};
++
++// One stream slice in a batched layer ring put.
++struct DraftRingPutItem {
++    unsigned long long rk;
++    unsigned long long rv;
++    long long pos0;
++    int in_row;
++    int n;
++};
++
++struct DraftRingPutBatch {
++    int count;
++    int pad;
++    DraftRingPutItem items[kDraftBatchMax];
++};
++
+ namespace {
+ 
+ constexpr int kHead = 128;   // the drafter's head width (q, k, v)
+@@ -271,6 +304,56 @@ tf_draft_gather(const unsigned* ring, int R, long long start, DraftRows rows, in
+     for (int i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+ }
+ 
++// Batched contiguous tap gather across up to 16 stream slices in one launch. Grid (total_rows).
++__global__ void __launch_bounds__(256)
++tf_draft_gather_batch(DraftGatherBatch batch, int words, unsigned* out) {
++    const int r = static_cast<int>(blockIdx.x);
++    int idx = -1;
++    for (int i = 0; i < batch.count; ++i) {
++        if (r >= batch.items[i].out_row && r < batch.items[i].out_row + batch.items[i].n) {
++            idx = i;
++            break;
++        }
++    }
++    if (idx < 0) return;
++    const DraftGatherItem it = batch.items[idx];
++    const long long row = it.start + (r - it.out_row);
++    const unsigned* src = reinterpret_cast<const unsigned*>(it.ring) + (row % it.R) * words;
++    unsigned* dst = out + static_cast<long long>(r) * words;
++    if ((words & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
++        const uint4* s4 = reinterpret_cast<const uint4*>(src);
++        uint4* d4 = reinterpret_cast<uint4*>(dst);
++        const int n4 = words >> 2;
++        for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
++    } else {
++        for (int i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
++    }
++}
++
++// Batched ring put across up to 16 stream slices for one layer in one launch. Grid (total_rows).
++__global__ void __launch_bounds__(256)
++tf_draft_ring_put_batch(const float* K, const uint16_t* V, int kind, DraftRingPutBatch batch, int width, int W) {
++    const int r = static_cast<int>(blockIdx.x);
++    int idx = -1;
++    for (int i = 0; i < batch.count; ++i) {
++        if (r >= batch.items[i].in_row && r < batch.items[i].in_row + batch.items[i].n) {
++            idx = i;
++            break;
++        }
++    }
++    if (idx < 0) return;
++    const DraftRingPutItem it = batch.items[idx];
++    const long long slot = (it.pos0 + (r - it.in_row)) % W;
++    void* RK = reinterpret_cast<void*>(it.rk);
++    uint16_t* RV = reinterpret_cast<uint16_t*>(it.rv);
++    const long long src_off = static_cast<long long>(r) * width;
++    const long long dst_off = slot * width;
++    for (int c = threadIdx.x; c < width; c += blockDim.x) {
++        store(RK, kind, dst_off + c, K[src_off + c]);
++        RV[dst_off + c] = V[src_off + c];
++    }
++}
++
+ // fp32 keys (stored as `kind`) and values of positions pos0 + i into a layer's rings at pos % W. Grid (rows).
+ __global__ void __launch_bounds__(256)
+ tf_draft_ring_put(const float* K, const uint16_t* V, int kind, void* RK, uint16_t* RV, int width, long long pos0, int W) {
+diff --git a/zig/src/core/lanes/draft_tree.zig b/zig/src/core/lanes/draft_tree.zig
+index 8e526fc394..0ce7340417 100644
+--- a/zig/src/core/lanes/draft_tree.zig
++++ b/zig/src/core/lanes/draft_tree.zig
+@@ -164,8 +164,8 @@ fn bf32(h: u16) f32 {
+     return @bitCast(@as(u32, h) << 16);
+ }
+ 
+-/// Row `r`'s `rank`th candidate after `pred`: unary logit + pred . projected . successor, ties to the earlier one.
+-fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
++/// Row `r`'s `rank`th candidate after `pred`, optionally writing the pick's top-k softmax share to `share`.
++fn choiceShare(c: Candidates, r: usize, pred: u32, rank: usize, share: ?*f64) !u32 {
+     try checkRow(c, r);
+     if (rank >= c.topk) return error.ProposalNonfinite;
+     const row = if (c.table) tableRow(c, r, pred) else null;
+@@ -177,8 +177,9 @@ fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
+     }
+     var taken: [lp_top]bool = @splat(false);
+     var pick: usize = 0;
++    var best: f32 = -std.math.inf(f32);
+     for (0..rank + 1) |_| {
+-        var best: f32 = -std.math.inf(f32);
++        best = -std.math.inf(f32);
+         var found = false;
+         pick = 0;
+         for (0..c.topk) |j| if (!taken[j] and scores[j] > best) {
+@@ -189,9 +190,18 @@ fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
+         if (!found) return error.ProposalNonfinite;
+         taken[pick] = true;
+     }
++    if (share) |sp| {
++        var sum: f64 = 0;
++        for (scores[0..c.topk]) |s| sum += @exp(@as(f64, s - best));
++        sp.* = if (std.math.isFinite(sum) and sum > 0) 1.0 / sum else 0;
++    }
+     return idAt(c, r, pick);
+ }
+ 
++fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
++    return choiceShare(c, r, pred, rank, null);
++}
++
+ /// The path through the rows' candidates: each row's best after the one before.
+ pub fn chain(c: Candidates, pending: u32, out: []u32) !void {
+     var pred = pending;
+@@ -201,6 +211,16 @@ pub fn chain(c: Candidates, pending: u32, out: []u32) !void {
+     }
+ }
+ 
++/// Like `chain`, also returning each picked draft's softmax share of its row's top-k candidate scores.
++pub fn chainProbs(c: Candidates, pending: u32, out: []u32, probs: []f64) !void {
++    if (probs.len < out.len) return error.ProposalNonfinite;
++    var pred = pending;
++    for (out, probs[0..out.len], 0..) |*o, *p, r| {
++        o.* = try choiceShare(c, r, pred, 0, p);
++        pred = o.*;
++    }
++}
++
+ /// The planner's lanes in order: lane i the rank-r candidate at its depth's row after its parent lane's token.
+ pub fn lanesOf(c: Candidates, pending: u32, rows: usize, l: *const shape.Shape, out: []u32) !void {
+     const n = l.parents.len;
+@@ -512,6 +532,18 @@ test "rows apart walk as their words do: a chain, the planner's lanes and a grow
+         try chain(a, 6, x[0..2]);
+         try chain(b, 6, y[0..2]);
+         try std.testing.expectEqualSlices(u32, x[0..2], y[0..2]);
++        var probs_a: [2]f64 = undefined;
++        var probs_b: [2]f64 = undefined;
++        var px: [2]u32 = undefined;
++        var py: [2]u32 = undefined;
++        try chainProbs(a, 6, &px, &probs_a);
++        try chainProbs(b, 6, &py, &probs_b);
++        try std.testing.expectEqualSlices(u32, x[0..2], &px);
++        try std.testing.expectEqualSlices(u32, y[0..2], &py);
++        for (probs_a, probs_b) |pa, pb| {
++            try std.testing.expect(pa > 0 and pa <= 1);
++            try std.testing.expectApproxEqAbs(pa, pb, 1e-12);
++        }
+         try lanesOf(a, 6, 2, &lanes_shape, &x);
+         try lanesOf(b, 6, 2, &lanes_shape, &y);
+         try std.testing.expectEqualSlices(u32, &x, &y);
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index fa5de3bad2..f8b89b0bae 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -236,8 +236,13 @@ pub const Engine = struct {
+         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
+     }
+ 
++    /// Whether `seg`'s prompt rows and their sliding window fit in `seg.slot`'s own ring without aliasing.
++    pub fn fitsRing(e: *const Engine, seg: Segment) bool {
++        return attn.spanPages(@intCast(seg.p0), @intCast(seg.tokens.len), c.sliding_window) <= e.kv.plan.wrap;
++    }
++
+     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
+-    fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool) !void {
++    fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
+         // the previous forward's copies read this host buffer: they finish before it is rewritten
+         try e.stream.synchronize();
+         const host = e.meta.slice(u8);
+@@ -248,7 +253,7 @@ pub const Engine = struct {
+                 m.ids[at + i] = @intCast(t);
+                 m.pos[at + i] = @intCast(s.p0 + i);
+                 m.slot[at + i] = @intCast(s.slot);
+-                m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = if (prompt) 0 else @intCast(s.slot) };
++                m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = if (use_wide) 0 else @intCast(s.slot) };
+             }
+             at += s.tokens.len;
+         }
+@@ -318,21 +323,26 @@ pub const Engine = struct {
+         }
+     }
+ 
+-    /// Prefill (a prompt chunk, in the wide ring) or decode/verify and merge over the pages qkKv filled.
+-    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool) !void {
++    /// Prefill (one or several prompt segments) or decode/verify and merge over the pages qkKv filled.
++    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
+         const d = e.scratch;
+         const s = e.stream.handle;
+         const kind = kv.kindOf(li);
+-        const pool = e.kv.pool(li, prompt);
++        const pool = e.kv.pool(li, use_wide);
+         const table = e.kv.table(kind);
+         const ld = e.kv.plan.ld(kind);
+         const window = kv.windowOf(kind);
+         const rows32: u32 = @intCast(rows);
+         if (prompt) {
+-            const seg = segments[0];
+-            const row = e.kv.promptRow(kind, seg.slot);
+-            const chunk: attn.Chunk = .{ .q = d.qn, .gate = d.g, .out = d.att, .table = row, .rows = rows32, .p0 = @intCast(seg.p0), .window = window };
+-            return attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
++            var row_off: usize = 0;
++            for (segments) |seg| {
++                const q_off = @as(u64, row_off) * c.q_width * 2;
++                const row_tbl = if (use_wide) e.kv.promptRow(kind, seg.slot) else e.kv.slotRow(kind, seg.slot);
++                const chunk: attn.Chunk = .{ .q = d.qn + q_off, .gate = d.g + q_off, .out = d.att + q_off, .table = row_tbl, .rows = @intCast(seg.tokens.len), .p0 = @intCast(seg.p0), .window = window };
++                try attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
++                row_off += seg.tokens.len;
++            }
++            return;
+         }
+         const k = @backingInt(kind);
+         const whole: Part = .{ .r0 = 0, .r1 = rows32, .g0 = 0, .g1 = e.round.groups, .chunks = e.round.chunks, .supers = e.round.supers };
+@@ -359,7 +369,9 @@ pub const Engine = struct {
+             rows += s.tokens.len;
+         }
+         if (rows > (if (prompt) e.chunk else round_rows)) return error.Invalid;
+-        if (prompt and segments.len != 1) return error.Invalid;
++        if (prompt and segments.len > 1) {
++            for (segments) |s| if (!e.fitsRing(s)) return error.Invalid;
++        }
+         return rows;
+     }
+ 
+@@ -380,12 +392,12 @@ pub const Engine = struct {
+         rows: usize,
+         heads: usize,
+         fn run(x: Capture) anyerror!void {
+-            return x.e.forwardBody(&.{}, x.rows, false, x.heads);
++            return x.e.forwardBody(&.{}, x.rows, false, false, x.heads);
+         }
+     };
+ 
+     /// The decoder kernels after metadata upload: graph-capturable when `!prompt` and no vision splice.
+-    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, heads: usize) !void {
++    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, heads: usize) !void {
+         const d = e.scratch;
+         const s = e.stream;
+         const cfg = &e.w.config;
+@@ -403,8 +415,8 @@ pub const Engine = struct {
+         for (e.w.layers, 0..) |l, li| {
+             try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
+             const inv = if (l.sliding) e.w.inv else 0;
+-            try e.qkKv(li, inv, rows, if (prompt) segments[0].slot else null);
+-            try e.attend(li, segments, rows, prompt);
++            try e.qkKv(li, inv, rows, if (use_wide) segments[0].slot else null);
++            try e.attend(li, segments, rows, prompt, use_wide);
+             try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
+             try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
+             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
+@@ -418,17 +430,27 @@ pub const Engine = struct {
+             };
+         }
+         if (heads == 0) return;
+-        const hx = d.x + (rows - heads) * hidden * 2;
++        var hx = d.x + (rows - heads) * hidden * 2;
++        if (prompt and segments.len > 1) {
++            var end: usize = 0;
++            for (segments, 0..) |seg, i| {
++                end += seg.tokens.len;
++                try check(&e.driver, e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(d.h + i * hidden * 2), @ptrFromInt(d.x + (end - 1) * hidden * 2), hidden * 2, s.handle));
++            }
++            hx = d.h;
++        }
+         // vocab (202048) is not a multiple of mg_prefill's 256-col tile; exact WMMA serves every head count
+         try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16, false);
+         try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
+     }
+ 
+-    /// The segments' rows through the decoder, K/V written; logits bf16 [heads, vocab] of the last `heads` rows.
++    /// Decoder forward over segments: K/V written; logits [heads, vocab] of the last rows (or one per prompt seg).
+     pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
+         const rows = try e.validate(segments, prompt);
+         if (heads > rows or heads > round_rows) return error.Invalid;
+-        try e.uploadMeta(segments, rows, prompt);
++        if (prompt and segments.len > 1 and heads != 0 and heads != segments.len) return error.Invalid;
++        const use_wide = prompt and segments.len == 1 and !e.fitsRing(segments[0]);
++        try e.uploadMeta(segments, rows, prompt, use_wide);
+         const can_graph = !prompt and !e.round.split and e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
+         if (can_graph) {
+             const entry = try e.graphs.find(e.graphKey(rows, heads));
+@@ -443,22 +465,29 @@ pub const Engine = struct {
+                     if (try Graphs.record(e.stream, Capture{ .e = e, .rows = rows, .heads = heads }, Capture.run)) |rec| {
+                         if (e.graphs.keep(entry, rec.graph, e.stream, {})) {
+                             try entry.exec.?.launchOn(e.stream);
+-                        } else |_| try e.forwardBody(segments, rows, false, heads);
++                        } else |_| try e.forwardBody(segments, rows, false, false, heads);
+                     } else {
+                         entry.state = .failed;
+-                        try e.forwardBody(segments, rows, false, heads);
++                        try e.forwardBody(segments, rows, false, false, heads);
+                     }
+                 },
+-                .failed => try e.forwardBody(segments, rows, false, heads),
++                .failed => try e.forwardBody(segments, rows, false, false, heads),
+             }
+         } else if (prompt) {
+-            // a prompt chunk's sliding layers run in the wide ring: the window before it in, the one it ends on back
+-            const seg = segments[0];
+-            try e.kv.stage(e.stream, seg.slot, seg.p0);
+-            errdefer e.kv.wide_slot = null;
+-            try e.forwardBody(segments, rows, true, heads);
+-            try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
+-        } else try e.forwardBody(segments, rows, false, heads);
++            if (use_wide) {
++                // a wide prompt chunk's sliding layers run in the wide ring: window in, then back
++                const seg = segments[0];
++                try e.kv.stage(e.stream, seg.slot, seg.p0);
++                errdefer e.kv.wide_slot = null;
++                try e.forwardBody(segments, rows, true, true, heads);
++                try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
++            } else {
++                for (segments) |seg| if (e.kv.wide_slot == seg.slot) {
++                    e.kv.wide_slot = null;
++                };
++                try e.forwardBody(segments, rows, true, false, heads);
++            }
++        } else try e.forwardBody(segments, rows, false, false, heads);
+         return if (heads == 0) null else e.scratch.logits;
+     }
+ };
+diff --git a/zig/src/families/muse_glimmer/hip/kv.zig b/zig/src/families/muse_glimmer/hip/kv.zig
+index 3f705355f7..40af477da8 100644
+--- a/zig/src/families/muse_glimmer/hip/kv.zig
++++ b/zig/src/families/muse_glimmer/hip/kv.zig
+@@ -233,6 +233,11 @@ pub const Kv = struct {
+         return kv.tables.base() + 4 * if (kind == .ring) kv.plan.wideAt() else kv.plan.rowAt(.full, slot);
+     }
+ 
++    /// Device address of `slot`'s own table row in `kind` (its own ring, or its global row).
++    pub fn slotRow(kv: *const Kv, kind: Kind, slot: usize) u64 {
++        return kv.tables.base() + 4 * kv.plan.rowAt(kind, slot);
++    }
++
+     /// The pages `slot` holds in every layer of `kind`, in position order (a ring row wraps).
+     pub fn pages(kv: *const Kv, kind: Kind, slot: usize) []const u32 {
+         if (kind == .full) return kv.leases[slot].ids.items;
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index 08a2dd4e28..d673cc8350 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -25,6 +25,7 @@ pub const Lane = struct {
+     id: u32 = 0,
+     fill: ?glue.Fill = null,
+     pending: ?glue.Pending = null,
++    first_handle: ?u64 = null,
+     first_row: ?[]u16 = null,
+     held: [0]u32 = .{},
+     held_n: usize = 0,
+@@ -64,6 +65,9 @@ pub const Hip = struct {
+     pub const backend = Shared.backend;
+     /// Prompt products and attention give a row the same bits wherever its chunk was cut.
+     pub const chunk_invariant = true;
++    /// Short fresh text prompts packed into one prompt pass (prefill_many).
++    pub const many_streams: u32 = 16;
++    pub const many_rows: u32 = 512;
+ 
+     pub fn init(a: std.mem.Allocator, e: *Engine) !*Hip {
+         const h = try a.create(Hip);
+@@ -271,6 +275,64 @@ pub const Hip = struct {
+         return token[0];
+     }
+ 
++    /// Fresh text prompts up to the sliding window, packed into prompt passes of up to `e.chunk` rows.
++    pub fn prefillMany(h: *Hip, ss: []const *lanes.Stream) !bool {
++        if (ss.len == 0 or ss.len > many_streams or ss.len > h.e.streams()) return false;
++        const max_prompt = @min(h.e.chunk, @as(usize, @import("muse_glimmer_config").sliding_window));
++        for (ss) |s| {
++            const n = s.prompt().len;
++            if (n == 0 or n > max_prompt or n > h.e.window or s.max_new > h.e.window - n) return false;
++            if (s.images.len != 0 or s.reuse.saved != null or h.streams.map.contains(s)) return false;
++        }
++        var opened: usize = 0;
++        errdefer for (ss[0..opened]) |s| {
++            if (h.streams.forget(s)) |lane| h.release(lane);
++            s.fill_at.store(0, .monotonic);
++        };
++        var lane_ptrs: [many_streams]*Lane = undefined;
++        for (ss, 0..) |s, i| {
++            lane_ptrs[i] = try h.begin(s);
++            opened = i + 1;
++        }
++        var at: usize = 0;
++        while (at < ss.len) {
++            var rows: usize = 0;
++            var n: usize = 0;
++            while (at + n < ss.len and rows + ss[at + n].prompt().len <= h.e.chunk) : (n += 1) rows += ss[at + n].prompt().len;
++            try h.prefillBatch(ss[at..][0..n], lane_ptrs[at..][0..n]);
++            at += n;
++        }
++        return true;
++    }
++
++    fn prefillBatch(h: *Hip, ss: []const *lanes.Stream, lane_ptrs: []*Lane) !void {
++        var segments: [many_streams]eng.Segment = undefined;
++        var reqs: [many_streams]serve.draw.Request = undefined;
++        var drawn: [many_streams]u32 = undefined;
++        for (ss, lane_ptrs, 0..) |s, lane, i| {
++            if (s.isCancelled()) return error.Cancelled;
++            const prompt = s.prompt();
++            segments[i] = .{ .slot = lane.slot, .tokens = prompt, .p0 = 0 };
++            if (s.grammar != null and lane.first_row == null) lane.first_row = try h.gpa.alloc(u16, h.drawer().vocab);
++            reqs[i] = .{ .sampling = glue.sampling(s), .position = prompt.len, .keep = if (s.grammar != null) lane.first_row else null };
++        }
++        const logits = (try h.e.forward(segments[0..ss.len], true, ss.len)).?;
++        h.e.arena.reset();
++        try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, reqs[0..ss.len], drawn[0..ss.len], false);
++        for (ss, lane_ptrs, 0..) |s, lane, i| {
++            const prompt = s.prompt();
++            lane.first_handle = h.streams.drawn.take(drawn[i]);
++            // Every row in [0, prompt.len) stays in its rings, so any cut in (0, prompt.len] matches a stepped pass.
++            if (s.reuse.hook != null) for (s.reuse.marks) |mk| if (mk > 0 and mk <= prompt.len) {
++                lane.len = mk;
++                h.keepCut(lane, prompt, mk) catch |err| std.log.warn("prefix not kept: {s}", .{@errorName(err)});
++            };
++            lane.len = prompt.len;
++            lane.fill = null;
++            s.fill_at.store(@intCast(prompt.len), .monotonic);
++        }
++    }
++
+     fn of(ptr: *anyopaque) *Hip {
+         return @ptrCast(@alignCast(ptr));
+     }
+diff --git a/zig/src/hip/kernel_tests/draft.zig b/zig/src/hip/kernel_tests/draft.zig
+index d5ba866754..2744e3298d 100644
+--- a/zig/src/hip/kernel_tests/draft.zig
++++ b/zig/src/hip/kernel_tests/draft.zig
+@@ -124,6 +124,117 @@ test "a ring put stores fp32 keys rounded to the activation and values as they a
+     try std.testing.expectError(error.BadShape, draft.ringPut(o, at(dk), wide, at(rk), at(rv), rows, width, 0, ring_rows));
+ }
+ 
++test "batched tap gather and ring put match per-item launches across wrapping rings" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    var rng: rig.Rng = .{ .state = 0xD1F };
++    const ring_rows = 10;
++    const width = 3 * 64;
++    const n_items = 3;
++    const counts = [n_items]usize{ 3, 5, 2 };
++    const starts = [n_items]u64{ 2 * ring_rows + 8, 1, ring_rows + 9 };
++    const total_rows = counts[0] + counts[1] + counts[2];
++
++    var rings_host: [n_items][]u16 = undefined;
++    var rings_dev: [n_items]DeviceBuffer = undefined;
++    for (0..n_items) |i| {
++        rings_host[i] = try gpa.alloc(u16, ring_rows * width);
++        for (rings_host[i]) |*x| x.* = @truncate(rng.next());
++        rings_dev[i] = try t.upload(rings_host[i]);
++    }
++    defer for (0..n_items) |i| {
++        rings_dev[i].free();
++        gpa.free(rings_host[i]);
++    };
++    var out = try t.alloc(total_rows * width * 2);
++    defer out.free();
++
++    var gb: draft.GatherBatch = .{ .count = n_items };
++    var dst_off: usize = 0;
++    for (0..n_items) |i| {
++        gb.items[i] = .{
++            .ring = at(rings_dev[i]),
++            .start = @intCast(starts[i]),
++            .r = ring_rows,
++            .out_row = @intCast(dst_off),
++            .n = @intCast(counts[i]),
++        };
++        dst_off += counts[i];
++    }
++    const o = t.ops(&t.on);
++    try draft.gatherTapsBatch(o, gb, total_rows, width, at(out));
++    try t.stream.synchronize();
++    const got_g = try rig.download(u16, out);
++    defer gpa.free(got_g);
++    dst_off = 0;
++    for (0..n_items) |i| {
++        for (0..counts[i]) |r| {
++            const row = (starts[i] + r) % ring_rows;
++            try std.testing.expectEqualSlices(u16, rings_host[i][row * width ..][0..width], got_g[(dst_off + r) * width ..][0..width]);
++        }
++        dst_off += counts[i];
++    }
++
++    // Batched ring put into three distinct rings at wrapping positions
++    const kv_w = 2 * 128;
++    const keys = try gpa.alloc(f32, total_rows * kv_w);
++    defer gpa.free(keys);
++    for (keys) |*k| k.* = rng.unit() * 3 + 0x1p-12;
++    const vals, const vv = try randomAct(t, &rng, total_rows * kv_w, 2);
++    defer gpa.free(vals);
++    defer gpa.free(vv);
++    var dk = try t.upload(keys);
++    defer dk.free();
++    var dv = try t.upload(vals);
++    defer dv.free();
++    const fill = try gpa.alloc(u16, ring_rows * kv_w);
++    defer gpa.free(fill);
++    @memset(fill, untouched);
++    var rk: [n_items]DeviceBuffer = undefined;
++    var rv: [n_items]DeviceBuffer = undefined;
++    for (0..n_items) |i| {
++        rk[i] = try t.upload(fill);
++        rv[i] = try t.upload(fill);
++    }
++    defer for (0..n_items) |i| {
++        rk[i].free();
++        rv[i].free();
++    };
++    var rb: draft.RingPutBatch = .{ .count = n_items };
++    dst_off = 0;
++    for (0..n_items) |i| {
++        rb.items[i] = .{
++            .rk = at(rk[i]),
++            .rv = at(rv[i]),
++            .pos0 = @intCast(starts[i]),
++            .in_row = @intCast(dst_off),
++            .n = @intCast(counts[i]),
++        };
++        dst_off += counts[i];
++    }
++    try draft.ringPutBatch(o, at(dk), .{ .ptr = at(dv), .kind = kind(t) }, rb, total_rows, kv_w, ring_rows);
++    try t.stream.synchronize();
++    dst_off = 0;
++    for (0..n_items) |i| {
++        const got_k = try rig.download(u16, rk[i]);
++        defer gpa.free(got_k);
++        const got_v = try rig.download(u16, rv[i]);
++        defer gpa.free(got_v);
++        const want_k = try gpa.dupe(u16, fill);
++        defer gpa.free(want_k);
++        const want_v = try gpa.dupe(u16, fill);
++        defer gpa.free(want_v);
++        for (0..counts[i]) |r| {
++            const slot = (starts[i] + r) % ring_rows;
++            for (0..kv_w) |c| want_k[slot * kv_w + c] = bitsOf(t, keys[(dst_off + r) * kv_w + c]);
++            @memcpy(want_v[slot * kv_w ..][0..kv_w], vals[(dst_off + r) * kv_w ..][0..kv_w]);
++        }
++        try std.testing.expectEqualSlices(u16, want_k, got_k);
++        try std.testing.expectEqualSlices(u16, want_v, got_v);
++        dst_off += counts[i];
++    }
++}
++
+ test "the dynamic conv matches its fp32 steps rounded a step, and float64, within each stream's block" {
+     const t = try Rig.open(1 << 22);
+     defer t.close();
+diff --git a/zig/src/hip/launches/draft.zig b/zig/src/hip/launches/draft.zig
+index d1fd09fb08..0cedd23007 100644
+--- a/zig/src/hip/launches/draft.zig
++++ b/zig/src/hip/launches/draft.zig
+@@ -17,9 +17,10 @@ pub const head = 128;
+ pub const chunk = 256;
+ pub const chunks = 9;
+ pub const q_tile = 16;
+-/// The most rows a gather takes by value, and the most block rows a mask's bits reach.
++/// The most rows a gather takes by value, the most block rows a mask's bits reach, and parts a batch takes at once.
+ pub const most_rows = 64;
+ pub const mask_rows = 32;
++pub const batch_max = 16;
+ 
+ /// draft.hip's DraftRows: rows of a window by value (n 0: in order).
+ pub const Rows = extern struct { n: c_int = 0, rows: [most_rows]c_int = @splat(0) };
+@@ -27,6 +28,19 @@ pub const Rows = extern struct { n: c_int = 0, rows: [most_rows]c_int = @splat(0
+ /// draft.hip's DraftSegment: a stream's drafter ring, its context's first position and the block's first position.
+ pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
+ 
++/// draft.hip's DraftGatherItem / DraftGatherBatch.
++pub const GatherItem = extern struct { ring: u64 = 0, start: i64 = 0, r: c_int = 0, out_row: c_int = 0, n: c_int = 0, pad: c_int = 0 };
++pub const GatherBatch = extern struct { count: c_int = 0, pad: c_int = 0, items: [batch_max]GatherItem = @splat(.{}) };
++
++/// draft.hip's DraftRingPutItem / DraftRingPutBatch.
++pub const RingPutItem = extern struct { rk: u64 = 0, rv: u64 = 0, pos0: i64 = 0, in_row: c_int = 0, n: c_int = 0 };
++pub const RingPutBatch = extern struct { count: c_int = 0, pad: c_int = 0, items: [batch_max]RingPutItem = @splat(.{}) };
++
++comptime {
++    std.debug.assert(@sizeOf(GatherItem) == 32 and @sizeOf(GatherBatch) == 8 + batch_max * 32);
++    std.debug.assert(@sizeOf(RingPutItem) == 32 and @sizeOf(RingPutBatch) == 8 + batch_max * 32);
++}
++
+ /// The fp32 partials of `rows` rows of `heads` heads: max and sum `chunks` a head, then the unnormalized outputs.
+ pub const Partials = struct {
+     m: u64,
+@@ -46,7 +60,9 @@ pub const Partials = struct {
+ 
+ pub const Fns = struct {
+     gather: Function,
++    gather_batch: Function,
+     ring_put: Function,
++    ring_put_batch: Function,
+     dyn_conv: Function,
+     mask_rows: Function,
+     attn_partial: Function,
+@@ -55,7 +71,9 @@ pub const Fns = struct {
+     pub fn load(m: Module) Error!Fns {
+         return .{
+             .gather = try m.function("tf_draft_gather"),
++            .gather_batch = try m.function("tf_draft_gather_batch"),
+             .ring_put = try m.function("tf_draft_ring_put"),
++            .ring_put_batch = try m.function("tf_draft_ring_put_batch"),
+             .dyn_conv = try m.function("tf_draft_dyn_conv"),
+             .mask_rows = try m.function("tf_draft_mask_rows"),
+             .attn_partial = try m.function("tf_draft_attn_partial"),
+@@ -84,6 +102,31 @@ pub fn gather(l: *const Launcher, ring: u64, ring_rows: usize, start: u64, rows:
+     try l.go(l.draft.gather, dim(n, 1, 1), dim(256, 1, 1), 0, s, &a);
+ }
+ 
++/// Batched contiguous tap gather over up to `batch_max` slices in one launch.
++pub fn gatherBatch(l: *const Launcher, batch: GatherBatch, total_rows: usize, words: usize, out: u64, s: S) Error!void {
++    if (total_rows == 0 or batch.count <= 0) return;
++    if (batch.count > batch_max or words == 0) return invalid("draft gather batch");
++    var a: Args = .{};
++    try a.add(batch);
++    try a.add(@as(c_int, @intCast(words)));
++    try a.add(out);
++    try l.go(l.draft.gather_batch, dim(total_rows, 1, 1), dim(256, 1, 1), 0, s, &a);
++}
++
++/// Batched ring put over up to `batch_max` slices for one layer in one launch.
++pub fn ringPutBatch(l: *const Launcher, keys: u64, values: u64, kind: c_int, batch: RingPutBatch, total_rows: usize, width: usize, ring_rows: usize, s: S) Error!void {
++    if (total_rows == 0 or batch.count <= 0) return;
++    if (batch.count > batch_max or width == 0 or ring_rows == 0) return invalid("draft ring put batch");
++    var a: Args = .{};
++    try a.add(keys);
++    try a.add(values);
++    try a.add(kind);
++    try a.add(batch);
++    try a.add(@as(c_int, @intCast(width)));
++    try a.add(@as(c_int, @intCast(ring_rows)));
++    try l.go(l.draft.ring_put_batch, dim(total_rows, 1, 1), dim(256, 1, 1), 0, s, &a);
++}
++
+ /// ringPut's shapes: no more rows than ring slots, a nonzero width, and a first position within i64.
+ pub fn ringPutFits(rows: usize, width: usize, pos0: u64, ring_rows: usize) bool {
+     return ring_rows >= rows and width != 0 and pos0 <= std.math.maxInt(i64);
+diff --git a/zig/src/hip/launches/mg_attention.zig b/zig/src/hip/launches/mg_attention.zig
+index c07143ad00..86cea35d92 100644
+--- a/zig/src/hip/launches/mg_attention.zig
++++ b/zig/src/hip/launches/mg_attention.zig
+@@ -309,11 +309,21 @@ pub const Chunk = struct {
+     window: u32 = 0,
+ };
+ 
++/// Pages a chunk at `p0..p0 + rows - 1` and its sliding window read or write: none alias when `wrap >= spanPages`.
++pub fn spanPages(p0: u32, rows: u32, window: u32) u32 {
++    if (rows == 0 or window == 0) return 0;
++    const first = (p0 -| (window - 1)) / page;
++    const last = (p0 + rows - 1) / page;
++    return last - first + 1;
++}
++
+ fn chunkOk(pool: Pool, c: Chunk) bool {
+     if (c.rows == 0 or @as(u64, c.p0) + c.rows > std.math.maxInt(c_int) or c.window > std.math.maxInt(c_int)) return false;
+     if (!rowsOk(c.q, c.q_ld, q_width) or !rowsOk(c.out, c.o_ld, q_width) or c.table == 0 or c.table % 4 != 0) return false;
+     if (c.gate != 0 and !rowsOk(c.gate, c.g_ld, q_width)) return false;
+-    return poolOk(pool, c.window, c.rows);
++    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or !scalesOk(pool)) return false;
++    if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
++    return pool.wrap == 0 or (c.window > 0 and pool.wrap >= spanPages(c.p0, c.rows, c.window) and pool.wrap <= std.math.maxInt(c_int));
+ }
+ 
+ /// Prefill of one sequence's chunk with its keys already in the pool: grid (ceil(rows / 8), 2), 256 threads.
+@@ -548,6 +558,10 @@ test "mg attention workspace and ring sizes" {
+     try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
+     try std.testing.expectEqual(@as(u32, 33), ringPages(2048, 1));
+     try std.testing.expectEqual(@as(u32, 34), ringPages(2048, 16));
++    try std.testing.expectEqual(@as(u32, 8), spanPages(0, 512, 2048));
++    try std.testing.expectEqual(@as(u32, 32), spanPages(0, 2048, 2048));
++    try std.testing.expectEqual(@as(u32, 3), spanPages(168, 2, 2048));
++    try std.testing.expectEqual(@as(u32, 37), spanPages(5000, 256, 2048));
+     try std.testing.expectEqual(@as(usize, 2 * 10 * 16384), poolBytes(10, .bf16));
+     try std.testing.expectEqual(@as(usize, 2 * 10 * 8192), poolBytes(10, .fp8));
+     try std.testing.expectEqual(@as(usize, 2 * 10 * 256), scaleBytes(10));
+diff --git a/zig/src/hip/ops/draft.zig b/zig/src/hip/ops/draft.zig
+index 0df8d0aca2..19e34f52f8 100644
+--- a/zig/src/hip/ops/draft.zig
++++ b/zig/src/hip/ops/draft.zig
+@@ -8,7 +8,10 @@ const Tensor = t.Tensor;
+ 
+ pub const head = launches.head;
+ pub const most_rows = launches.most_rows;
++pub const batch_max = launches.batch_max;
+ pub const Segment = launches.Segment;
++pub const GatherBatch = launches.GatherBatch;
++pub const RingPutBatch = launches.RingPutBatch;
+ pub const Partials = launches.Partials;
+ pub const Attention = launches.Attention;
+ 
+@@ -28,6 +31,18 @@ pub fn gatherRows(o: Ops, ring: u64, ring_rows: usize, start: u64, rows: []const
+     try launches.gather(o.l, ring, ring_rows, start, rows, rows.len, width / 2, out, o.stream);
+ }
+ 
++/// Batched contiguous tap gather of up to `batch_max` stream slices into `out` in one launch.
++pub fn gatherTapsBatch(o: Ops, batch: GatherBatch, total_rows: usize, width: usize, out: u64) Error!void {
++    if (width % 2 != 0) return error.BadShape;
++    try launches.gatherBatch(o.l, batch, total_rows, width / 2, out, o.stream);
++}
++
++/// Batched ringPut of up to `batch_max` stream slices for one layer in one launch.
++pub fn ringPutBatch(o: Ops, keys: u64, values: Tensor, batch: RingPutBatch, total_rows: usize, width: usize, ring_rows: usize) Error!void {
++    try half(values);
++    try launches.ringPutBatch(o.l, keys, values.ptr, @backingInt(values.kind), batch, total_rows, width, ring_rows, o.stream);
++}
++
+ /// keys (fp32, from qkRope) and values of `rows` rows of `width` into a layer's rings at (pos0 + i) % ring_rows.
+ pub fn ringPut(o: Ops, keys: u64, values: Tensor, k_ring: u64, v_ring: u64, rows: usize, width: usize, pos0: u64, ring_rows: usize) Error!void {
+     try half(values);
+diff --git a/zig/src/hip_serve/backend.zig b/zig/src/hip_serve/backend.zig
+index 14023f56e1..da58ed62eb 100644
+--- a/zig/src/hip_serve/backend.zig
++++ b/zig/src/hip_serve/backend.zig
+@@ -203,6 +203,7 @@ pub fn Backend(comptime F: type) type {
+     return struct {
+         /// Whether the family declares its prompt rows the same at any cut: its steps then take the host's row cap.
+         const cuts_anywhere = @hasDecl(F, "chunk_invariant") and F.chunk_invariant;
++        const has_many = @hasDecl(F, "prefillMany");
+ 
+         pub fn backend(h: *F) be.Backend {
+             return .{ .ptr = h, .vtable = &vtable, .chunk_invariant = cuts_anywhere };
+@@ -212,6 +213,9 @@ pub fn Backend(comptime F: type) type {
+             .prefill = prefillFn,
+             .prefill_step = prefillStepFn,
+             .cancel_prefill = if (@hasField(F, "prefix")) cancelPrefillFn else null,
++            .prefill_many = if (has_many) prefillManyFn else null,
++            .many_rows = if (has_many and @hasDecl(F, "many_rows")) F.many_rows else 0,
++            .many_streams = if (has_many and @hasDecl(F, "many_streams")) F.many_streams else 0,
+             .first = firstFn,
+             .first_masked = firstMaskedFn,
+             .held = heldTokensFn,
+@@ -248,6 +252,10 @@ pub fn Backend(comptime F: type) type {
+             try h.keepCut(lane, s.prompt(), f.at);
+         }
+ 
++        fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
++            return of(ptr).prefillMany(ss);
++        }
++
+         /// One chunk of the prompt pass, to the next cut, `max_rows` or the end; the last draws the first token.
+         fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
+             const h = of(ptr);
+@@ -277,13 +285,14 @@ pub fn Backend(comptime F: type) type {
+                     h.drawer().vocab,
+                 );
+                 const keep = if (s.grammar != null) lane.first_row else null;
+-                _ = h.streams.drawn.take(try h.finish(
++                const handle = h.streams.drawn.take(try h.finish(
+                     lane,
+                     prompt,
+                     f.at,
+                     .{ .sampling = sampling(s), .position = prompt.len, .keep = keep },
+                     cancel,
+                 ));
++                if (comptime @hasField(@TypeOf(lane.*), "first_handle")) lane.first_handle = handle;
+                 lane.fill = null;
+                 s.fill_at.store(@intCast(to), .monotonic);
+                 return true;
+@@ -304,6 +313,11 @@ pub fn Backend(comptime F: type) type {
+                 std.log.err("first draw at {d}, the prompt has {d} tokens", .{ position, s.prompt_len });
+                 return error.PositionMismatch;
+             }
++            if (h.streams.map.get(s)) |lane| {
++                if (comptime @hasField(@TypeOf(lane.*), "first_handle")) {
++                    if (lane.first_handle) |handle| return handle;
++                }
++            }
+             return h.streams.drawn.last();
+         }
+ 
+diff --git a/zig/src/hip_serve/draft/context.zig b/zig/src/hip_serve/draft/context.zig
+index 3a72958290..d28b11a9c1 100644
+--- a/zig/src/hip_serve/draft/context.zig
++++ b/zig/src/hip_serve/draft/context.zig
+@@ -16,6 +16,8 @@ pub const Ctx = struct {
+     end: u64 = 0,
+     held: [most_held]u32 = undefined,
+     held_n: usize = 0,
++    probs: [most_held]f64 = undefined,
++    greedy: bool = false,
+     parents: [most_held]i32 = undefined,
+     own: [most_held]f64 = undefined,
+     grown: usize = 0,
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 46fc1c9d06..0eb42c4995 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -109,6 +109,8 @@ pub const Draft = struct {
+     /// Whole-block hold passes by stream count (timeHolds): how a full_block target's rounds price holding streams.
+     holds: [hold_counts.len]lanes.depth.HoldCost = undefined,
+     n_holds: usize = 0,
++    /// One absorb pass's measured ms (used with lazy_rows so depth-0 rounds skip absorb).
++    absorb_ms: f64 = 0,
+     times: Times = .{},
+     shortlist_on: bool = false,
+     graphs: frame.Graphs = undefined,
+@@ -186,6 +188,16 @@ pub const Draft = struct {
+         };
+         d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else if (t.full_block) fixedStepMs(quickest[1], c.block - 1) else stepMs(quickest[0], quickest[1], c.block);
+         std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
++        // Time a small absorb pass so lazy_rows pricing accounts for deferred absorb cost.
++        var abs_best = std.math.inf(f64);
++        for (0..4) |_| {
++            owned.ctx.clear();
++            const t0 = std.Io.Clock.awake.now(io);
++            try absorbs.run(d, &.{d.blankRow(&owned.ctx)});
++            try d.t.stream.synchronize();
++            abs_best = @min(abs_best, ms(io, t0));
++        }
++        d.absorb_ms = abs_best;
+         owned.ctx.clear();
+         try d.pool.append(gpa, owned);
+         d.times = .{};
+@@ -278,14 +290,16 @@ pub const Draft = struct {
+         d.gpa.destroy(o);
+     }
+ 
+-    /// Whole-block holds of 1, 2, 4, 8 and 16 pooled contexts at once (as many as the pool and a frame hold), timed.
++    /// Whole-block holds timed at `hold_counts`, with graphs pre-captured for every stream count in 1..cap.
+     pub fn timeHolds(d: *Draft) !void {
+         if (!d.t.full_block) return;
+-        var items: [hold_counts[hold_counts.len - 1]]dr.Hold = undefined;
+-        var contexts: [items.len]*Ctx = undefined;
++        const cap = @min(d.pool.items.len, d.frame_streams);
++        var items: [max_streams]dr.Hold = undefined;
++        var contexts: [max_streams]*Ctx = undefined;
+         d.n_holds = 0;
+-        for (hold_counts) |n| {
+-            if (n > d.pool.items.len or n > d.frame_streams) break;
++        for (1..cap + 1) |n| {
++            const timed_n = std.mem.indexOfScalar(usize, &hold_counts, n) != null;
++            if (!timed_n and !d.t.graphs) continue;
+             for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
+                 ctx.* = &o.ctx;
+                 o.ctx.clear();
+@@ -293,12 +307,13 @@ pub const Draft = struct {
+                 it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
+             }
+             var quickest = std.math.inf(f64);
+-            for (0..4) |_| {
++            for (0..if (timed_n) @as(usize, 4) else 2) |_| {
+                 const t0 = std.Io.Clock.awake.now(d.io);
+                 try d.frames(items[0..n], contexts[0..n]);
+                 quickest = @min(quickest, ms(d.io, t0));
+             }
+             for (d.pool.items[0..n]) |o| o.ctx.clear();
++            if (!timed_n) continue;
+             d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = quickest };
+             d.n_holds += 1;
+             std.log.info("dflash2 hip: whole-block hold of {d} streams {d:.2} ms", .{ n, quickest });
+@@ -349,6 +364,7 @@ pub const Draft = struct {
+         for (contexts) |ctx| {
+             ctx.held_n = 0;
+             ctx.grown = 0;
++            ctx.greedy = false;
+         }
+         // a frame's regions are its own (an absorb's positions may still be going up); it waits at its end
+         const ids = std.mem.bytesAsSlice(u32, st[l.ids..][0 .. 4 * B]);
+@@ -409,8 +425,9 @@ pub const Draft = struct {
+                 ctx.grown = if (limit > 0) try select.grow(context.most_held + 1, cand, it.pending, per, limit, &ctx.held, &ctx.parents, &ctx.own) else 0;
+                 ctx.held_n = ctx.grown;
+             } else {
+-                try select.chain(cand, it.pending, ctx.held[0..per]);
++                try select.chainProbs(cand, it.pending, ctx.held[0..per], ctx.probs[0..per]);
+                 ctx.held_n = @min(it.depth, per);
++                ctx.greedy = it.sampling == null;
+             }
+         }
+     }
+@@ -450,7 +467,11 @@ pub const Draft = struct {
+             .window_costs = costs,
+             .lane_costs = costs,
+             .tree_nodes = @intCast(d.tree_nodes),
++            .chances = d.tree_nodes == 0,
++            .slack = if (d.tree_nodes == 0 and d.t.full_block) @intCast(d.c.block - 1) else 0,
+             .hold_costs = d.holds[0..d.n_holds],
++            .lazy_rows = dr.owed_max,
++            .absorb_ms = d.absorb_ms,
+             .prompt_reach = d.c.promptReach(),
+         };
+     }
+@@ -530,10 +551,19 @@ pub const Draft = struct {
+     fn chancesFn(p: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+         const d = cast(p);
+         const owned = d.streams.get(s) orelse return error.UnknownStream;
+-        if (owned.ctx.grown == 0 or out.len > owned.ctx.grown) return false;
+-        const sampled = s.sampling != null;
+-        for (out, owned.ctx.parents[0..out.len], owned.ctx.own[0..out.len]) |*o, parent, own| {
+-            o.* = d.landing.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
++        if (owned.ctx.grown > 0) {
++            if (out.len > owned.ctx.grown) return false;
++            const sampled = s.sampling != null;
++            for (out, owned.ctx.parents[0..out.len], owned.ctx.own[0..out.len]) |*o, parent, own| {
++                o.* = d.landing.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
++            }
++            return true;
++        }
++        if (!owned.ctx.greedy or owned.ctx.held_n == 0 or out.len > owned.ctx.held_n) return false;
++        var reach: f64 = 1;
++        for (out, owned.ctx.probs[0..out.len]) |*o, prob| {
++            reach *= prob;
++            o.* = reach;
+         }
+         return true;
+     }
+diff --git a/zig/src/hip_serve/draft/frame.zig b/zig/src/hip_serve/draft/frame.zig
+index 3e79b005c9..4fb7e9c811 100644
+--- a/zig/src/hip_serve/draft/frame.zig
++++ b/zig/src/hip_serve/draft/frame.zig
+@@ -98,13 +98,40 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
+     const n = partRows(parts);
+     const width = c.n_taps * c.hidden;
+     const taps = try take(o, net.act, n * width);
++    var all_contig = parts.len > 1;
++    for (parts) |p| if (p.rows != null) {
++        all_contig = false;
++        break;
++    };
+     var at: usize = 0;
+-    for (parts) |p| {
+-        const out = taps.ptr + at * width * net.act.size();
+-        if (p.rows) |rs| {
+-            try dops.gatherRows(o, p.taps, p.tap_rows, p.start, rs, width, out);
+-        } else try dops.gatherTaps(o, p.taps, p.tap_rows, p.start, p.n, width, out);
+-        at += p.n;
++    if (all_contig) {
++        var pi: usize = 0;
++        while (pi < parts.len) {
++            const take_n = @min(dops.batch_max, parts.len - pi);
++            var batch: dops.GatherBatch = .{ .count = @intCast(take_n) };
++            var sub_rows: usize = 0;
++            for (parts[pi..][0..take_n], 0..) |p, bi| {
++                batch.items[bi] = .{
++                    .ring = p.taps,
++                    .start = @intCast(p.start),
++                    .r = @intCast(p.tap_rows),
++                    .out_row = @intCast(sub_rows),
++                    .n = @intCast(p.n),
++                };
++                sub_rows += p.n;
++            }
++            try dops.gatherTapsBatch(o, batch, sub_rows, width, taps.ptr + at * width * net.act.size());
++            at += sub_rows;
++            pi += take_n;
++        }
++    } else {
++        for (parts) |p| {
++            const out = taps.ptr + at * width * net.act.size();
++            if (p.rows) |rs| {
++                try dops.gatherRows(o, p.taps, p.tap_rows, p.start, rs, width, out);
++            } else try dops.gatherTaps(o, p.taps, p.tap_rows, p.start, p.n, width, out);
++            at += p.n;
++        }
+     }
+     const th = try o.project(taps, net.w.fc, n, false);
+     const thn = try take(o, net.act, n * c.hidden);
+@@ -120,12 +147,37 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
+             .{ try o.project(thn, l.k, n, false), try o.project(thn, l.v, n, false) };
+         const k32 = try o.arena.of(f32, n * kvw);
+         try o.qkRope(keys, kvw, head, l.k_norm, c.eps, n, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
+-        at = 0;
+-        for (parts) |p| {
+-            const r = rings(c, p.ring, i);
+-            const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
+-            try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
+-            at += p.n;
++        if (parts.len > 1) {
++            at = 0;
++            var pi: usize = 0;
++            while (pi < parts.len) {
++                const take_n = @min(dops.batch_max, parts.len - pi);
++                var batch: dops.RingPutBatch = .{ .count = @intCast(take_n) };
++                var sub_rows: usize = 0;
++                for (parts[pi..][0..take_n], 0..) |p, bi| {
++                    const r = rings(c, p.ring, i);
++                    batch.items[bi] = .{
++                        .rk = r[0],
++                        .rv = r[1],
++                        .pos0 = @intCast(p.put),
++                        .in_row = @intCast(sub_rows),
++                        .n = @intCast(p.n),
++                    };
++                    sub_rows += p.n;
++                }
++                const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
++                try dops.ringPutBatch(o, k32 + at * kvw * 4, v, batch, sub_rows, kvw, c.ringRows());
++                at += sub_rows;
++                pi += take_n;
++            }
++        } else {
++            at = 0;
++            for (parts) |p| {
++                const r = rings(c, p.ring, i);
++                const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
++                try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
++                at += p.n;
++            }
+         }
+     }
+ }
+diff --git a/zig/src/hip_serve/draft/select.zig b/zig/src/hip_serve/draft/select.zig
+index 507c46f54a..aa6bb7c1a8 100644
+--- a/zig/src/hip_serve/draft/select.zig
++++ b/zig/src/hip_serve/draft/select.zig
+@@ -5,6 +5,7 @@ const config = @import("config.zig");
+ 
+ pub const Candidates = walker.Candidates;
+ pub const chain = walker.chain;
++pub const chainProbs = walker.chainProbs;
+ pub const grow = walker.grow;
+ pub const Landing = walker.Landing;
+ pub const nodes = walker.nodes;

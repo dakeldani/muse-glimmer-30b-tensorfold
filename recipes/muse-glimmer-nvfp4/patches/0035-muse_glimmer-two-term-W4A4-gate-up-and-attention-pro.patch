@@ -1,0 +1,730 @@
+From 47b4b58208b8bd6f8923f3b38f226aaca0a0ee34 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:33:06 +0700
+Subject: [PATCH 035/146] muse_glimmer: two-term W4A4 gate|up and attention
+ projections, mainloop split
+
+TF_MG_MLP4=two runs prompt gate|up on two-term rows (hi + lo NVFP4 on one per-token g) through the new
+tf_mg4_gemm2_swiglu (Wide2, tf_swiglu_rows epilogue); down follows TF_MG_DOWN4. TF_MG_ATTN4=two takes prompt
+qkvg and o on two-term rows through tf_mg4_gemm2 / _narrow. Decode rows and the W4A16 path are unchanged.
+
+Not bit-exact with W4A16: last-row KL vs BF16 on Track 1's 60 / lane P's 72 prompts is 0.0848 / 0.0192 for
+TF_MG_MLP4=two TF_MG_DOWN4=two against W4A16's 0.0845 / 0.0199 (paired layer-0 control 0.0863 / 0.0199);
+attention on two-term rows is 0.0925 on the 60. Cold 8K / 32K / 128K at 4096-row passes: 4.54 / 19.9 / 109 s
+against W4A16's 5.89 / 25.5 / 131 s.
+
+gemm() is now Mainloop<G, OUT>::run (A x B^T, term 0 then term 1 each 64-input step into one accumulator)
+plus the epilogue, so the mainloop can be swapped without touching format, quantizers or epilogue; the
+existing kernels keep their bits (contract gates, served hashes) at 1-2 fewer registers, as recorded.
+---
+ zig/kernels/cuda/muse_glimmer_w4a4.cu         | 228 ++++++++++--------
+ .../core/contract/muse_glimmer_records.zig    |   9 +-
+ .../families/muse_glimmer/cuda_q/forward.zig  |  35 ++-
+ .../families/muse_glimmer/cuda_q/kernels.zig  |  56 +++--
+ .../environment_muse_glimmer_rules.zig        |   3 +-
+ .../environment_muse_glimmer_valid.zig        |   3 +
+ zig/tests/cuda/contract_muse_glimmer_gemm.zig |  63 +++--
+ 7 files changed, 251 insertions(+), 146 deletions(-)
+
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4.cu b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+index d5f5da631b..0692fa2e00 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4.cu
++++ b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+@@ -140,6 +140,129 @@ struct Geo {
+     static_assert(BM == 128 && STAGES >= 3, "tf_mg4_quant 128-row blocks; a stage refilled one step before its use");
+ };
+ 
++// One A plane (TERMS = G::PAIR: plane 1 the two-term residual) by B: the operands, K and the tile origin.
++struct Operands {
++    const uint8_t* codes;  // A codes, put()'s 128-row tiles, TERMS 64-input steps a K step
++    const uint8_t* xs;     // A e4m3 scales, the same tiles
++    const uint32_t* w;     // B qmm.pack words; SWIGLU: gate's, up's in w2
++    const uint8_t* ws;
++    const uint32_t* w2;
++    const uint8_t* ws2;
++    int M, N, K;
++};
++
++// acc = tile A x B^T, term 0 then 1 each 64-input step into one accumulator (contract order); lane K may swap it.
++template <class G, int OUT>
++struct Mainloop {
++    __device__ __forceinline__ static void run(const Operands& o, int m0, int n0,
++                                               float (&acc)[G::MT][G::NT][4]) {
++        const uint8_t* __restrict__ codes = o.codes;
++        const uint8_t* __restrict__ xs = o.xs;
++        const uint32_t* __restrict__ w = o.w;
++        const uint8_t* __restrict__ ws = o.ws;
++        const uint32_t* __restrict__ w2 = o.w2;
++        const uint8_t* __restrict__ ws2 = o.ws2;
++        const int N = o.N, K = o.K;
++        constexpr int BM = G::BM, STAGES = G::STAGES, KS = G::KS, PAIR = G::PAIR;
++        constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES, WM = G::WM, WN = G::WN;
++        using Stage = typename G::Stage;
++        extern __shared__ __align__(128) unsigned char smem_raw[];
++        Stage* st = reinterpret_cast<Stage*>(smem_raw);
++        const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
++        const int wm = warp / WN, wn = warp % WN;
++        const int KG = K / 64, NBt = (N + 63) / 64, steps = KG / KS;
++        const int rt = m0 / BM;
++        const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
++        const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
++        if (tid == 0) {
++#pragma unroll
++            for (int s = 0; s < STAGES; ++s) {
++                mbar_init(full + s * 8, 1);
++                mbar_init(empty + s * 8, G::WARPS);
++            }
++            asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
++        }
++        __syncthreads();
++        tf_common::pdl_wait();
++        // warp 0 fills stages, lane c copying piece c: codes, row scales, NB weight tiles, NB weight scale tiles
++        constexpr int PIECES = 2 + 2 * NB;
++        static_assert(PIECES <= 32, "a lane a piece");
++        const uint8_t* src = nullptr;
++        uint32_t dst = 0, stride = 0;
++        uint64_t pol = 0;
++        if (warp == 0 && lane < PIECES) {
++            if (lane < 2) {
++                stride = (lane == 0 ? 4096 : 512) * PAIR;
++                src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
++                dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
++                pol = tf_common::l2_evict_last_policy();
++            } else {
++                const int bt = (lane - 2) % NB, sc = (lane - 2) / NB;
++                const bool second = OUT == SWIGLU && bt >= NB / 2;
++                const int tile = min(n0 / 64 + (OUT == SWIGLU ? bt % (NB / 2) : bt), NBt - 1);
++                stride = sc ? 256 : 2048;
++                src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
++                      static_cast<size_t>(tile) * KG * stride;
++                dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
++                pol = tf_common::l2_evict_first_policy();
++            }
++        }
++        auto issue = [&](int s, int step) {  // warp 0, converged
++            const uint32_t bar = full + s * 8;
++            if (lane == 0) mbar_expect(bar, BYTES);
++            __syncwarp();
++            if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, KS * stride, bar, pol);
++        };
++        if (warp == 0)
++#pragma unroll
++            for (int s = 0; s < STAGES - 1; ++s)
++                if (s < steps) issue(s, s);
++#pragma unroll
++        for (int i = 0; i < MT; ++i)
++#pragma unroll
++            for (int j = 0; j < NT; ++j)
++#pragma unroll
++                for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
++        for (int step = 0; step < steps; ++step) {
++            const int s = step % STAGES;
++            mbar_wait(full + s * 8, (step / STAGES) & 1);
++            const Stage& p = st[s];
++#pragma unroll
++            for (int u = 0; u < KS; ++u) {
++                uint2 b[NT];
++                uint32_t sb[NT];
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    const int nt = G::template frag<OUT>(wn, j);
++                    b[j] = frag_b(&p.b[nt >> 3][u][(nt & 7) * 32], g, t);
++                    sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
++                }
++#pragma unroll
++                for (int i = 0; i < MT; ++i) {
++                    const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
++#pragma unroll
++                    for (int h = 0; h < PAIR; ++h) {
++                        uint32_t a[4];
++                        qmm_frag::ldmatrix4(a, &p.a[u * PAIR + h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
++                        const uint32_t sa = p.sa[u * PAIR + h][r0 + g + (t & 1) * 8];
++#pragma unroll
++                        for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
++                    }
++                }
++            }
++            __syncwarp();
++            if (lane == 0) mbar_arrive(empty + s * 8);
++            // refill the slot step - 1 used, for step + STAGES - 1: its warps are most likely done with it by now
++            const int next = step + STAGES - 1;
++            if (warp == 0 && next < steps) {
++                const int ns = next % STAGES;
++                if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
++                issue(ns, next);
++            }
++        }
++    }
++};
++
+ // y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
+ template <class G, int OUT>
+ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+@@ -147,107 +270,15 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
+                                           const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                           const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+                                           int M, int N, int K, int group) {
+-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, STAGES = G::STAGES, KS = G::KS, PAIR = G::PAIR;
+-    constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES;
++    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
+     static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
+-    using Stage = typename G::Stage;
+-    extern __shared__ __align__(128) unsigned char smem_raw[];
+-    Stage* st = reinterpret_cast<Stage*>(smem_raw);
+-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+-    const int wm = warp / WN, wn = warp % WN;
+-    const int KG = K / 64, NBt = (N + 63) / 64, steps = KG / KS;
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
++    const int wm = warp / G::WN, wn = warp % G::WN;
+     constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
+     const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
+-    const int m0 = at.x, n0 = at.y, rt = m0 / BM;
+-    const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
+-    const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
+-    if (tid == 0) {
+-#pragma unroll
+-        for (int s = 0; s < STAGES; ++s) {
+-            mbar_init(full + s * 8, 1);
+-            mbar_init(empty + s * 8, G::WARPS);
+-        }
+-        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+-    }
+-    __syncthreads();
+-    tf_common::pdl_wait();
+-    // warp 0 fills stages, lane c copying piece c: codes, row scales, NB weight tiles, NB weight scale tiles
+-    constexpr int PIECES = 2 + 2 * NB;
+-    static_assert(PIECES <= 32, "a lane a piece");
+-    const uint8_t* src = nullptr;
+-    uint32_t dst = 0, stride = 0;
+-    uint64_t pol = 0;
+-    if (warp == 0 && lane < PIECES) {
+-        if (lane < 2) {
+-            stride = (lane == 0 ? 4096 : 512) * PAIR;
+-            src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
+-            dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
+-            pol = tf_common::l2_evict_last_policy();
+-        } else {
+-            const int bt = (lane - 2) % NB, sc = (lane - 2) / NB;
+-            const bool second = OUT == SWIGLU && bt >= NB / 2;
+-            const int tile = min(n0 / 64 + (OUT == SWIGLU ? bt % (NB / 2) : bt), NBt - 1);
+-            stride = sc ? 256 : 2048;
+-            src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
+-                  static_cast<size_t>(tile) * KG * stride;
+-            dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
+-            pol = tf_common::l2_evict_first_policy();
+-        }
+-    }
+-    auto issue = [&](int s, int step) {  // warp 0, converged
+-        const uint32_t bar = full + s * 8;
+-        if (lane == 0) mbar_expect(bar, BYTES);
+-        __syncwarp();
+-        if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, KS * stride, bar, pol);
+-    };
+-    if (warp == 0)
+-#pragma unroll
+-        for (int s = 0; s < STAGES - 1; ++s)
+-            if (s < steps) issue(s, s);
++    const int m0 = at.x, n0 = at.y;
+     float acc[MT][NT][4];
+-#pragma unroll
+-    for (int i = 0; i < MT; ++i)
+-#pragma unroll
+-        for (int j = 0; j < NT; ++j)
+-#pragma unroll
+-            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+-    for (int step = 0; step < steps; ++step) {
+-        const int s = step % STAGES;
+-        mbar_wait(full + s * 8, (step / STAGES) & 1);
+-        const Stage& p = st[s];
+-#pragma unroll
+-        for (int u = 0; u < KS; ++u) {
+-            uint2 b[NT];
+-            uint32_t sb[NT];
+-#pragma unroll
+-            for (int j = 0; j < NT; ++j) {
+-                const int nt = G::template frag<OUT>(wn, j);
+-                b[j] = frag_b(&p.b[nt >> 3][u][(nt & 7) * 32], g, t);
+-                sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
+-            }
+-#pragma unroll
+-            for (int i = 0; i < MT; ++i) {
+-                const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
+-#pragma unroll
+-                for (int h = 0; h < PAIR; ++h) {
+-                    uint32_t a[4];
+-                    qmm_frag::ldmatrix4(a, &p.a[u * PAIR + h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+-                    const uint32_t sa = p.sa[u * PAIR + h][r0 + g + (t & 1) * 8];
+-#pragma unroll
+-                    for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+-                }
+-            }
+-        }
+-        __syncwarp();
+-        if (lane == 0) mbar_arrive(empty + s * 8);
+-        // refill the slot step - 1 used, for step + STAGES - 1: its warps are most likely done with it by now
+-        const int next = step + STAGES - 1;
+-        if (warp == 0 && next < steps) {
+-            const int ns = next % STAGES;
+-            if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
+-            issue(ns, next);
+-        }
+-    }
++    Mainloop<G, OUT>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc);
+     tf_common::pdl_launch();
+ #pragma unroll
+     for (int i = 0; i < MT; ++i)
+@@ -391,6 +422,9 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2(TF
+ extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Narrow2, tf_mg4::BF16>(TF_MG4_PASS);
+ }
++extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
++    tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::SWIGLU>(TF_MG4_PASS);
++}
+ extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
+ }
+diff --git a/zig/src/core/contract/muse_glimmer_records.zig b/zig/src/core/contract/muse_glimmer_records.zig
+index 5a31d0fbd9..a449e4161b 100644
+--- a/zig/src/core/contract/muse_glimmer_records.zig
++++ b/zig/src/core/contract/muse_glimmer_records.zig
+@@ -16,9 +16,9 @@ pub const cuda = [_]R{
+     },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 214, .static = 0, .bound = 256 }, .{ .regs = 214, .static = 0, .bound = 256 }, .{ .regs = 214, .static = 0, .bound = 256 }, .{ .regs = 214, .static = 0, .bound = 256 }, .{ .regs = 214, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_narrow", .threads = 256, .dynamic = 92224, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 194, .static = 0, .bound = 256 }, .{ .regs = 194, .static = 0, .bound = 256 }, .{ .regs = 194, .static = 0, .bound = 256 }, .{ .regs = 194, .static = 0, .bound = 256 }, .{ .regs = 194, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_swiglu", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 209, .static = 0, .bound = 256 }, .{ .regs = 209, .static = 0, .bound = 256 }, .{ .regs = 209, .static = 0, .bound = 256 }, .{ .regs = 209, .static = 0, .bound = 256 }, .{ .regs = 209, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 213, .static = 0, .bound = 256 }, .{ .regs = 213, .static = 0, .bound = 256 }, .{ .regs = 213, .static = 0, .bound = 256 }, .{ .regs = 213, .static = 0, .bound = 256 }, .{ .regs = 213, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_narrow", .threads = 256, .dynamic = 92224, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 192, .static = 0, .bound = 256 }, .{ .regs = 192, .static = 0, .bound = 256 }, .{ .regs = 192, .static = 0, .bound = 256 }, .{ .regs = 192, .static = 0, .bound = 256 }, .{ .regs = 192, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_swiglu", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 } } },
+     .{
+         .launch = .{ .name = "muse_glimmer tf_pattn_gqa_128", .image = "prefill_attention", .symbol = "tf_pattn_gqa_128", .threads = 128, .dynamic = 32768 },
+         .usage = .{
+@@ -31,7 +31,8 @@ pub const cuda = [_]R{
+     },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2", .threads = 256, .dynamic = 73792, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_narrow", .threads = 256, .dynamic = 80720, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 189, .static = 0, .bound = 256 }, .{ .regs = 189, .static = 0, .bound = 256 }, .{ .regs = 189, .static = 0, .bound = 256 }, .{ .regs = 189, .static = 0, .bound = 256 }, .{ .regs = 189, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_narrow", .threads = 256, .dynamic = 80720, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu", .threads = 256, .dynamic = 73792, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 } } },
+ };
+ 
+ test "Muse Glimmer records: each launch fits every SM by its measured record" {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index 9aa643a3d8..da3b99cff5 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -56,13 +56,26 @@ const Pass = struct {
+             try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
+             try p.k.act.swiglu(p.s, mg, inter, mu, inter, x.y, null, rows, inter);
+         }
+-        // TF_MG_DOWN4 takes prompt down after W4A16 gate|up too (TF_MG_MLP4=off)
++        try p.mlpDown(l, rows);
++    }
++
++    /// x.o = down(x.y): TF_MG_DOWN4 takes prompt down after W4A16 or two-term gate|up (TF_MG_MLP4=off or two).
++    fn mlpDown(p: Pass, l: wts.Layer, rows: usize) !void {
++        const x = p.m.s;
+         const ws = if (p.prompt and p.k.down4 != .off and p.k.w4a4 != null) mlpW4a4(l) else null;
+         if (ws) |w| {
+             try p.k.w4a4.?.downRows(p.s, w[2], p.k.down4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+         } else try p.project(l.mlp_down, x.y, x.o, rows);
+     }
+ 
++    /// A prompt attention projection on two-term W4A4 rows (TF_MG_ATTN4=two), or as project() takes it.
++    fn attnProject(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
++        if (p.prompt and p.k.attn4 == .two and w == .nvfp4 and kern.W4a4.eligible2(w.nvfp4)) {
++            if (p.k.w4a4) |*q| return q.rows2(p.s, w.nvfp4, x, p.m.s.q4_codes, p.m.s.q4_scales, p.m.s.q4_inv, out, rows);
++        }
++        return p.project(w, x, out, rows);
++    }
++
+     fn slidingAttn(p: Pass, idx: usize) !void {
+         const x = p.m.s;
+         const m = p.m;
+@@ -119,6 +132,15 @@ const Pass = struct {
+     }
+ };
+ 
++/// gate and up when they take two-term rows (TF_MG_MLP4=two): NVFP4, one shape.
++fn gateUpTwo(l: wts.Layer) ?[2]cuda.qmmf.Weight {
++    if (l.mlp_gate != .nvfp4 or l.mlp_up != .nvfp4) return null;
++    const g = l.mlp_gate.nvfp4;
++    const u = l.mlp_up.nvfp4;
++    const ok = kern.W4a4.eligible2(g) and kern.W4a4.eligible2(u) and g.n == u.n and g.k == u.k and g.n % 128 == 0;
++    return if (ok) .{ g, u } else null;
++}
++
+ /// The MLP's three NVFP4 weights when they take the W4A4 prompt path.
+ fn mlpW4a4(l: wts.Layer) ?[3]cuda.qmmf.Weight {
+     if (l.mlp_gate != .nvfp4 or l.mlp_up != .nvfp4 or l.mlp_down != .nvfp4) return null;
+@@ -304,7 +326,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         var ld: [4]usize = .{ qw, kvw, kvw, qw };
+         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
+         if (one) |f| {
+-            try p.project(f, x.x, x.wide, rows);
++            try p.attnProject(f, x.x, x.wide, rows);
+             ld = @splat(qkvg_w);
+             at = .{ x.wide, x.wide + qw * 2, x.wide + (qw + kvw) * 2, x.wide + (qw + 2 * kvw) * 2 };
+         } else {
+@@ -356,13 +378,18 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+ 
+         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
+         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+-        try p.project(l.o, x.y, x.o, rows);
++        try p.attnProject(l.o, x.y, x.o, rows);
+         try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
+         try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+ 
+         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+         const w4a4 = if (mlp4) mlpW4a4(l) else null;
+-        if (w4a4) |ws| {
++        const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
++        if (two) |gu| {
++            // two-term gate|up rows with the SwiGLU epilogue, then down as TF_MG_DOWN4 takes it
++            try k.w4a4.?.gateUp2(s, x.x, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
++            try p.mlpDown(l, rows);
++        } else if (w4a4) |ws| {
+             if (k.mlp4 == .gate_up) {
+                 try k.w4a4.?.gateUp(s, x.x, ws[0], ws[1], x.y, x.q4_codes, x.q4_scales, rows);
+                 try p.project(l.mlp_down, x.y, x.o, rows);
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 5458202335..00770a04d4 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -67,6 +67,7 @@ pub const Kernels = struct {
+     w4a4: ?W4a4 = null,
+     down4: Down4 = .off, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
+     mlp4: Mlp4 = .prompt, // TF_MG_MLP4 at load: which MLP rows take W4A4
++    attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
+ 
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+         const d = ctx.d;
+@@ -112,6 +113,7 @@ pub const Kernels = struct {
+         k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
+         k.down4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_DOWN4", 0)));
+         k.mlp4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_MLP4", 0)));
++        k.attn4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_ATTN4", 0)));
+         return k;
+     }
+ 
+@@ -189,8 +191,10 @@ pub const Kernels = struct {
+ 
+ /// TF_MG_DOWN4: prompt down on W4A16 (default), one-term per-token W4A4 rows, or two-term (hi + lo) W4A4 rows.
+ pub const Down4 = enum(u32) { off, one, two };
+-/// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on every row, prompt and decode, W4A16 down; or W4A16 only.
+-pub const Mlp4 = enum(u32) { prompt, gate_up, off };
++/// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up.
++pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
++/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default) or on two-term W4A4 rows.
++pub const Attn4 = enum(u32) { off, two };
+ 
+ /// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
+ pub const W4a4 = struct {
+@@ -204,6 +208,7 @@ pub const W4a4 = struct {
+     gemm2: Function,
+     gemm2_narrow: Function,
+     gemm_swiglu_decode: Function,
++    gemm2_swiglu: Function,
+ 
+     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
+     pub const Scales = enum { static, token };
+@@ -224,7 +229,7 @@ pub const W4a4 = struct {
+     fn shared2(stages: u32, tiles: u32) u32 {
+         return stages * (2 * (bm * 32 + bm * 4) + tiles * (2048 + 256)) + stages * 16;
+     }
+-    /// Wide2 and Narrow2: down on two-term rows.
++    /// Wide2 (and its gate|up SwiGLU) and Narrow2: projections on two-term rows.
+     pub const smem2: u32 = shared2(4, 4);
+     pub const smem2_narrow: u32 = shared2(5, 3);
+     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
+@@ -244,6 +249,7 @@ pub const W4a4 = struct {
+             .gemm2 = try mod.function("tf_mg4_gemm2"),
+             .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
+             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
++            .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
+         };
+         try q.gemm.allowDynamicShared(smem);
+         try q.gemm_narrow.allowDynamicShared(smem_narrow);
+@@ -251,6 +257,7 @@ pub const W4a4 = struct {
+         try q.gemm2.allowDynamicShared(smem2);
+         try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
+         try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
++        try q.gemm2_swiglu.allowDynamicShared(smem2);
+         return q;
+     }
+ 
+@@ -261,6 +268,35 @@ pub const W4a4 = struct {
+             down.k % 128 == 0 and gate.n % 128 == 0 and down.n % 64 == 0;
+     }
+ 
++    /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
++    pub fn eligible2(w: cuda.qmmf.Weight) bool {
++        return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0;
++    }
++
++    /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
++    fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
++        var a: Args = .{};
++        a.add(x);
++        a.add(int(ldx));
++        a.add(int(k));
++        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
++        try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
++    }
++
++    /// out [rows, w.n] = x w^T on two-term rows: two mma a weight fragment, term 0 then 1; ~100x less row error.
++    pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
++        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
++        if ((rows + bm - 1) / bm <= narrow_rows_t) {
++            try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, w, w.scale, null, 0, out, rows);
++        } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, w, w.scale, null, 0, out, rows);
++    }
++
++    /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
++    pub fn gateUp2(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
++        try q.quantize2(s, x, gate.k, gate.k, rows, codes, sf, inv);
++        try product(s, q.gemm2_swiglu, smem2, 128, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows);
++    }
++
+     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
+     fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
+         return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);
+@@ -328,19 +364,7 @@ pub const W4a4 = struct {
+ 
+     /// out = down(y) on one-term per-token or two-term W4A4 rows (`down4` not off); codes, sf: rows to 128.
+     pub fn downRows(q: *const W4a4, s: Stream, dw: cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+-        if (down4 == .two) {
+-            // two-term rows: hi + lo NVFP4 on one global scale, two mma a weight fragment; ~100x less row error
+-            var a: Args = .{};
+-            a.add(y);
+-            a.add(int(dw.k));
+-            a.add(int(dw.k));
+-            for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+-            try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
+-            if ((rows + bm - 1) / bm <= narrow_rows_t) {
+-                try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
+-            } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
+-            return;
+-        }
++        if (down4 == .two) return q.rows2(s, dw, y, codes, sf, inv, out, rows);
+         // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
+         try q.quantize(s, .token, y, rows, dw.k, dw.act, codes, sf, inv);
+         const ad = dw.scale;
+diff --git a/zig/src/platform/environment_muse_glimmer_rules.zig b/zig/src/platform/environment_muse_glimmer_rules.zig
+index 5280124fca..e3f3da6ebf 100644
+--- a/zig/src/platform/environment_muse_glimmer_rules.zig
++++ b/zig/src/platform/environment_muse_glimmer_rules.zig
+@@ -3,5 +3,6 @@ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
+     .{ .name = "TF_MG_DOWN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "one", "two" }, .forms = "off (prompt MLP down on W4A16, the default), one (one-term per-token W4A4 rows) or two (two-term hi + lo W4A4 rows)" },
+-    .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off" }, .forms = "prompt (W4A4 gate|up on prompt rows, the default), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down) or off (W4A16)" },
++    .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off", "two" }, .forms = "prompt (W4A4 gate|up on prompt rows, the default), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down), off (W4A16) or two (two-term W4A4 gate|up on prompt rows)" },
++    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two" }, .forms = "off (prompt attention projections on W4A16, the default) or two (qkvg and o on two-term W4A4 rows)" },
+ };
+diff --git a/zig/src/platform/environment_muse_glimmer_valid.zig b/zig/src/platform/environment_muse_glimmer_valid.zig
+index 3e717fbc3d..75e7740191 100644
+--- a/zig/src/platform/environment_muse_glimmer_valid.zig
++++ b/zig/src/platform/environment_muse_glimmer_valid.zig
+@@ -12,6 +12,9 @@ fn Cases(comptime Case: type) type {
+             .{ .name = "TF_MG_MLP4", .raw = "prompt", .n = 0 },
+             .{ .name = "TF_MG_MLP4", .raw = "gate_up", .n = 1 },
+             .{ .name = "TF_MG_MLP4", .raw = "off", .n = 2 },
++            .{ .name = "TF_MG_MLP4", .raw = "two", .n = 3 },
++            .{ .name = "TF_MG_ATTN4", .raw = "off", .n = 0 },
++            .{ .name = "TF_MG_ATTN4", .raw = "two", .n = 1 },
+         };
+     };
+ }
+diff --git a/zig/tests/cuda/contract_muse_glimmer_gemm.zig b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+index 9e4db7b14e..9ccd670187 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_gemm.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+@@ -15,28 +15,33 @@ const band = 8; // kernels.zig W4a4.band
+ const eps = 0x1p-24;
+ const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+ 
+-/// tf_mg4_gemm (Wide 128x256), _narrow (Narrow 128x192), _swiglu (Wide, 128 gate + 128 up), and gemm2's two-term rows.
+-pub const Kind = enum { wide, narrow, swiglu, wide2, narrow2 };
++/// tf_mg4_gemm (Wide 128x256), _narrow (Narrow 128x192), _swiglu (Wide, 128 gate + 128 up), gemm2's two-term rows.
++pub const Kind = enum { wide, narrow, swiglu, wide2, narrow2, swiglu2 };
++
++/// The gate/up pairs: two weights, bf16(silu(gate) * up) out.
++fn paired(kind: Kind) bool {
++    return kind == .swiglu or kind == .swiglu2;
++}
+ 
+ fn cols(kind: Kind) usize {
+     return switch (kind) {
+         .wide, .wide2 => 256,
+         .narrow, .narrow2 => 192,
+-        .swiglu => 128,
++        .swiglu, .swiglu2 => 128,
+     };
+ }
+ 
+ /// Row terms a weight input: gemm2's rows hold hi then lo codes at 64-input steps 2s and 2s + 1 for weight step s.
+ fn rowTerms(kind: Kind) usize {
+-    return if (kind == .wide2 or kind == .narrow2) 2 else 1;
++    return if (kind == .wide2 or kind == .narrow2 or kind == .swiglu2) 2 else 1;
+ }
+ 
+-/// kernels.zig W4a4.smem, smem_narrow, smem2 and smem2_narrow.
++/// kernels.zig W4a4.smem, smem_narrow, smem2 (Wide2, its SwiGLU too) and smem2_narrow.
+ fn smem(kind: Kind) u32 {
+     return switch (kind) {
+         .wide, .swiglu => 82992,
+         .narrow => 92224,
+-        .wide2 => 73792,
++        .wide2, .swiglu2 => 73792,
+         .narrow2 => 80720,
+     };
+ }
+@@ -48,6 +53,7 @@ fn symbol(kind: Kind) [:0]const u8 {
+         .swiglu => "tf_mg4_gemm_swiglu",
+         .wide2 => "tf_mg4_gemm2",
+         .narrow2 => "tf_mg4_gemm2_narrow",
++        .swiglu2 => "tf_mg4_gemm2_swiglu",
+     };
+ }
+ 
+@@ -69,29 +75,37 @@ const down = [_]c.Shape{ .{ .rows = 512, .n = 6656, .k = 19968 }, .{ .rows = 129
+ // Wide takes down past 8 row tiles (W4a4.narrow_rows_t), so 1,152 rows is its least served call
+ const wide = down ++ [_]c.Shape{.{ .rows = 1152, .n = 6656, .k = 19968 }};
+ const gate_up = [_]c.Shape{ .{ .rows = 512, .n = 19968, .k = 6656 }, .{ .rows = 129, .n = 19968, .k = 6656 }, .{ .rows = 300, .n = 19968, .k = 6656 } };
++// TF_MG_ATTN4=two: qkvg (8,704 from 6,656) and o (6,656 from 4,096) on two-term rows, Narrow2 then Wide2 past 8 tiles
++const attn = [_]c.Shape{ .{ .rows = 512, .n = 8704, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 4096 } };
++const attn_wide = [_]c.Shape{ .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
++const wide2 = wide ++ attn_wide;
++const narrow2 = down ++ attn;
+ 
+-/// Down (hidden 6,656 from 19,968) and gate|up (19,968 features each from 6,656), at served prompt rows and edges.
++/// Down (hidden 6,656 from 19,968), gate|up (19,968 features each from 6,656) and attention, at served rows and edges.
+ pub fn spec(kind: Kind, control: bool) c.Spec {
+-    const n_tile: c.Tile = if (kind == .swiglu) .{ .size = 128, .step = 128, .min = 128 } else .{ .size = cols(kind), .step = 64, .min = 64 };
+-    const names = [5][2][]const u8{
++    const n_tile: c.Tile = if (paired(kind)) .{ .size = 128, .step = 128, .min = 128 } else .{ .size = cols(kind), .step = 64, .min = 64 };
++    const names = [6][2][]const u8{
+         .{ "cuda muse_glimmer tf_mg4_gemm (W4A4 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm told whole column tiles only" },
+         .{ "cuda muse_glimmer tf_mg4_gemm_narrow (W4A4 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm_narrow told whole column tiles only" },
+         .{ "cuda muse_glimmer tf_mg4_gemm_swiglu (W4A4 gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm_swiglu told whole row tiles only" },
+         .{ "cuda muse_glimmer tf_mg4_gemm2 (W4A4 two-term rows, 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm2 told whole column tiles only" },
+         .{ "cuda muse_glimmer tf_mg4_gemm2_narrow (W4A4 two-term rows, 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm2_narrow told whole column tiles only" },
++        .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu (W4A4 two-term rows, gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm2_swiglu told whole row tiles only" },
+     };
+     return .{
+         .name = names[@backingInt(kind)][@intFromBool(control)],
+         .accum = .f32,
+         .depth = if (rowTerms(kind) == 2) stepDepth2 else stepDepth,
+-        .ops = if (kind == .swiglu) 0 else 2,
++        .ops = if (paired(kind)) 0 else 2,
+         .out = .bf16,
+         .nan = .{ .stated = rule },
+         .tiles = .{ .{ .size = bm }, n_tile, .{ .size = 128, .step = 128, .min = 128 } },
+         .served = switch (kind) {
+-            .wide, .wide2 => &wide,
+-            .narrow, .narrow2 => &down,
+-            .swiglu => &gate_up,
++            .wide => &wide,
++            .narrow => &down,
++            .wide2 => &wide2,
++            .narrow2 => &narrow2,
++            .swiglu, .swiglu2 => &gate_up,
+         },
+     };
+ }
+@@ -191,7 +205,7 @@ pub const Gemm = struct {
+     }
+ 
+     fn sides(self: *const Gemm) usize {
+-        return if (self.kind == .swiglu) 2 else 1;
++        return if (paired(self.kind)) 2 else 1;
+     }
+ 
+     /// A row's FP4 inputs: k, or 2k for gemm2's hi and lo terms.
+@@ -207,7 +221,7 @@ pub const Gemm = struct {
+ 
+     /// Random codes, scales 2^-3 to 2^2 and alphas, inv on odd row counts; non-finite as `rule`, stress as `stress`.
+     pub fn prepare(self: *Gemm, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+-        const step: usize = if (self.kind == .swiglu) 128 else 64;
++        const step: usize = if (paired(self.kind)) 128 else 64;
+         if (shape.rows == 0 or shape.n == 0 or shape.n % step != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
+         self.free();
+         self.rig.reset();
+@@ -245,7 +259,7 @@ pub const Gemm = struct {
+             self.inv[2] = -std.math.inf(f32);
+             self.xs[3 * pk / 16 + 4 * (rowTerms(self.kind) - 1)] = 0x7f; // gemm2: a lo term's scale
+             self.ws[0][5 * k / 16 + 1] = 0x7f;
+-            if (self.kind == .swiglu) self.ws[1][6 * k / 16 + 2] = 0x7f;
++            if (paired(self.kind)) self.ws[1][6 * k / 16 + 2] = 0x7f;
+         }
+         self.deq = try a.alloc(f32, rows * pk);
+         for (self.deq, 0..) |*v, i| v.* = self.value(self.xc, self.xs, i);
+@@ -329,7 +343,7 @@ pub const Gemm = struct {
+         var rows = x.rows;
+         var n = x.n;
+         if (self.control) {
+-            if (self.kind == .swiglu) rows -= rows % bm else n -= n % w;
++            if (paired(self.kind)) rows -= rows % bm else n -= n % w;
+         }
+         if (rows > 0 and n > 0) {
+             const rows_t = (rows + bm - 1) / bm;
+@@ -389,7 +403,7 @@ pub const Gemm = struct {
+         const iv: f64 = if (self.token) self.inv[r] else 1;
+         const al = [2]f64{ self.alpha[0], self.alpha[1] };
+         const v = [2]f64{ al[0] * iv * sum[0], al[1] * iv * sum[1] };
+-        if (self.kind != .swiglu) {
++        if (!paired(self.kind)) {
+             job.out[o] = v[0];
+             if (job.sim == null) job.mag[o] = @abs(al[0] * iv) * abs[0];
+             return;
+@@ -399,7 +413,8 @@ pub const Gemm = struct {
+         job.mag[o] = 0;
+         if (!std.math.isFinite(job.out[o])) return;
+         // each sum within gamma(depth) of its terms (0 when exact), then alpha and inv in fp32, then bf16
+-        const gam = if (self.exact) 0 else c.gamma(@floatFromInt(stepDepth(self.shape)), eps);
++        const depth = if (rowTerms(self.kind) == 2) stepDepth2(self.shape) else stepDepth(self.shape);
++        const gam = if (self.exact) 0 else c.gamma(@floatFromInt(depth), eps);
+         var ends: [2][2]f64 = undefined;
+         for (&ends, v, abs, al) |*e, x, m, scale| {
+             const work = @abs(scale * iv) * gam * m;
+@@ -426,7 +441,7 @@ pub const Gemm = struct {
+     /// Every output's float64 value and its sums' magnitude, over up to 8 threads of column ranges.
+     pub fn reference(self: *Gemm, want: []f64, mag: []f64) !void {
+         const a = self.rig.gpu.gpa;
+-        if (self.kind == .swiglu) {
++        if (paired(self.kind)) {
+             a.free(self.lo);
+             a.free(self.hi);
+             self.lo = &.{};
+@@ -466,12 +481,12 @@ pub const Gemm = struct {
+ 
+     /// SwiGLU: the distance from float64 to the far end of the output's interval; the others keep the generic bound.
+     pub fn bounds(self: *Gemm, want: []const f64, _: []const f64, allow: []f64) !void {
+-        if (self.kind != .swiglu) return;
++        if (!paired(self.kind)) return;
+         for (allow, want, self.lo, self.hi) |*l, w, lo, hi| l.* = @max(@max(w - lo, hi - w), 0);
+     }
+ 
+     pub fn intervals(self: *Gemm, low: []f64, high: []f64) !void {
+-        if (self.kind != .swiglu) {
++        if (!paired(self.kind)) {
+             @memset(low, -std.math.floatMax(f64));
+             @memset(high, std.math.floatMax(f64));
+             return;
+@@ -481,12 +496,12 @@ pub const Gemm = struct {
+     }
+ };
+ 
+-/// The eight kernels' registrations with their planted controls; on GPUs other than sm_12x the image does not load.
++/// The nine kernels' registrations with their planted controls; on GPUs other than sm_12x the image does not load.
+ pub const Set = struct {
+     mod: ?cuda.Module = null,
+     pack: ?cuda.modelopt.Packer = null,
+     quants: [6]quant.Quant = undefined,
+-    gemms: [10]Gemm = undefined,
++    gemms: [12]Gemm = undefined,
+     used: bool = false,
+ 
+     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {

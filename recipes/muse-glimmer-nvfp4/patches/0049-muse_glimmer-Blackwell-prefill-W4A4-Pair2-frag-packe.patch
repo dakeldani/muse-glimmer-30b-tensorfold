@@ -1,0 +1,2863 @@
+From 3e94fbf446129bc972e0b1969f52e054c2f68e7c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:57:53 +0700
+Subject: [PATCH 049/146] muse_glimmer: Blackwell prefill W4A4 Pair2,
+ frag-packed weights, and fused gates
+
+Optimize single-GPU Blackwell (sm_121) Muse-Glimmer-1.5-30B-NVFP4 prompt
+prefill while keeping 60-prompt BF16 KL <= W4A16 + 0.002 and bit-exact
+drafted/concurrent parity:
+
+- Add Pair2 (128x128, 288T, 2 CTAs/SM, 41520 B smem, double-buffered A,
+  dedicated copy warp) two-term W4A4 GEMM and SwiGLU kernels in
+  muse_glimmer_w4a4_core.cuh, with explicit fence.proxy.async.shared::cta
+  before empty-barrier arrive so ptxas 13.0 cannot hoist barrier release
+  past final LDS/LDSM reads.
+- Add fragment-native NVFP4 weight layout (TF_QMM_FRAG: tf_pack_fp4_frag,
+  muse_glimmer_w4a4_frag, prompt16_frag, qmmf_frag) to eliminate runtime
+  prmt regroup overhead without extra VRAM.
+- Default TF_MG_ATTN4=qg: run [q | gate] on two-term W4A4 and [k | v] on
+  W4A16 into one contiguous [q | gate | k | v] buffer, fed by fused
+  end-of-layer tf_mg4_rms_add_rms_quant2.
+- Fuse sigmoid gating bit-exact into paged and sliding-window prompt GQA
+  (tf_pattn_gqa_128_gate, tf_wattn_gqa_128_gate).
+- Fuse row amax into SwiGLU epilogue (tf_mg4_gemm2_swiglu_amax) for
+  single-pass tf_mg4_quant_row2_amax, and emit hardware
+  cvt.rn.satfinite.e2m1x2.f32 in block4f.
+- Cover all new kernels and planted controls under CUDA kernel contracts
+  (Gates 1-5) and nvcc 13.0 Gate-5 resource records.
+---
+ zig/build/cuda_kernels.zig                    |   3 +
+ zig/kernels/cuda/common/fp_pairs.cuh          |  26 +
+ zig/kernels/cuda/modelopt_pack.cu             |  14 +
+ zig/kernels/cuda/muse_glimmer_w4a4.cu         | 455 +++-----------
+ zig/kernels/cuda/muse_glimmer_w4a4_core.cuh   | 438 +++++++++++++
+ zig/kernels/cuda/prefill_attention.cu         |   8 +
+ zig/kernels/cuda/prefill_attention_gqa.cuh    |  23 +-
+ zig/kernels/cuda/prompt16.cu                  |   2 +-
+ zig/kernels/cuda/prompt16_lean.cuh            |  16 +
+ zig/kernels/cuda/qmmf_body.cuh                |  15 +-
+ zig/kernels/cuda/window_attention.cu          |   1 +
+ zig/kernels/cuda/window_attention_gqa.cuh     |  51 +-
+ .../core/contract/muse_glimmer_records.zig    |  41 +-
+ zig/src/cuda/kernels.zig                      |   3 +
+ zig/src/cuda/modelopt.zig                     |   9 +-
+ zig/src/cuda/nvfp4.zig                        |   7 +-
+ zig/src/cuda/qmmf.zig                         |   7 +-
+ zig/src/cuda/window_attention.zig             |  26 +-
+ .../families/muse_glimmer/cuda_q/forward.zig  |  65 +-
+ .../families/muse_glimmer/cuda_q/kernels.zig  | 123 +++-
+ .../families/muse_glimmer/cuda_q/weights.zig  |  37 +-
+ .../environment_muse_glimmer_rules.zig        |   2 +-
+ .../environment_muse_glimmer_valid.zig        |   1 +
+ zig/tests/cuda/contract_limits.zig            |   2 +-
+ zig/tests/cuda/contract_muse_glimmer.zig      |   4 +
+ zig/tests/cuda/contract_muse_glimmer_gemm.zig |  19 +-
+ .../cuda/contract_muse_glimmer_prefill.zig    | 588 ++++++++++++++++++
+ 27 files changed, 1522 insertions(+), 464 deletions(-)
+ create mode 100644 zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
+ create mode 100644 zig/tests/cuda/contract_muse_glimmer_prefill.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 1fdaea5bd0..45df50991d 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -184,6 +184,8 @@ pub const kernels = [_]Kernel{
+     .{ .name = "qk_rows", .flags = &.{"-O3"} }, // ours: QK norm, RoPE and the cache write (cuda/qk_rows.zig)
+     .{ .name = "qmmf", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // nvfp4/qmmf.cu (FP8G, FP4), tensorfold_nvfp4_v3
+     .{ .name = "prompt16", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // nvfp4/prompt.cu FP4/FP8 tile 4, nvfp4_prompt_v1
++    .{ .name = "qmmf_frag", .src = "qmmf", .flags = &.{ "-O3", "-DTF_QMM_FRAG=1" }, .native_fp = true, .min_sm = 120 }, // qmmf on fragment-order NVFP4
++    .{ .name = "prompt16_frag", .src = "prompt16", .flags = &.{ "-O3", "-DTF_QMM_FRAG=1" }, .native_fp = true, .min_sm = 120 }, // prompt16 on fragment-order NVFP4
+     .{ .name = "tree_attention", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: committed keys and paths (cuda/tree_attention.zig)
+     .{ .name = "topk_rows", .flags = &.{ "-O3", "--ftz=false" } }, // ours: every family's exact row top-k (cuda/topk_rows.zig)
+     .{ .name = "sparse_index", .flags = &.{ "-O3", "--ftz=false" } }, // ours: every family's indexer scores and block summaries
+@@ -292,6 +294,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "muse_linear", .src = "muse_spark/linear_multi", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 }, // Muse Spark: q/k/v/gate in one launch
+     .{ .name = "muse_glimmer", .flags = glue }, // Muse Glimmer 1.5: W4A16 NVFP4 embedding lookup
+     .{ .name = "muse_glimmer_w4a4", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 }, // Muse Glimmer 1.5: W4A4 NVFP4 prompt MLP (sm_12xa FP4 mma)
++    .{ .name = "muse_glimmer_w4a4_frag", .src = "muse_glimmer_w4a4", .flags = &.{ "-O3", "-DTF_QMM_FRAG=1" }, .arch_specific = true, .min_sm = 120 }, // the same on fragment-order weights
+     .{ .name = "drama3_staged_gemv", .flags = glue, .min_sm = 80 },
+     .{ .name = "drama3", .flags = &.{"-O3"} },
+     .{ .name = "drama3_fp8", .flags = &.{"-O3"}, .min_sm = 80 },
+diff --git a/zig/kernels/cuda/common/fp_pairs.cuh b/zig/kernels/cuda/common/fp_pairs.cuh
+index a93644f899..a9f6c35655 100644
+--- a/zig/kernels/cuda/common/fp_pairs.cuh
++++ b/zig/kernels/cuda/common/fp_pairs.cuh
+@@ -57,6 +57,23 @@ __device__ __forceinline__ uint32_t fp8pair_unit(uint32_t w, uint32_t unit) {
+     return r;
+ }
+ 
++// One lane's qmm.pack word of a 64x8 NVFP4 tile; TF_QMM_FRAG: tile in mma-B fragment order, nibbles unzipped.
++__device__ __forceinline__ uint32_t qmm_unzip(uint32_t x) {
++    const uint32_t lo = x & 0x0F0F0F0Fu, hi = (x >> 4) & 0x0F0F0F0Fu;
++    return __byte_perm(lo | (lo >> 4), hi | (hi >> 4), 0x6420);
++}
++__device__ __forceinline__ uint2 qmm_word(const unsigned char* tile, int lane) {
++#if TF_QMM_FRAG
++    const uint4 f0 = reinterpret_cast<const uint4*>(tile)[(lane >> 2) * 2], f1 = reinterpret_cast<const uint4*>(tile)[(lane >> 2) * 2 + 1];
++    const uint32_t sel = (lane & 3) | ((lane & 3) + 4) << 4;
++    const uint32_t x = __byte_perm(__byte_perm(f0.x, f0.z, sel), __byte_perm(f1.x, f1.z, sel), 0x5410);
++    const uint32_t y = __byte_perm(__byte_perm(f0.y, f0.w, sel), __byte_perm(f1.y, f1.w, sel), 0x5410);
++    return make_uint2(qmm_unzip(x), qmm_unzip(y));
++#else
++    return reinterpret_cast<const uint2*>(tile)[lane];
++#endif
++}
++
+ #if TF_FP_NATIVE
+ // One byte's E2M1 codes (low nibble to the low half) as a bf16x2 pair; equals fp4pair on all 256 bytes, -0 kept.
+ __device__ __forceinline__ uint32_t e2m1x2(uint32_t b) {
+@@ -81,4 +98,13 @@ __device__ __forceinline__ void e2m1_pairs(uint32_t w, int q, uint32_t& b0, uint
+ }
+ #endif
+ 
++// TF_QMM_FRAG: fp4pair(qmm word, 8q (+4)) straight from fragment word f: byte t holds the pair (low, high nibble).
++__device__ __forceinline__ uint32_t frag_pair(uint32_t f, int t) {
++#if TF_FP_NATIVE
++    return e2m1x2(f >> (8 * t));
++#else
++    return fp4pair(__byte_perm(f, f >> 4, t | (t + 4) << 8), 0);
++#endif
++}
++
+ }  // namespace tf_common
+diff --git a/zig/kernels/cuda/modelopt_pack.cu b/zig/kernels/cuda/modelopt_pack.cu
+index 000c834358..2c230c343d 100644
+--- a/zig/kernels/cuda/modelopt_pack.cu
++++ b/zig/kernels/cuda/modelopt_pack.cu
+@@ -59,6 +59,20 @@ extern "C" __global__ void __launch_bounds__(256) tf_pack_fp4_words(const uint8_
+   out[i] = word;
+ }
+ 
++// tf_pack_fp4_words' tiles in FP4 mma-B fragment order: lane (g, t)'s word v holds inputs 32v + 8t .. 32v + 8t + 7.
++extern "C" __global__ void __launch_bounds__(256) tf_pack_fp4_frag(const uint8_t* __restrict__ codes, uint32_t* __restrict__ out,
++                                                                   int n, int k, long long total) {
++  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
++  if (i >= total) return;
++  const int v = i & 1, lane = (i >> 1) & 31, j = (i >> 6) & 7;
++  const long long tg = i >> 9;
++  const int kg = k / 64, g = tg % kg;
++  const long long row = (tg / kg) * 64 + j * 8 + (lane >> 2);
++  uint32_t word = 0;
++  if (row < n) word = *reinterpret_cast<const uint32_t*>(codes + row * (k / 2) + (g * 64 + 32 * v + 8 * (lane & 3)) / 2);
++  out[i] = word;
++}
++
+ // e4m3 scales [n, k/16] into [npad/64][k/64][64][4] bytes, rows past n zero (nvfp4.packScales).
+ extern "C" __global__ void __launch_bounds__(256) tf_pack_fp4_scales(const uint8_t* __restrict__ scales, uint8_t* __restrict__ out,
+                                                                      int n, int k, long long total) {
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4.cu b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+index 5156336e34..7d00b0d126 100644
+--- a/zig/kernels/cuda/muse_glimmer_w4a4.cu
++++ b/zig/kernels/cuda/muse_glimmer_w4a4.cu
+@@ -1,344 +1,8 @@
+-// Muse Glimmer 1.5 prompt MLP as trained: NVFP4 rows x NVFP4 qmm.pack weights (W4A4) on the block-scaled FP4 mma.
++// Muse Glimmer 1.5 prompt MLP as trained: NVFP4 rows x NVFP4 qmm.pack/frag weights (W4A4) on the block-scaled FP4 mma.
+ 
+-#include <cuda_bf16.h>
+-#include <stdint.h>
++#include "muse_glimmer_w4a4_core.cuh"
+ 
+-#include "mma4.cuh"
+-#include "nvfp4q.cuh"
+-#include "common/l2_policy.cuh"
+-#include "common/qmm_frag.cuh"
+-#include "common/act.cuh"
+-#include "norms_tail.cuh"
+-
+-namespace tf_mg4 {
+-
+-__device__ __forceinline__ void unpack8(uint4 v, float (&f)[8]) {
+-    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&v);
+-#pragma unroll
+-    for (int i = 0; i < 4; ++i) {
+-        const float2 p = __bfloat1622float2(h[i]);
+-        f[2 * i] = p.x;
+-        f[2 * i + 1] = p.y;
+-    }
+-}
+-
+-// The larger, or a NaN when either is: a row or block holding a NaN keeps it.
+-__device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
+-
+-// One 16-input block of floats as e2m1 codes under global scale g; f becomes the residual f - decoded when RES.
+-template <bool RES>
+-__device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
+-    float amax = 0.0f;
+-#pragma unroll
+-    for (int j = 0; j < 16; ++j) amax = max_nan(amax, fabsf(f[j]));
+-    const nvfp4q::Scale sc = nvfp4q::block_scale(amax, g);
+-    uint32_t c[2] = {0u, 0u};
+-#pragma unroll
+-    for (int j = 0; j < 16; ++j) c[j / 8] |= nvfp4q::e2m1(f[j] * sc.mul) << (4 * (j % 8));
+-    w = make_uint2(c[0], c[1]);
+-    if constexpr (RES) {
+-        const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
+-#pragma unroll
+-        for (int j = 0; j < 16; ++j) {
+-            const uint32_t q = (c[j / 8] >> (4 * (j % 8))) & 15u;
+-            const float v = nvfp4q::e2m1_mag(q) * deq;
+-            f[j] -= (q & 8u) ? -v : v;
+-        }
+-    }
+-    return sc.sf8;
+-}
+-
+-// One 16-input bf16 block as e2m1 codes under global scale g: its e4m3 scale byte and two code words.
+-__device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) {
+-    float f[16];
+-    unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
+-    unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
+-    return block4f<false>(f, g, w);
+-}
+-
+-__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
+-    uint32_t r;
+-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
+-    return r;
+-}
+-
+-// Lane (g, t)'s B fragment (inputs 8t..8t+7, +32), qmm.pack quad lanes 2q + {0,8,16,24,1,9,17,25}, nibble by nibble.
+-__device__ __forceinline__ uint2 frag_b1(const uint2* tile, int g, int t) {
+-    uint32_t x[4], y[4];
+-#pragma unroll
+-    for (int q = 0; q < 4; ++q) {
+-        const uint2 w = tile[g * 4 + q];
+-        const uint32_t a = (w.x >> (4 * t)) & 0x000F000Fu, b = (w.y >> (4 * t)) & 0x000F000Fu;
+-        x[q] = a | (a >> 12);
+-        y[q] = b | (b >> 12);
+-    }
+-    return make_uint2(prmt(prmt(x[0], x[1], 0x0040), prmt(x[2], x[3], 0x0040), 0x5410),
+-                      prmt(prmt(y[0], y[1], 0x0040), prmt(y[2], y[3], 0x0040), 0x5410));
+-}
+-
+-// Two quads' word: prmt (sel) takes the bytes holding nibbles t and t + 4, shift sh and mask, pairs into bytes 0, 2.
+-__device__ __forceinline__ uint32_t fold(uint32_t w0, uint32_t w1, uint32_t sel, int sh) {
+-    const uint32_t d = (prmt(w0, w1, sel) >> sh) & 0x0F0F0F0Fu;
+-    return d + (d >> 4);
+-}
+-
+-// frag_b1's fragment from byte gathers: about half its operations.
+-__device__ __forceinline__ uint2 frag_b(const uint2* tile, int g, uint32_t sel, int sh) {
+-    const uint2 w0 = tile[g * 4], w1 = tile[g * 4 + 1], w2 = tile[g * 4 + 2], w3 = tile[g * 4 + 3];
+-    return make_uint2(prmt(fold(w0.x, w1.x, sel, sh), fold(w2.x, w3.x, sel, sh), 0x6420),
+-                      prmt(fold(w0.y, w1.y, sel, sh), fold(w2.y, w3.y, sel, sh), 0x6420));
+-}
+-
+-// A shared address by a volatile cvta, as l2_policy.cuh cp16_l2 takes it (ptxas 13.0 sm_121a folds it otherwise).
+-__device__ __forceinline__ uint32_t shared_of(const void* p) {
+-    uint64_t d;
+-    asm volatile("cvta.to.shared.u64 %0, %1;\n" : "=l"(d) : "l"(p));
+-    return static_cast<uint32_t>(d);
+-}
+-
+-enum Out : int { BF16 = 0, SWIGLU = 1 };
+-
+-// Row `row`'s 16-input block `blk` in gemm's tiles: [M/128][K/64] blocks of 128 swizzled 32 B rows, 128 scale words.
+-__device__ __forceinline__ void put(uint8_t* codes, uint8_t* scales, int row, int blk, int K, uint2 w, uint32_t sf) {
+-    const int kg = blk >> 2, q = blk & 3, r = row & 127;
+-    const size_t at = static_cast<size_t>(row >> 7) * (K / 64) + kg;
+-    *reinterpret_cast<uint2*>(codes + (at * 128 + r) * 32 + mma4::chunk<mma4::A4>(r, q >> 1) * 16 + (q & 1) * 8) = w;
+-    scales[(at * 128 + r) * 4 + q] = static_cast<uint8_t>(sf);
+-}
+-
+-// mbarrier and bulk-copy (TMA, sm_90+) primitives: warp 0 fills a stage, every warp waits on its barrier.
+-__device__ __forceinline__ void mbar_init(uint32_t bar, int count) {
+-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(bar), "r"(count) : "memory");
+-}
+-__device__ __forceinline__ void mbar_expect(uint32_t bar, uint32_t bytes) {
+-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar), "r"(bytes) : "memory");
+-}
+-__device__ __forceinline__ void mbar_arrive(uint32_t bar) {
+-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(bar) : "memory");
+-}
+-__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+-    uint32_t ok = 0;
+-    while (!ok)
+-        asm volatile(
+-            "{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
+-            : "=r"(ok)
+-            : "r"(bar), "r"(parity)
+-            : "memory");
+-}
+-__device__ __forceinline__ void bulk(uint32_t dst, const void* src, uint32_t bytes, uint32_t bar, uint64_t pol) {
+-    asm volatile(
+-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n" ::"r"(dst),
+-        "l"(src), "r"(bytes), "r"(bar), "l"(pol)
+-        : "memory");
+-}
+-
+-// BM x BN outputs on WM x WN warps, STAGES stages of KS 64-input steps; PAIR 2 rows: hi + lo terms, 2 mma a fragment.
+-template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_, int PAIR_ = 1>
+-struct Geo {
+-    static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, PAIR = PAIR_;
+-    static constexpr int THREADS = WM * WN * 32;
+-    static constexpr int WARPS = WM * WN, MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
+-    struct Stage {
+-        uint4 a[KS * PAIR][BM][2];  // PAIR 2: a 64-input step's hi then lo rows
+-        uint32_t sa[KS * PAIR][BM];
+-        uint2 b[NB][KS][256];
+-        uint32_t sb[NB][KS][64];
+-    };
+-    static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES;
+-    // Warp wn's j-th 8-column fragment; SwiGLU: NT / 2 gate ones, then up's at the same features, paired in place.
+-    template <int OUT>
+-    __device__ static constexpr int frag(int wn, int j) {
+-        return OUT == SWIGLU ? (j < NT / 2 ? wn * (NT / 2) + j : NB * 4 + wn * (NT / 2) + j - NT / 2) : wn * NT + j;
+-    }
+-    static constexpr int SMEM = BAR + 2 * STAGES * 8;                 // full and empty barriers a stage
+-    static_assert(BM == 128 && STAGES >= 3, "tf_mg4_quant 128-row blocks; a stage refilled one step before its use");
+-};
+-
+-// One A plane (TERMS = G::PAIR: plane 1 the two-term residual) by B: the operands, K and the tile origin.
+-struct Operands {
+-    const uint8_t* codes;  // A codes, put()'s 128-row tiles, TERMS 64-input steps a K step
+-    const uint8_t* xs;     // A e4m3 scales, the same tiles
+-    const uint32_t* w;     // B qmm.pack words; SWIGLU: gate's, up's in w2
+-    const uint8_t* ws;
+-    const uint32_t* w2;
+-    const uint8_t* ws2;
+-    int M, N, K;
+-};
+-
+-// acc = tile A x B^T, term 0 then 1 each 64-input step into one accumulator (contract order); B1: frag_b1 baselines.
+-template <class G, int OUT, bool B1 = false>
+-struct Mainloop {
+-    __device__ __forceinline__ static void run(const Operands& o, int m0, int n0,
+-                                               float (&acc)[G::MT][G::NT][4]) {
+-        const uint8_t* __restrict__ codes = o.codes;
+-        const uint8_t* __restrict__ xs = o.xs;
+-        const uint32_t* __restrict__ w = o.w;
+-        const uint8_t* __restrict__ ws = o.ws;
+-        const uint32_t* __restrict__ w2 = o.w2;
+-        const uint8_t* __restrict__ ws2 = o.ws2;
+-        const int N = o.N, K = o.K;
+-        constexpr int BM = G::BM, STAGES = G::STAGES, KS = G::KS, PAIR = G::PAIR;
+-        constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES, WM = G::WM, WN = G::WN;
+-        using Stage = typename G::Stage;
+-        extern __shared__ __align__(128) unsigned char smem_raw[];
+-        Stage* st = reinterpret_cast<Stage*>(smem_raw);
+-        const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+-        const int wm = warp / WN, wn = warp % WN;
+-        const int KG = K / 64, NBt = (N + 63) / 64, steps = KG / KS;
+-        const int rt = m0 / BM;
+-        const uint32_t sel = 0x6420u + (t >> 1) * 0x1111u;
+-        const int sh = 4 * (t & 1);
+-        const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
+-        const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
+-        if (tid == 0) {
+-#pragma unroll
+-            for (int s = 0; s < STAGES; ++s) {
+-                mbar_init(full + s * 8, 1);
+-                mbar_init(empty + s * 8, G::WARPS);
+-            }
+-            asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+-        }
+-        __syncthreads();
+-        tf_common::pdl_wait();
+-        // warp 0 fills stages, lane c copying piece c: codes, row scales, NB weight tiles, NB weight scale tiles
+-        constexpr int PIECES = 2 + 2 * NB;
+-        static_assert(PIECES <= 32, "a lane a piece");
+-        const uint8_t* src = nullptr;
+-        uint32_t dst = 0, stride = 0;
+-        uint64_t pol = 0;
+-        if (warp == 0 && lane < PIECES) {
+-            if (lane < 2) {
+-                stride = (lane == 0 ? 4096 : 512) * PAIR;
+-                src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
+-                dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
+-                pol = tf_common::l2_evict_last_policy();
+-            } else {
+-                const int bt = (lane - 2) % NB, sc = (lane - 2) / NB;
+-                const bool second = OUT == SWIGLU && bt >= NB / 2;
+-                const int tile = min(n0 / 64 + (OUT == SWIGLU ? bt % (NB / 2) : bt), NBt - 1);
+-                stride = sc ? 256 : 2048;
+-                src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
+-                      static_cast<size_t>(tile) * KG * stride;
+-                dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
+-                pol = tf_common::l2_evict_first_policy();
+-            }
+-        }
+-        auto issue = [&](int s, int step) {  // warp 0, converged
+-            const uint32_t bar = full + s * 8;
+-            if (lane == 0) mbar_expect(bar, BYTES);
+-            __syncwarp();
+-            if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, KS * stride, bar, pol);
+-        };
+-        if (warp == 0)
+-#pragma unroll
+-            for (int s = 0; s < STAGES - 1; ++s)
+-                if (s < steps) issue(s, s);
+-#pragma unroll
+-        for (int i = 0; i < MT; ++i)
+-#pragma unroll
+-            for (int j = 0; j < NT; ++j)
+-#pragma unroll
+-                for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+-        for (int step = 0; step < steps; ++step) {
+-            const int s = step % STAGES;
+-            mbar_wait(full + s * 8, (step / STAGES) & 1);
+-            const Stage& p = st[s];
+-#pragma unroll
+-            for (int u = 0; u < KS; ++u) {
+-                uint2 b[NT];
+-                uint32_t sb[NT];
+-#pragma unroll
+-                for (int j = 0; j < NT; ++j) {
+-                    const int nt = G::template frag<OUT>(wn, j);
+-                    b[j] = B1 ? frag_b1(&p.b[nt >> 3][u][(nt & 7) * 32], g, t)
+-                              : frag_b(&p.b[nt >> 3][u][(nt & 7) * 32], g, sel, sh);
+-                    sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
+-                }
+-#pragma unroll
+-                for (int i = 0; i < MT; ++i) {
+-                    const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
+-#pragma unroll
+-                    for (int h = 0; h < PAIR; ++h) {
+-                        uint32_t a[4];
+-                        qmm_frag::ldmatrix4(a, &p.a[u * PAIR + h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+-                        const uint32_t sa = p.sa[u * PAIR + h][r0 + g + (t & 1) * 8];
+-#pragma unroll
+-                        for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+-                    }
+-                }
+-            }
+-            __syncwarp();
+-            if (lane == 0) mbar_arrive(empty + s * 8);
+-            // refill the slot step - 1 used, for step + STAGES - 1: its warps are most likely done with it by now
+-            const int next = step + STAGES - 1;
+-            if (warp == 0 && next < steps) {
+-                const int ns = next % STAGES;
+-                if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
+-                issue(ns, next);
+-            }
+-        }
+-    }
+-};
+-
+-// y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
+-template <class G, int OUT, bool B1 = false>
+-__device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+-                                          const float* __restrict__ inv, const uint32_t* __restrict__ w,
+-                                          const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+-                                          const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+-                                          int M, int N, int K, int group) {
+-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
+-    static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
+-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+-    const int wm = warp / G::WN, wn = warp % G::WN;
+-    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
+-    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
+-    const int m0 = at.x, n0 = at.y;
+-    float acc[MT][NT][4];
+-    Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc);
+-    tf_common::pdl_launch();
+-#pragma unroll
+-    for (int i = 0; i < MT; ++i)
+-#pragma unroll
+-        for (int h = 0; h < 2; ++h) {
+-            const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
+-            if (row >= M) continue;
+-            const float iv = inv ? inv[row] : 1.0f;
+-#pragma unroll
+-            for (int j = 0; j < (OUT == SWIGLU ? NT / 2 : NT); ++j) {
+-                const int col = n0 + (G::template frag<OUT>(wn, j) % (OUT == SWIGLU ? NB * 4 : NB * 8)) * 8 + t * 2;
+-                if (col >= N) continue;
+-                float v[2];
+-#pragma unroll
+-                for (int e = 0; e < 2; ++e) {
+-                    if constexpr (OUT == SWIGLU) {
+-                        const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
+-                        const float u = __bfloat162float(__float2bfloat16_rn(acc[i][j + NT / 2][2 * h + e] * alpha2 * iv));
+-                        v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+-                    } else {
+-                        v[e] = acc[i][j][2 * h + e] * alpha * iv;
+-                    }
+-                }
+-                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) = __floats2bfloat162_rn(v[0], v[1]);
+-            }
+-        }
+-}
+-
+-// GB10 cold M 512-4096: gate|up 245-260 TF (frag_b1 232-234); down 234-236 TF at 192 columns, 246-248 at 256 past 1K.
+-using Wide = Geo<128, 256, 1, 8, 3, 2>;    // SMEM 82992: muse_glimmer kernels.zig W4a4.smem
+-using Narrow = Geo<128, 192, 1, 8, 4, 2>;  // SMEM 92224: kernels.zig W4a4.smem_narrow
+-// Two-term rows (hi + lo): twice the mma per weight byte, the FP8 tensor rate, about FP4-squared row error.
+-using Wide2 = Geo<128, 256, 1, 8, 4, 1, 2>;    // SMEM 73792: kernels.zig W4a4.smem2
+-using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;  // SMEM 80720: kernels.zig W4a4.smem2_narrow
+-// Decode gate|up (<= 128 rows): half Wide's columns a block, twice the blocks, same K order and bits (644-672 us).
+-using Decode = Geo<128, 128, 1, 8, 3, 2>;  // SMEM 55344: kernels.zig W4a4.smem_decode
+-static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Wide::THREADS == 256 &&
+-              Narrow::THREADS == 256 && Decode::THREADS == 256);
+-static_assert(Wide2::SMEM == 73792 && Narrow2::SMEM == 80720 && Wide2::THREADS == 256 && Narrow2::THREADS == 256);
+-constexpr int THREADS = 256;
+-}  // namespace tf_mg4
+-
+-// Static scale rows (the serving package's input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
++// Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_mg4_quant(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K, float g, uint8_t* __restrict__ codes,
+                  uint8_t* __restrict__ scales) {
+@@ -382,10 +46,10 @@ extern "C" __global__ void __launch_bounds__(256)
+     }
+ }
+ 
+-// Two-term per-token rows for gemm2: hi codes, then the residual's on the same g, at 64-input steps 2s and 2s + 1.
++// Two-term per-token rows for gemm2: hi codes, then the residual\x27s on the same g, at 64-input steps 2s and 2s + 1.
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_mg4_quant_row2(const __nv_bfloat16* __restrict__ x, int ldx, int K, uint8_t* __restrict__ codes,
+-                     uint8_t* __restrict__ scales, float* __restrict__ inv) {
++                      uint8_t* __restrict__ scales, float* __restrict__ inv) {
+     const int row = blockIdx.x, nb = K / 16;
+     const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx);
+     float amax = 0.0f;
+@@ -418,13 +82,31 @@ extern "C" __global__ void __launch_bounds__(256)
+     }
+ }
+ 
+-namespace tf_mg4 {
+-__device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {
+-    const float4 a = reinterpret_cast<const float4*>(w)[0], b = reinterpret_cast<const float4*>(w)[1];
+-    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
++// One-pass two-term per-token rows using precomputed bit-exact row_amax (order-preserving uint32_t abs max).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_mg4_quant_row2_amax(const __nv_bfloat16* __restrict__ x, int ldx, int K,
++                           const uint32_t* __restrict__ row_amax, uint8_t* __restrict__ codes,
++                           uint8_t* __restrict__ scales, float* __restrict__ inv) {
++    const int row = blockIdx.x, nb = K / 16;
++    const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx);
++    const float amax = __uint_as_float(row_amax[row]);
++    const float g = 2688.0f / fmaxf(amax, 1e-12f);
++    if (threadIdx.x == 0) inv[row] = 1.0f / g;
++    for (int blk = threadIdx.x; blk < nb; blk += 256) {
++        float f[16];
++        tf_mg4::unpack8(src[2 * blk], *reinterpret_cast<float(*)[8]>(f));
++        tf_mg4::unpack8(src[2 * blk + 1], *reinterpret_cast<float(*)[8]>(f + 8));
++        const int at = (blk >> 2) * 8 + (blk & 3);
++        uint2 w;
++        uint32_t sf = tf_mg4::block4f<true>(f, g, w);
++        tf_mg4::put(codes, scales, row, at, 2 * K, w, sf);
++        sf = tf_mg4::block4f<false>(f, g, w);
++        tf_mg4::put(codes, scales, row, at + 4, 2 * K, w, sf);
++    }
+ }
+ 
+-// RMS: x is the branch's input, first normed as tf_rms_rows_bf16 (wb, eps_b) stores it, its bf16 kept in registers.
++namespace tf_mg4 {
++// RMS: x is the branch\x27s input, first normed as tf_rms_rows_bf16 (wb, eps_b) stores it, its bf16 kept in registers.
+ template <bool RMS>
+ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
+                                                float eps_b, const __nv_bfloat16* __restrict__ r,
+@@ -433,7 +115,7 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
+                                                uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                                float* __restrict__ inv) {
+     constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
+-    tf_common::pdl_wait();  // the previous kernel's rows first
++    tf_common::pdl_wait();  // the previous kernel\x27s rows first
+     tf_common::pdl_launch();
+     const int row = blockIdx.x;
+     const int64_t at = static_cast<int64_t>(row) * width;
+@@ -441,7 +123,7 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
+     float v[MOST][8], wv[MOST][8], bv[RMS ? MOST : 1][8];
+     uint4 xp[MOST], rp[MOST];
+ #pragma unroll
+-    for (int j = 0; j < MOST; ++j) {  // every load issued before any is used
++    for (int j = 0; j < MOST; ++j) {
+         const int c = threadIdx.x + j * NT;
+         if (c < chunks) {
+             xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
+@@ -465,21 +147,21 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
+             float b[8];
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], rb), bv[j][i]);
+-            xp[j] = tf_common::pack8(b);  // the branch as tf_rms_rows_bf16 stores it
++            xp[j] = tf_common::pack8(b);
+         }
+     }
+ #pragma unroll
+     for (int j = 0; j < MOST; ++j) {
+         const int c = threadIdx.x + j * NT;
+         if (c < chunks) {
+-            float rv[8];
+-            tf_common::unpack8(xp[j], v[j]);
++            float xv[8], rv[8];
++            tf_common::unpack8(xp[j], xv);
+             tf_common::unpack8(rp[j], rv);
+ #pragma unroll
+-            for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(v[j][i], rv[i]);
++            for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(xv[i], rv[i]);
+             const uint4 hp = tf_common::pack8(v[j]);
+             reinterpret_cast<uint4*>(h + at)[c] = hp;
+-            tf_common::unpack8(hp, v[j]);  // the norm reads h as stored
++            tf_common::unpack8(hp, v[j]);
+         }
+     }
+     float part = 0.f;
+@@ -488,33 +170,31 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
+         if (threadIdx.x + j * NT < chunks)
+ #pragma unroll
+             for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
+-    const float rs = tf_rms_tail::inv_rms<true>(part, width, eps);
+-    float amax = 0.0f;
++    const float inv_rms = tf_rms_tail::inv_rms<false>(part, width, eps);
++    float amax = 0.f;
+ #pragma unroll
+     for (int j = 0; j < MOST; ++j) {
+         const int c = threadIdx.x + j * NT;
+-        float o[8];
+-#pragma unroll
+-        for (int i = 0; i < 8; ++i) o[i] = __fmul_rn(__fmul_rn(v[j][i], rs), wv[j][i]);
+-        const uint4 yp = tf_common::pack8(o);
+         if (c < chunks) {
+-            if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
+-            tf_common::unpack8(yp, v[j]);  // the quantizer reads y as stored
+ #pragma unroll
+-            for (int i = 0; i < 8; ++i) amax = tf_mg4::max_nan(amax, fabsf(v[j][i]));
++            for (int i = 0; i < 8; ++i) v[j][i] = __fmul_rn(__fmul_rn(v[j][i], inv_rms), wv[j][i]);
++            const uint4 yp = tf_common::pack8(v[j]);
++            if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
++            tf_common::unpack8(yp, v[j]);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) amax = max_nan(amax, fabsf(v[j][i]));
+         }
+     }
+ #pragma unroll
+-    for (int o = 16; o; o >>= 1) amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++    for (int o = 16; o; o >>= 1) amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+     __shared__ float red[NT / 32];
+     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
+     __syncthreads();
+     amax = red[0];
+ #pragma unroll
+-    for (int k = 1; k < NT / 32; ++k) amax = tf_mg4::max_nan(amax, red[k]);
++    for (int k = 1; k < NT / 32; ++k) amax = max_nan(amax, red[k]);
+     const float g = 2688.0f / fmaxf(amax, 1e-12f);
+     if (threadIdx.x == 0) inv[row] = 1.0f / g;
+-    // a 16-input block is chunks 2b and 2b + 1: this lane's and its odd neighbour's, at the same j
+ #pragma unroll
+     for (int j = 0; j < MOST; ++j) {
+         const int c = threadIdx.x + j * NT;
+@@ -560,36 +240,45 @@ extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+         const uint8_t *__restrict__ ws2, float alpha2, __nv_bfloat16 *__restrict__ out, int M, int N, int K, int group
+ #define TF_MG4_PASS codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, out, M, N, K, group
+ 
+-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm(TF_MG4_ARGS) {
++extern "C" __global__ void __launch_bounds__(tf_mg4::Wide::THREADS, 1) tf_mg4_gemm(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Wide, tf_mg4::BF16>(TF_MG4_PASS);
+ }
+-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_narrow(TF_MG4_ARGS) {
++extern "C" __global__ void __launch_bounds__(tf_mg4::Narrow::THREADS, 1) tf_mg4_gemm_narrow(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Narrow, tf_mg4::BF16>(TF_MG4_PASS);
+ }
+-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu(TF_MG4_ARGS) {
++extern "C" __global__ void __launch_bounds__(tf_mg4::Wide::THREADS, 1) tf_mg4_gemm_swiglu(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Wide, tf_mg4::SWIGLU>(TF_MG4_PASS);
+ }
+-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2(TF_MG4_ARGS) {
+-    tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::BF16>(TF_MG4_PASS);
++extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2(TF_MG4_ARGS) {
++    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::BF16>(TF_MG4_PASS);
+ }
+-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
++extern "C" __global__ void __launch_bounds__(tf_mg4::Narrow2::THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Narrow2, tf_mg4::BF16>(TF_MG4_PASS);
+ }
+-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
+-    tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::SWIGLU>(TF_MG4_PASS);
++extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_gemm2_swiglu(TF_MG4_ARGS) {
++    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU>(TF_MG4_PASS);
+ }
+-extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
++extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
+     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
++    tf_mg4_gemm2_swiglu_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
++    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
++}
++
+ // The gate-3 baselines: the same GEMMs with B fragments by frag_b1; the contract wants every output byte equal.
+-#define TF_MG4_B1(name, G, OUT)                                                     \
+-    extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) name(TF_MG4_ARGS) { \
+-        tf_mg4::gemm<tf_mg4::G, tf_mg4::OUT, true>(TF_MG4_PASS);                    \
++#define TF_MG4_B1(name, G, OUT, B)                                                              \
++    extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, B) name(TF_MG4_ARGS) { \
++        tf_mg4::gemm<tf_mg4::G, tf_mg4::OUT, true>(TF_MG4_PASS);                                \
+     }
+-TF_MG4_B1(tf_mg4_gemm_b1, Wide, BF16)
+-TF_MG4_B1(tf_mg4_gemm_narrow_b1, Narrow, BF16)
+-TF_MG4_B1(tf_mg4_gemm_swiglu_b1, Wide, SWIGLU)
+-TF_MG4_B1(tf_mg4_gemm2_b1, Wide2, BF16)
+-TF_MG4_B1(tf_mg4_gemm2_narrow_b1, Narrow2, BF16)
+-TF_MG4_B1(tf_mg4_gemm2_swiglu_b1, Wide2, SWIGLU)
++TF_MG4_B1(tf_mg4_gemm_b1, Wide, BF16, 1)
++TF_MG4_B1(tf_mg4_gemm_narrow_b1, Narrow, BF16, 1)
++TF_MG4_B1(tf_mg4_gemm_swiglu_b1, Wide, SWIGLU, 1)
++TF_MG4_B1(tf_mg4_gemm2_b1, Pair2, BF16, 2)
++TF_MG4_B1(tf_mg4_gemm2_narrow_b1, Narrow2, BF16, 1)
++TF_MG4_B1(tf_mg4_gemm2_swiglu_b1, Pair2, SWIGLU, 2)
++extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
++    tf_mg4_gemm2_swiglu_amax_b1(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
++    tf_mg4::gemm<tf_mg4::Pair2, tf_mg4::SWIGLU, true, true>(TF_MG4_PASS, row_amax);
++}
+diff --git a/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh b/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
+new file mode 100644
+index 0000000000..70a723b3c1
+--- /dev/null
++++ b/zig/kernels/cuda/muse_glimmer_w4a4_core.cuh
+@@ -0,0 +1,438 @@
++// Shared device helpers, tile geometries, mainloops, and epilogues for Muse Glimmer 1.5 W4A4 prompt GEMMs.
++#pragma once
++
++#include <cuda_bf16.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "mma4.cuh"
++#include "nvfp4q.cuh"
++#include "common/l2_policy.cuh"
++#include "common/qmm_frag.cuh"
++#include "common/act.cuh"
++#include "norms_tail.cuh"
++
++namespace tf_mg4 {
++
++__device__ __forceinline__ void unpack8(uint4 v, float (&f)[8]) {
++    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&v);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const float2 p = __bfloat1622float2(h[i]);
++        f[2 * i] = p.x;
++        f[2 * i + 1] = p.y;
++    }
++}
++
++// The larger, or a NaN when either is: a row or block holding a NaN keeps it.
++__device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
++
++// Hardware E2M1x2 conversion on sm_12xa with -0 nibble cleared to +0: bit-exact to nvfp4q::e2m1 on all inputs.
++__device__ __forceinline__ uint32_t cvt_e2m1x2(float a, float b) {
++    uint32_t r;
++    asm("{ .reg .b8 d; cvt.rn.satfinite.e2m1x2.f32 d, %2, %1; cvt.u32.u8 %0, d; }\n" : "=r"(r) : "f"(a), "f"(b));
++    return r;
++}
++
++__device__ __forceinline__ uint32_t clear_neg_zero(uint32_t w) {
++    const uint32_t nz = (w | (w >> 1) | (w >> 2)) & 0x11111111u;
++    return w & ~((~nz & 0x11111111u) << 3);
++}
++
++// One 16-input block of floats as e2m1 codes under global scale g; f becomes the residual f - decoded when RES.
++template <bool RES>
++__device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
++    float amax = 0.0f;
++#pragma unroll
++    for (int j = 0; j < 16; ++j) amax = max_nan(amax, fabsf(f[j]));
++    const nvfp4q::Scale sc = nvfp4q::block_scale(amax, g);
++    uint32_t c[2] = {0u, 0u};
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        c[0] |= cvt_e2m1x2(f[2 * j] * sc.mul, f[2 * j + 1] * sc.mul) << (8 * j);
++        c[1] |= cvt_e2m1x2(f[8 + 2 * j] * sc.mul, f[8 + 2 * j + 1] * sc.mul) << (8 * j);
++    }
++    c[0] = clear_neg_zero(c[0]);
++    c[1] = clear_neg_zero(c[1]);
++    w = make_uint2(c[0], c[1]);
++    if constexpr (RES) {
++        const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const uint32_t q = (c[j / 8] >> (4 * (j % 8))) & 15u;
++            const float v = nvfp4q::e2m1_mag(q) * deq;
++            f[j] -= (q & 8u) ? -v : v;
++        }
++    }
++    return sc.sf8;
++}
++
++// One 16-input bf16 block as e2m1 codes under global scale g: its e4m3 scale byte and two code words.
++__device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) {
++    float f[16];
++    unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
++    unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
++    return block4f<false>(f, g, w);
++}
++
++__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
++    uint32_t r;
++    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
++    return r;
++}
++
++// Lane (g, t)\x27s B fragment (inputs 8t..8t+7, +32), qmm.pack quad lanes 2q + {0,8,16,24,1,9,17,25}, nibble by nibble.
++__device__ __forceinline__ uint2 frag_b1(const uint2* tile, int g, int t) {
++    uint32_t x[4], y[4];
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++        const uint2 w = tile[g * 4 + q];
++        const uint32_t a = (w.x >> (4 * t)) & 0x000F000Fu, b = (w.y >> (4 * t)) & 0x000F000Fu;
++        x[q] = a | (a >> 12);
++        y[q] = b | (b >> 12);
++    }
++    return make_uint2(prmt(prmt(x[0], x[1], 0x0040), prmt(x[2], x[3], 0x0040), 0x5410),
++                      prmt(prmt(y[0], y[1], 0x0040), prmt(y[2], y[3], 0x0040), 0x5410));
++}
++
++// Two quads\x27 word: prmt (sel) takes the bytes holding nibbles t and t + 4, shift sh and mask, pairs into bytes 0, 2.
++__device__ __forceinline__ uint32_t fold(uint32_t w0, uint32_t w1, uint32_t sel, int sh) {
++    const uint32_t d = (prmt(w0, w1, sel) >> sh) & 0x0F0F0F0Fu;
++    return d + (d >> 4);
++}
++
++// One-prmt word-pair regroup for qmm.pack words; equals frag_b1 bit for bit.
++__device__ __forceinline__ uint2 frag_b2(const uint2* tile, int g, uint32_t sel, int sh) {
++    const uint4 a = reinterpret_cast<const uint4*>(tile + g * 4)[0];
++    const uint4 b = reinterpret_cast<const uint4*>(tile + g * 4)[1];
++    return make_uint2(prmt(fold(a.x, a.z, sel, sh), fold(b.x, b.z, sel, sh), 0x6420),
++                      prmt(fold(a.y, a.w, sel, sh), fold(b.y, b.w, sel, sh), 0x6420));
++}
++
++// A shared address by a volatile cvta, as l2_policy.cuh cp16_l2 takes it (ptxas 13.0 sm_121a folds it otherwise).
++__device__ __forceinline__ uint32_t shared_of(const void* p) {
++    uint64_t d;
++    asm volatile("cvta.to.shared.u64 %0, %1;\n" : "=l"(d) : "l"(p));
++    return static_cast<uint32_t>(d);
++}
++
++enum Out : int { BF16 = 0, SWIGLU = 1, SWIGLU_Q2 = 2 };
++
++// Row `row` block `blk` in gemm tiles: [M/128][K/64][128][32] codes (swizzled) and [..][4] scales.
++__device__ __forceinline__ void put(uint8_t* codes, uint8_t* scales, int row, int blk, int K, uint2 w, uint32_t sf) {
++    const int r = row & 127, kg = K / 64, g = blk >> 2, c = blk & 3;
++    const size_t base = (static_cast<size_t>(row >> 7) * kg + g) * 128 + r;
++    const int ch = mma4::chunk<mma4::A4>(r, c >> 1);
++    reinterpret_cast<uint2*>(codes + base * 32)[ch * 2 + (c & 1)] = w;
++    scales[base * 4 + c] = static_cast<uint8_t>(sf);
++}
++
++__device__ __forceinline__ void mbar_init(uint32_t a, int count) {
++    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(a), "r"(count) : "memory");
++}
++__device__ __forceinline__ void mbar_expect(uint32_t a, int bytes) {
++    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(a), "r"(bytes) : "memory");
++}
++__device__ __forceinline__ void mbar_arrive(uint32_t a) {
++    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(a) : "memory");
++}
++__device__ __forceinline__ void mbar_wait(uint32_t a, int phase) {
++    asm volatile(
++        "{ .reg .pred p; L%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000; @!p bra L%=; }\n" ::"r"(a),
++        "r"(phase)
++        : "memory");
++}
++__device__ __forceinline__ void bulk(uint32_t dst, const void* src, int bytes, uint32_t bar, uint64_t pol) {
++    asm volatile(
++        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n" ::"r"(
++            dst),
++        "l"(src), "r"(bytes), "r"(bar), "l"(pol)
++        : "memory");
++}
++
++// Tile geometry: BMxBN, WMxWN compute warps (+1 copy warp when COPY), STAGES of KS 64-input steps, PAIR A planes.
++template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_ = 2, int PAIR_ = 1, bool COPY_ = false,
++          bool DB_A_ = false>
++struct Geo {
++    static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, PAIR = PAIR_;
++    static constexpr bool COPY = COPY_, DB_A = DB_A_;
++    static constexpr int WARPS = WM * WN, THREADS = (WARPS + (COPY ? 1 : 0)) * 32;
++    static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
++    struct Stage {
++        uint4 a[KS * PAIR][BM][2];  // PAIR 2: a 64-input step\x27s hi then lo rows
++        uint32_t sa[KS * PAIR][BM];
++        uint2 b[NB][KS][256];
++        uint32_t sb[NB][KS][64];
++    };
++    static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES;
++    // Warp wn j-th 8-col fragment; SwiGLU pairs NT/2 gate and up fragments in place.
++    template <int OUT>
++    __device__ static constexpr int frag(int wn, int j) {
++        return OUT != BF16 ? (j < NT / 2 ? wn * (NT / 2) + j : NB * 4 + wn * (NT / 2) + j - NT / 2) : wn * NT + j;
++    }
++    static constexpr int SMEM = BAR + 2 * STAGES * 8;
++    static_assert(BM == 128 && STAGES >= 3, "tf_mg4_quant 128-row blocks; a stage refilled one step before its use");
++};
++
++using Wide = Geo<128, 256, 1, 8, 3, 2>;
++using Narrow = Geo<128, 192, 1, 8, 4, 2>;
++using Decode = Geo<128, 128, 1, 8, 3, 2>;
++using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
++using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true>;
++static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Narrow2::SMEM == 80720 &&
++              Pair2::SMEM == 41520 && Pair2::THREADS == 288);
++
++struct Operands {
++    const uint8_t* codes;
++    const uint8_t* xs;
++    const uint32_t* w;
++    const uint8_t* ws;
++    const uint32_t* w2;
++    const uint8_t* ws2;
++    int M, N, K;
++};
++
++// acc = tile A x B^T, term 0 then 1 per 64-input step (contract order); false on COPY warp.
++template <class G, int OUT, bool B1 = false>
++struct Mainloop {
++    __device__ __forceinline__ static bool run(const Operands& o, int m0, int n0,
++                                               float (&acc)[G::MT][G::NT][4]) {
++        const uint8_t* __restrict__ codes = o.codes;
++        const uint8_t* __restrict__ xs = o.xs;
++        const uint32_t* __restrict__ w = o.w;
++        const uint8_t* __restrict__ ws = o.ws;
++        const uint32_t* __restrict__ w2 = o.w2;
++        const uint8_t* __restrict__ ws2 = o.ws2;
++        const int N = o.N, K = o.K;
++        constexpr int BM = G::BM, STAGES = G::STAGES, KS = G::KS, PAIR = G::PAIR;
++        constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES, WM = G::WM, WN = G::WN;
++        using Stage = typename G::Stage;
++        extern __shared__ __align__(128) unsigned char smem_raw[];
++        Stage* st = reinterpret_cast<Stage*>(smem_raw);
++        const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
++        const int wm = warp / WN, wn = warp % WN;
++        const int KG = K / 64, NBt = (N + 63) / 64, steps = KG / KS;
++        const int rt = m0 / BM;
++#if !TF_QMM_FRAG
++        const uint32_t sel = 0x6420u + (t >> 1) * 0x1111u;
++        const int sh = 4 * (t & 1);
++#endif
++        const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
++        const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
++        if (tid == 0) {
++#pragma unroll
++            for (int s = 0; s < STAGES; ++s) {
++                mbar_init(full + s * 8, 1);
++                mbar_init(empty + s * 8, G::WARPS);
++            }
++            asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
++        }
++        __syncthreads();
++        tf_common::pdl_wait();
++        constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = 2 + 2 * NB;
++        static_assert(PIECES <= 32, "a lane a piece");
++        const uint8_t* src = nullptr;
++        uint32_t dst = 0, stride = 0;
++        uint64_t pol = 0;
++        if (warp == PROD && lane < PIECES) {
++            if (lane < 2) {
++                stride = (lane == 0 ? 4096 : 512) * PAIR;
++                src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
++                dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
++                pol = tf_common::l2_evict_last_policy();
++            } else {
++                const int bt = (lane - 2) % NB, sc = (lane - 2) / NB;
++                const bool second = OUT != BF16 && bt >= NB / 2;
++                const int tile = min(n0 / 64 + (OUT != BF16 ? bt % (NB / 2) : bt), NBt - 1);
++                stride = sc ? 256 : 2048;
++                src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
++                      static_cast<size_t>(tile) * KG * stride;
++                dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
++                pol = tf_common::l2_evict_first_policy();
++            }
++        }
++        auto issue = [&](int s, int step) {
++            const uint32_t bar = full + s * 8;
++            if (lane == 0) mbar_expect(bar, BYTES);
++            __syncwarp();
++            if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, KS * stride, bar, pol);
++        };
++        if constexpr (G::COPY) {
++            if (warp == PROD) {
++                for (int step = 0; step < steps; ++step) {
++                    const int s = step % STAGES;
++                    if (step >= STAGES) mbar_wait(empty + s * 8, (step / STAGES - 1) & 1);
++                    issue(s, step);
++                }
++                for (int step = steps > STAGES ? steps - STAGES : 0; step < steps; ++step)
++                    mbar_wait(full + (step % STAGES) * 8, (step / STAGES) & 1);
++                return false;
++            }
++        } else if (warp == 0) {
++#pragma unroll
++            for (int s = 0; s < STAGES - 1; ++s)
++                if (s < steps) issue(s, s);
++        }
++#pragma unroll
++        for (int i = 0; i < MT; ++i)
++#pragma unroll
++            for (int j = 0; j < NT; ++j)
++#pragma unroll
++                for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
++        for (int step = 0; step < steps; ++step) {
++            const int s = step % STAGES;
++            mbar_wait(full + s * 8, (step / STAGES) & 1);
++            const Stage& p = st[s];
++#pragma unroll
++            for (int u = 0; u < KS; ++u) {
++                uint2 b[NT];
++                uint32_t sb[NT];
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    const int nt = G::template frag<OUT>(wn, j);
++#if TF_QMM_FRAG
++                    b[j] = p.b[nt >> 3][u][(nt & 7) * 32 + g * 4 + t];
++#else
++                    b[j] = B1 ? frag_b1(&p.b[nt >> 3][u][(nt & 7) * 32], g, t)
++                              : frag_b2(&p.b[nt >> 3][u][(nt & 7) * 32], g, sel, sh);
++#endif
++                    sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
++                }
++                if constexpr (G::DB_A) {
++                    uint32_t a[2][4], sa[2];
++                    const int r0_0 = wm * (BM / WM), r_0 = r0_0 + lrow;
++                    qmm_frag::ldmatrix4(a[0], &p.a[u * PAIR][r_0][mma4::chunk<mma4::A4>(r_0, lchunk)]);
++                    sa[0] = p.sa[u * PAIR][r0_0 + g + (t & 1) * 8];
++#pragma unroll
++                    for (int idx = 0; idx < MT * PAIR; ++idx) {
++                        const int i = idx / PAIR, cur = idx & 1;
++                        if (idx + 1 < MT * PAIR) {
++                            const int ni = (idx + 1) / PAIR, nh = (idx + 1) % PAIR, nxt = cur ^ 1;
++                            const int nr0 = wm * (BM / WM) + ni * 16, nr = nr0 + lrow;
++                            qmm_frag::ldmatrix4(a[nxt], &p.a[u * PAIR + nh][nr][mma4::chunk<mma4::A4>(nr, lchunk)]);
++                            sa[nxt] = p.sa[u * PAIR + nh][nr0 + g + (t & 1) * 8];
++                        }
++#pragma unroll
++                        for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a[cur], b[j].x, b[j].y, sa[cur], sb[j]);
++                    }
++                } else {
++#pragma unroll
++                    for (int i = 0; i < MT; ++i) {
++                        const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
++#pragma unroll
++                        for (int h = 0; h < PAIR; ++h) {
++                            uint32_t a[4];
++                            qmm_frag::ldmatrix4(a, &p.a[u * PAIR + h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
++                            const uint32_t sa = p.sa[u * PAIR + h][r0 + g + (t & 1) * 8];
++#pragma unroll
++                            for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
++                        }
++                    }
++                }
++            }
++            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
++            __syncwarp();
++            if (lane == 0) mbar_arrive(empty + s * 8);
++            if constexpr (!G::COPY) {
++                const int next = step + STAGES - 1;
++                if (warp == 0 && next < steps) {
++                    const int ns = next % STAGES;
++                    if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
++                    issue(ns, next);
++                }
++            }
++        }
++        return true;
++    }
++};
++
++// y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
++template <class G, int OUT, bool B1 = false, bool AMAX = false>
++__device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
++                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
++                                     const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
++                                     const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
++                                     int M, int N, int K, int group, uint32_t* __restrict__ row_amax = nullptr) {
++    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, MT = G::MT, NT = G::NT, NB = G::NB;
++    static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
++    static_assert(!AMAX || (WM == 1 && OUT == SWIGLU), "AMAX assumes 1xWN SwiGLU tile");
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
++    const int wm = warp / G::WN, wn = warp % G::WN;
++    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
++    const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
++    const int m0 = at.x, n0 = at.y;
++    float acc[MT][NT][4];
++    if (!Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc)) return;
++    if constexpr (!AMAX) tf_common::pdl_launch();
++    extern __shared__ __align__(128) unsigned char smem_raw[];
++    uint32_t* s_max = nullptr;
++    if constexpr (AMAX) {
++        asm volatile("bar.sync 1, 256;\n" ::: "memory");
++        s_max = reinterpret_cast<uint32_t*>(smem_raw);
++    }
++#pragma unroll
++    for (int i = 0; i < MT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int r_loc = wm * (BM / WM) + i * 16 + g + h * 8;
++            const int row = m0 + r_loc;
++            uint32_t rm = 0u;
++            if (row < M) {
++                const float iv = inv ? inv[row] : 1.0f;
++#pragma unroll
++                for (int j = 0; j < (OUT == SWIGLU ? NT / 2 : NT); ++j) {
++                    const int col =
++                        n0 + (G::template frag<OUT>(wn, j) % (OUT == SWIGLU ? NB * 4 : NB * 8)) * 8 + t * 2;
++                    if (col >= N) continue;
++                    float v[2];
++#pragma unroll
++                    for (int e = 0; e < 2; ++e) {
++                        if constexpr (OUT == SWIGLU) {
++                            const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
++                            const float u =
++                                __bfloat162float(__float2bfloat16_rn(acc[i][j + NT / 2][2 * h + e] * alpha2 * iv));
++                            v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
++                        } else {
++                            v[e] = acc[i][j][2 * h + e] * alpha * iv;
++                        }
++                    }
++                    const __nv_bfloat162 out2 = __floats2bfloat162_rn(v[0], v[1]);
++                    *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) = out2;
++                    if constexpr (AMAX) {
++                        const float2 pf = __bfloat1622float2(out2);
++                        const float m2 = max_nan(fabsf(pf.x), fabsf(pf.y));
++                        const uint32_t u2 = (m2 != m2) ? 0x7fc00000u : __float_as_uint(m2);
++                        if (u2 > rm) rm = u2;
++                    }
++                }
++            }
++            if constexpr (AMAX) {
++                const uint32_t o1 = __shfl_xor_sync(0xffffffffu, rm, 1);
++                if (o1 > rm) rm = o1;
++                const uint32_t o2 = __shfl_xor_sync(0xffffffffu, rm, 2);
++                if (o2 > rm) rm = o2;
++                if (t == 0) s_max[wn * BM + r_loc] = rm;
++            }
++        }
++    if constexpr (AMAX) {
++        asm volatile("bar.sync 1, 256;\n" ::: "memory");
++        const int tid = threadIdx.x;
++        if (tid < BM && m0 + tid < M) {
++            uint32_t m = s_max[tid];
++#pragma unroll
++            for (int w_i = 1; w_i < G::WN; ++w_i) {
++                const uint32_t v = s_max[w_i * BM + tid];
++                if (v > m) m = v;
++            }
++            if (m != 0u) atomicMax(row_amax + m0 + tid, m);
++        }
++        tf_common::pdl_launch();
++    }
++}
++
++__device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {
++    const float4 a = reinterpret_cast<const float4*>(w)[0], b = reinterpret_cast<const float4*>(w)[1];
++    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
++}
++
++}  // namespace tf_mg4
+diff --git a/zig/kernels/cuda/prefill_attention.cu b/zig/kernels/cuda/prefill_attention.cu
+index 4db68bd3f8..701ae38ced 100644
+--- a/zig/kernels/cuda/prefill_attention.cu
++++ b/zig/kernels/cuda/prefill_attention.cu
+@@ -12,6 +12,14 @@ tf_pattn_gqa_128(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __res
+     gqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, PT, PS);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(GQA_THREADS, 2)
++tf_pattn_gqa_128_gate(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
++                      const __nv_bfloat16* __restrict__ vc, const __nv_bfloat16* __restrict__ gate, int gate_ld,
++                      __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK, int G, float scale,
++                      const int* __restrict__ PT, long long PS) {
++    gqa_rows<true>(q, kc, vc, out, p0, W, H, HK, G, scale, PT, PS, gate, gate_ld);
++}
++
+ template <int D, int WARPS, int HPC, int NS>
+ __global__ void __launch_bounds__(32 * WARPS, 1)
+ pattn_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+diff --git a/zig/kernels/cuda/prefill_attention_gqa.cuh b/zig/kernels/cuda/prefill_attention_gqa.cuh
+index e4ac453271..b4bbee0d2e 100644
+--- a/zig/kernels/cuda/prefill_attention_gqa.cuh
++++ b/zig/kernels/cuda/prefill_attention_gqa.cuh
+@@ -4,6 +4,7 @@
+ #include <type_traits>
+ 
+ #include "prefill_attention.cuh"
++#include "common/act.cuh"
+ 
+ namespace tf_prefill_attention {
+ 
+@@ -43,10 +44,18 @@ __device__ __forceinline__ void tile_weights_whole(float (&sc)[8][4], bool act0,
+ 
+ constexpr int GQA_THREADS = 128, GQA_HEADS = 4, GQA_ROWS = 16, GQA_SMEM = 2 * BN * 128 * 2;
+ 
++__device__ __forceinline__ uint32_t gqa_gate_pack(float y0, float y1, const __nv_bfloat16* gptr) {
++    const float2 of = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
++    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gptr));
++    return pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
++}
++
++template <bool GATE = false>
+ __device__ __forceinline__ void
+ gqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+          const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK, int G,
+-         float scale, const int* __restrict__ PT, long long PS) {
++         float scale, const int* __restrict__ PT, long long PS, const __nv_bfloat16* __restrict__ gate = nullptr,
++         int gate_ld = 0) {
+     constexpr int D = 128, C = 16, K16 = 8, WARPS = 4, THREADS = 32 * WARPS, NSL = 2, ITEM = BN * C;
+     extern __shared__ uint4 smem[];
+     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
+@@ -160,12 +169,16 @@ gqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__
+ #pragma unroll
+     for (int i = 0; i < C; ++i) {
+         const int d = 8 * i + 2 * qd;
+-        if (r0 < W)
++        if (r0 < W) {
++            const float y0 = tdiv(o[i][0], l0), y1 = tdiv(o[i][1], l0);
+             *reinterpret_cast<uint32_t*>(out + ((int64_t)r0 * H + head) * D + d) =
+-                pack(tdiv(o[i][0], l0), tdiv(o[i][1], l0));
+-        if (r1 < W)
++                GATE ? gqa_gate_pack(y0, y1, gate + (int64_t)r0 * gate_ld + head * D + d) : pack(y0, y1);
++        }
++        if (r1 < W) {
++            const float y0 = tdiv(o[i][2], l1), y1 = tdiv(o[i][3], l1);
+             *reinterpret_cast<uint32_t*>(out + ((int64_t)r1 * H + head) * D + d) =
+-                pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
++                GATE ? gqa_gate_pack(y0, y1, gate + (int64_t)r1 * gate_ld + head * D + d) : pack(y0, y1);
++        }
+     }
+ }
+ 
+diff --git a/zig/kernels/cuda/prompt16.cu b/zig/kernels/cuda/prompt16.cu
+index 47cbac4106..a90f796ed4 100644
+--- a/zig/kernels/cuda/prompt16.cu
++++ b/zig/kernels/cuda/prompt16.cu
+@@ -103,7 +103,7 @@ __global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
+             const int jj = wn * T::NT + j;
+             const int col = (jj & 7) * 8 + (lane >> 2);
+             if constexpr (MODE == FP4) {
+-                const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
++                const uint2 u = tf_common::qmm_word(pw + jj * 256, lane);
+                 wq[j] = make_uint4(u.x, u.y, 0u, 0u);
+                 const uint32_t b4 = *reinterpret_cast<const uint32_t*>(ps + (jj >> 3) * 256 + col * 4);
+ #pragma unroll
+diff --git a/zig/kernels/cuda/prompt16_lean.cuh b/zig/kernels/cuda/prompt16_lean.cuh
+index da2c5712d8..514063976c 100644
+--- a/zig/kernels/cuda/prompt16_lean.cuh
++++ b/zig/kernels/cuda/prompt16_lean.cuh
+@@ -128,8 +128,10 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
+                 const int jj = PAIR ? (j >> 1) * 16 + 2 * wn + (j & 1) : wn * T::NT + j;
+                 const int col = (jj & 7) * 8 + (lane >> 2);
+                 if constexpr (MODE == FP4) {
++#if !TF_QMM_FRAG
+                     const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
+                     wq[j] = make_uint4(u.x, u.y, 0u, 0u);
++#endif
+                     const uint32_t b4 = *reinterpret_cast<const uint32_t*>(ps + (jj >> 3) * 256 + col * 4);
+                     // fp8pair is lane-wise: two blocks a call, each half then copied to both (sv as prompt_kernel's)
+ #if TF_FP_NATIVE
+@@ -152,7 +154,14 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
+                     uint32_t b[T::NT][2];
+ #pragma unroll
+                     for (int j = 0; j < T::NT; ++j) {
++#if TF_QMM_FRAG
++                        const int jj = PAIR ? (j >> 1) * 16 + 2 * wn + (j & 1) : wn * T::NT + j;
++                        const uint4 f = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2 + (kt & 1)];
++                        b[j][0] = tf_common::frag_pair(kt < 2 ? f.x : f.y, lane & 3);
++                        b[j][1] = tf_common::frag_pair(kt < 2 ? f.z : f.w, lane & 3);
++#else
+                         e2m1_pairs(kt < 2 ? wq[j].x : wq[j].y, kt & 1, b[j][0], b[j][1]);
++#endif
+                         b[j][0] = mul2(b[j][0], sv[j][kt]);
+                         b[j][1] = mul2(b[j][1], sv[j][kt]);
+                     }
+@@ -177,7 +186,14 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
+                     for (int j = 0; j < T::NT; ++j) {
+                         uint32_t b0, b1;
+                         if constexpr (MODE == FP4) {
++#if TF_QMM_FRAG
++                            const int jj = PAIR ? (j >> 1) * 16 + 2 * wn + (j & 1) : wn * T::NT + j;
++                            const uint4 f = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2 + (kt & 1)];
++                            b0 = tf_common::frag_pair(kt < 2 ? f.x : f.y, lane & 3);
++                            b1 = tf_common::frag_pair(kt < 2 ? f.z : f.w, lane & 3);
++#else
+                             e2m1_pairs(kt < 2 ? wq[j].x : wq[j].y, kt & 1, b0, b1);
++#endif
+                             b0 = mul2(b0, sv[j][kt]);
+                             b1 = mul2(b1, sv[j][kt]);
+                         } else {
+diff --git a/zig/kernels/cuda/qmmf_body.cuh b/zig/kernels/cuda/qmmf_body.cuh
+index 8af310dcf3..11f50d1fb8 100644
+--- a/zig/kernels/cuda/qmmf_body.cuh
++++ b/zig/kernels/cuda/qmmf_body.cuh
+@@ -182,6 +182,9 @@
+         const uint8_t* ps = p + T::X + T::W;
+         float d[T::MT][T::NT][4];
+         uint4 wq[T::NT];
++#if TF_QMM_FRAG
++        uint4 wf[T::NT];  // FP4: the quad's fragment words 2 and 3 (wq holds 0 and 1)
++#endif
+         uint32_t sq[T::NT][2];
+ #pragma unroll
+         for (int j = 0; j < T::NT; ++j) {
+@@ -197,8 +200,13 @@
+                 sq[j][1] = v >> 16;
+             }
+             if constexpr (MODE == FP4) {
++#if TF_QMM_FRAG
++                wq[j] = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2];
++                wf[j] = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2 + 1];
++#else
+                 const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
+                 wq[j] = make_uint4(u.x, u.y, 0u, 0u);
++#endif
+             } else if constexpr (MODE != BF16) {
+                 wq[j] = reinterpret_cast<const uint4*>(pw)[jj * 32 + lane];
+             }
+@@ -223,10 +231,15 @@
+             for (int j = 0; j < T::NT; ++j) {
+                 uint32_t b0, b1;
+                 if constexpr (MODE == FP4) {
++#if TF_QMM_FRAG
++                    const uint4 f = kt & 1 ? wf[j] : wq[j];
++                    b0 = tf_common::frag_pair(kt < 2 ? f.x : f.y, lane & 3);
++                    b1 = tf_common::frag_pair(kt < 2 ? f.z : f.w, lane & 3);
++#elif TF_FP_NATIVE
+                     const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
+-#if TF_FP_NATIVE
+                     tf_common::e2m1_pairs(word, kt & 1, b0, b1);
+ #else
++                    const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
+                     b0 = fp4pair(word, (kt & 1) * 8);
+                     b1 = fp4pair(word, (kt & 1) * 8 + 4);
+ #endif
+diff --git a/zig/kernels/cuda/window_attention.cu b/zig/kernels/cuda/window_attention.cu
+index f918589b2d..f580ba1641 100644
+--- a/zig/kernels/cuda/window_attention.cu
++++ b/zig/kernels/cuda/window_attention.cu
+@@ -4,6 +4,7 @@
+ #include <cuda_runtime.h>
+ #include <math.h>
+ #include <stdint.h>
++#include "common/act.cuh"
+ 
+ #include <type_traits>
+ 
+diff --git a/zig/kernels/cuda/window_attention_gqa.cuh b/zig/kernels/cuda/window_attention_gqa.cuh
+index 9352dd0dde..f1e176a625 100644
+--- a/zig/kernels/cuda/window_attention_gqa.cuh
++++ b/zig/kernels/cuda/window_attention_gqa.cuh
+@@ -94,9 +94,17 @@ __device__ __noinline__ void wgqa_odd(const __nv_bfloat16* q, const __nv_bfloat1
+ }
+ #endif
+ 
++__device__ __forceinline__ uint32_t wgqa_gate_pack(float y0, float y1, const __nv_bfloat16* gptr) {
++    const float2 of = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
++    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gptr));
++    return pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
++}
++
++template <bool GATE = false>
+ __device__ __forceinline__ void wgqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+                                           const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0,
+-                                          int W, int H, int HK, int G, float scale, int win, int ring) {
++                                          int W, int H, int HK, int G, float scale, int win, int ring,
++                                          const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0) {
+     constexpr int D = 128, C = 16, K16 = 8, WARPS = WGQA_HEADS, THREADS = 32 * WARPS, NSL = 2, ITEM = BN * C;
+     extern __shared__ uint4 wsmem[];
+     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
+@@ -209,18 +217,41 @@ __device__ __forceinline__ void wgqa_rows(const __nv_bfloat16* __restrict__ q, c
+     if (__syncthreads_or(attn_odd::nonfinite_out<C>(o, r0 < W, r1 < W))) {
+         __syncthreads();
+         wgqa_odd(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, bx, hy);
++        if constexpr (GATE) {
++            __syncthreads();
++#pragma unroll
++            for (int i = 0; i < C; ++i) {
++                const int d = 8 * i + 2 * qd;
++                if (r0 < W) {
++                    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + ((int64_t)r0 * H + head) * D + d);
++                    const float2 of = __bfloat1622float2(*dst);
++                    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate + (int64_t)r0 * gate_ld + head * D + d));
++                    *reinterpret_cast<uint32_t*>(dst) = pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
++                }
++                if (r1 < W) {
++                    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + ((int64_t)r1 * H + head) * D + d);
++                    const float2 of = __bfloat1622float2(*dst);
++                    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate + (int64_t)r1 * gate_ld + head * D + d));
++                    *reinterpret_cast<uint32_t*>(dst) = pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
++                }
++            }
++        }
+         return;
+     }
+ #endif
+ #pragma unroll
+     for (int i = 0; i < C; ++i) {
+         const int d = 8 * i + 2 * qd;
+-        if (r0 < W)
++        if (r0 < W) {
++            const float y0 = tdiv(o[i][0], l0), y1 = tdiv(o[i][1], l0);
+             *reinterpret_cast<uint32_t*>(out + ((int64_t)r0 * H + head) * D + d) =
+-                pack(tdiv(o[i][0], l0), tdiv(o[i][1], l0));
+-        if (r1 < W)
++                GATE ? wgqa_gate_pack(y0, y1, gate + (int64_t)r0 * gate_ld + head * D + d) : pack(y0, y1);
++        }
++        if (r1 < W) {
++            const float y0 = tdiv(o[i][2], l1), y1 = tdiv(o[i][3], l1);
+             *reinterpret_cast<uint32_t*>(out + ((int64_t)r1 * H + head) * D + d) =
+-                pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
++                GATE ? wgqa_gate_pack(y0, y1, gate + (int64_t)r1 * gate_ld + head * D + d) : pack(y0, y1);
++        }
+     }
+ }
+ 
+@@ -230,6 +261,14 @@ extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
+     tf_wattn_gqa_128(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+                      const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK,
+                      int G, float scale, int win, int ring) {
+-    wgqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
++    wgqa_rows<false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
++}
++
++extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
++    tf_wattn_gqa_128_gate(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
++                          const __nv_bfloat16* __restrict__ vc, const __nv_bfloat16* __restrict__ gate, int gate_ld,
++                          __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK, int G, float scale, int win,
++                          int ring) {
++    wgqa_rows<true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, gate, gate_ld);
+ }
+ #endif
+diff --git a/zig/src/core/contract/muse_glimmer_records.zig b/zig/src/core/contract/muse_glimmer_records.zig
+index 122b4f59be..4d4f81d6d3 100644
+--- a/zig/src/core/contract/muse_glimmer_records.zig
++++ b/zig/src/core/contract/muse_glimmer_records.zig
+@@ -16,9 +16,9 @@ pub const cuda = [_]R{
+     },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 }, .{ .regs = 34, .static = 0, .bound = 128 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 }, .{ .regs = 38, .static = 128, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 230, .static = 0, .bound = 256 }, .{ .regs = 230, .static = 0, .bound = 256 }, .{ .regs = 230, .static = 0, .bound = 256 }, .{ .regs = 230, .static = 0, .bound = 256 }, .{ .regs = 230, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_narrow", .threads = 256, .dynamic = 92224, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 198, .static = 0, .bound = 256 }, .{ .regs = 198, .static = 0, .bound = 256 }, .{ .regs = 198, .static = 0, .bound = 256 }, .{ .regs = 198, .static = 0, .bound = 256 }, .{ .regs = 198, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_swiglu", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 215, .static = 0, .bound = 256 }, .{ .regs = 215, .static = 0, .bound = 256 }, .{ .regs = 215, .static = 0, .bound = 256 }, .{ .regs = 215, .static = 0, .bound = 256 }, .{ .regs = 215, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 225, .static = 0, .bound = 256 }, .{ .regs = 225, .static = 0, .bound = 256 }, .{ .regs = 225, .static = 0, .bound = 256 }, .{ .regs = 225, .static = 0, .bound = 256 }, .{ .regs = 225, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_narrow", .threads = 256, .dynamic = 92224, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 199, .static = 0, .bound = 256 }, .{ .regs = 199, .static = 0, .bound = 256 }, .{ .regs = 199, .static = 0, .bound = 256 }, .{ .regs = 199, .static = 0, .bound = 256 }, .{ .regs = 199, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_swiglu", .threads = 256, .dynamic = 82992, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 217, .static = 0, .bound = 256 }, .{ .regs = 217, .static = 0, .bound = 256 }, .{ .regs = 217, .static = 0, .bound = 256 }, .{ .regs = 217, .static = 0, .bound = 256 }, .{ .regs = 217, .static = 0, .bound = 256 } } },
+     .{
+         .launch = .{ .name = "muse_glimmer tf_pattn_gqa_128", .image = "prefill_attention", .symbol = "tf_pattn_gqa_128", .threads = 128, .dynamic = 32768 },
+         .usage = .{
+@@ -29,12 +29,17 @@ pub const cuda = [_]R{
+             .{ .regs = 252, .static = 0, .bound = 128 },
+         },
+     },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 }, .{ .regs = 43, .static = 128, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2", .threads = 256, .dynamic = 73792, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 }, .{ .regs = 216, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_narrow", .threads = 256, .dynamic = 80720, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu", .threads = 256, .dynamic = 73792, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 }, .{ .regs = 208, .static = 0, .bound = 256 } } },
+-    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 39, .static = 128, .bound = 256 }, .{ .regs = 39, .static = 128, .bound = 256 }, .{ .regs = 39, .static = 128, .bound = 256 }, .{ .regs = 39, .static = 128, .bound = 256 }, .{ .regs = 39, .static = 128, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row2_amax", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row2_amax", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 }, .{ .regs = 39, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_narrow", .threads = 256, .dynamic = 80720, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 186, .static = 0, .bound = 256 }, .{ .regs = 186, .static = 0, .bound = 256 }, .{ .regs = 186, .static = 0, .bound = 256 }, .{ .regs = 186, .static = 0, .bound = 256 }, .{ .regs = 186, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu_amax", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu_amax", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4_frag tf_mg4_gemm2_swiglu_amax", .image = "muse_glimmer_w4a4_frag", .symbol = "tf_mg4_gemm2_swiglu_amax", .threads = 288, .dynamic = 41520, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 }, .{ .regs = 96, .static = 0, .bound = 288 } } },
++    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 }, .{ .regs = 80, .static = 128, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_rms_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_rms_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 }, .{ .regs = 128, .static = 128, .bound = 256 } } },
++    .{ .launch = .{ .name = "modelopt_pack tf_pack_fp4_frag", .image = "modelopt_pack", .symbol = "tf_pack_fp4_frag", .threads = 256 }, .usage = .{ .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 15, .static = 0, .bound = 256 } } },
+     .{
+         .launch = .{ .name = "muse_glimmer norms tf_rms_add_rms_rows_bf16h_f32w", .image = "norms", .symbol = "tf_rms_add_rms_rows_bf16h_f32w", .threads = 256 },
+         .usage = .{
+@@ -45,6 +50,16 @@ pub const cuda = [_]R{
+             .{ .regs = 124, .static = 64, .bound = 256 },
+         },
+     },
++    .{
++        .launch = .{ .name = "muse_glimmer tf_pattn_gqa_128_gate", .image = "prefill_attention", .symbol = "tf_pattn_gqa_128_gate", .threads = 128, .dynamic = 32768 },
++        .usage = .{
++            .{ .regs = 250, .static = 0, .bound = 128 },
++            .{ .regs = 250, .static = 0, .bound = 128 },
++            .{ .regs = 250, .static = 0, .bound = 128 },
++            .{ .regs = 250, .static = 0, .bound = 128 },
++            .{ .regs = 250, .static = 0, .bound = 128 },
++        },
++    },
+     .{
+         .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128", .image = "window_attention", .symbol = "tf_wattn_gqa_128", .threads = 128, .dynamic = 32768 },
+         .usage = .{
+@@ -55,6 +70,16 @@ pub const cuda = [_]R{
+             .{ .regs = 245, .static = 0, .bound = 128 },
+         },
+     },
++    .{
++        .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128_gate", .image = "window_attention", .symbol = "tf_wattn_gqa_128_gate", .threads = 128, .dynamic = 32768 },
++        .usage = .{
++            .{ .regs = 248, .static = 0, .bound = 128 },
++            .{ .regs = 248, .static = 0, .bound = 128 },
++            .{ .regs = 248, .static = 0, .bound = 128 },
++            .{ .regs = 248, .static = 0, .bound = 128 },
++            .{ .regs = 248, .static = 0, .bound = 128 },
++        },
++    },
+ };
+ 
+ test "Muse Glimmer records: each launch fits every SM by its measured record" {
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 81e2fe65e1..6c929fb8f9 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -109,6 +109,8 @@ pub const qwen35_bf16_rows: []const u8 = if (available) &Blob("fatbin_qwen35_bf1
+ pub const gdn_prefill: []const u8 = if (available) &Blob("fatbin_gdn_prefill").bytes else &.{};
+ pub const qmmf: []const u8 = if (available) &Blob("fatbin_qmmf").bytes else &.{};
+ pub const prompt16: []const u8 = if (available) &Blob("fatbin_prompt16").bytes else &.{};
++pub const qmmf_frag: []const u8 = if (available) &Blob("fatbin_qmmf_frag").bytes else &.{};
++pub const prompt16_frag: []const u8 = if (available) &Blob("fatbin_prompt16_frag").bytes else &.{};
+ pub const tree_attention: []const u8 = if (available) &Blob("fatbin_tree_attention").bytes else &.{};
+ pub const sparse_index: []const u8 = if (available) &Blob("fatbin_sparse_index").bytes else &.{};
+ pub const sparse_rows: []const u8 = if (available) &Blob("fatbin_sparse_rows").bytes else &.{};
+@@ -287,6 +289,7 @@ pub const attn_train: []const u8 = if (available) &Blob("fatbin_attn_train").byt
+ pub const qwen27_train: []const u8 = if (available) &Blob("fatbin_qwen27_train").bytes else &.{};
+ pub const muse_glimmer: []const u8 = if (available) &Blob("fatbin_muse_glimmer").bytes else &.{};
+ pub const muse_glimmer_w4a4: []const u8 = if (available) &Blob("fatbin_muse_glimmer_w4a4").bytes else &.{};
++pub const muse_glimmer_w4a4_frag: []const u8 = if (available) &Blob("fatbin_muse_glimmer_w4a4_frag").bytes else &.{};
+ 
+ test "covers restricts minor fallback to sm_8x and keeps sm_70 exact-match only" {
+     try std.testing.expect(covers(&.{70}, 70));
+diff --git a/zig/src/cuda/modelopt.zig b/zig/src/cuda/modelopt.zig
+index 4338ef4db9..206b7f01b4 100644
+--- a/zig/src/cuda/modelopt.zig
++++ b/zig/src/cuda/modelopt.zig
+@@ -22,6 +22,7 @@ pub const Packer = struct {
+     fp8_lane: Function,
+     bf16_lane: Function,
+     fp4_words: Function,
++    fp4_frag: Function,
+     fp4_scales: Function,
+     fp4_experts: Function,
+ 
+@@ -34,6 +35,7 @@ pub const Packer = struct {
+             .fp8_lane = try mod.function("tf_pack_fp8_lane"),
+             .bf16_lane = try mod.function("tf_pack_bf16_lane"),
+             .fp4_words = try mod.function("tf_pack_fp4_words"),
++            .fp4_frag = try mod.function("tf_pack_fp4_frag"),
+             .fp4_scales = try mod.function("tf_pack_fp4_scales"),
+             .fp4_experts = try mod.function("tf_pack_fp4_experts"),
+         };
+@@ -65,7 +67,12 @@ pub const Packer = struct {
+ 
+     /// NVFP4 codes [n, k/2] and e4m3 scales [n, k/16] into an `.nvfp4` lane weight's words and scale tiles.
+     pub fn fp4Lane(p: *const Packer, s: Stream, codes: u64, scales: u64, words: u64, tiles: u64, n: usize, k: usize) !void {
+-        try flat(p.fp4_words, s, codes, words, n, k, padded(n) / 64 * (k / 64) * 512);
++        return p.fp4LaneIn(s, codes, scales, words, tiles, n, k, false);
++    }
++
++    /// fp4Lane, the words in FP4 fragment order when `frag` (read by the *_frag images only).
++    pub fn fp4LaneIn(p: *const Packer, s: Stream, codes: u64, scales: u64, words: u64, tiles: u64, n: usize, k: usize, frag: bool) !void {
++        try flat(if (frag) p.fp4_frag else p.fp4_words, s, codes, words, n, k, padded(n) / 64 * (k / 64) * 512);
+         try flat(p.fp4_scales, s, scales, tiles, n, k, padded(n) * (k / 16));
+     }
+ 
+diff --git a/zig/src/cuda/nvfp4.zig b/zig/src/cuda/nvfp4.zig
+index f5729235b9..662815a906 100644
+--- a/zig/src/cuda/nvfp4.zig
++++ b/zig/src/cuda/nvfp4.zig
+@@ -145,8 +145,13 @@ pub const Prompt = struct {
+     }
+ 
+     pub fn load(d: *const Driver) !Prompt {
++        return loadImage(d, kernels.prompt16);
++    }
++
++    /// `load` from another build of prompt16.cu (kernels.prompt16_frag: NVFP4 words in FP4 fragment order).
++    pub fn loadImage(d: *const Driver, image: []const u8) !Prompt {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+-        var mod = try Module.load(d, kernels.prompt16);
++        var mod = try Module.load(d, image);
+         errdefer mod.unload();
+         const fp4 = try mod.function(symbols[0]);
+         try fp4.allowDynamicShared(sharedBytes(.fp4));
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 5efeb69e67..d572a92873 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -227,8 +227,13 @@ pub const Lane = struct {
+     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
+ 
+     pub fn load(d: *const Driver, capability_major: u32) !Lane {
++        return loadImage(d, capability_major, kernels.qmmf);
++    }
++
++    /// `load` from another build of qmmf.cu (kernels.qmmf_frag: NVFP4 words in FP4 fragment order).
++    pub fn loadImage(d: *const Driver, capability_major: u32, image: []const u8) !Lane {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+-        var mod = try Module.load(d, kernels.qmmf);
++        var mod = try Module.load(d, image);
+         errdefer mod.unload();
+         var l: Lane = .{
+             .mod = mod,
+diff --git a/zig/src/cuda/window_attention.zig b/zig/src/cuda/window_attention.zig
+index c8bc91ae1e..277f8952e3 100644
+--- a/zig/src/cuda/window_attention.zig
++++ b/zig/src/cuda/window_attention.zig
+@@ -77,6 +77,7 @@ pub const WindowAttention = struct {
+     prompt_fns: [2]Function, // 4, then 8 query heads a block
+     prompt_pg_fns: [2]Function, // the same over a stream's pages (tf_window_prompt_h4_pg, _h8_pg)
+     gqa_fn: Function, // tf_wattn_gqa_128 (Window.gqa)
++    gqa_gate_fn: Function, // tf_wattn_gqa_128_gate (fused sigmoid gate)
+     rows: Module, // window_rows.cu
+     pages: ?Module = null, // window_pages.cu (loadPages): window_rows.cuh over paged caches
+     put_fn: ?Function = null, // tf_wrows_put: rows into paged caches
+@@ -110,7 +111,9 @@ pub const WindowAttention = struct {
+         }
+         const gqa_fn = try mod.function("tf_wattn_gqa_128");
+         try gqa_fn.allowDynamicShared(gqa_smem);
+-        return .{ .mod = mod, .gqa_fn = gqa_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
++        const gqa_gate_fn = try mod.function("tf_wattn_gqa_128_gate");
++        try gqa_gate_fn.allowDynamicShared(gqa_smem);
++        return .{ .mod = mod, .gqa_fn = gqa_fn, .gqa_gate_fn = gqa_gate_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
+             const f = try mod.function("tf_window_decode_tc");
+             try f.allowDynamicShared(tc_smem);
+             break :tc f;
+@@ -297,6 +300,27 @@ pub const WindowAttention = struct {
+         try launch_.launch((if (w.pg != null) g.prompt_pg_fns else g.prompt_fns)[if (hpc == 8) 1 else 0], cfg, s, &a);
+     }
+ 
++    /// Head dim 128 prompt rows with fused output sigmoid gate (`tf_wattn_gqa_128_gate`): out = attn * sigmoid(gate).
++    pub fn promptGqaGate(g: *const WindowAttention, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, out: u64, p0: usize, n: usize, w: Window) !void {
++        return promptGqaGateWith(g.gqa_gate_fn, s, q, kc, vc, gate, gate_ld, out, p0, n, w);
++    }
++
++    pub fn promptGqaGateWith(f: Function, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, out: u64, p0: usize, n: usize, w: Window) !void {
++        const grp = w.h / w.hk;
++        if (w.d != 128 or w.pg != null or grp % gqa_heads != 0) return error.WindowShape;
++        if (n == 0) return;
++        var a: launch_.Args = .{};
++        for ([_]u64{ q, kc, vc, gate }) |v| a.add(v);
++        a.add(@as(i32, @intCast(gate_ld)));
++        a.add(out);
++        for ([_]usize{ p0, n, w.h, w.hk, grp }) |v| a.add(@as(i32, @intCast(v)));
++        a.add(w.scale);
++        a.add(@as(i32, @intCast(w.win)));
++        a.add(@as(i32, @intCast(w.ring)));
++        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((n + gqa_rows - 1) / gqa_rows), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem };
++        try launch_.launch(f, cfg, s, &a);
++    }
++
+     /// Head dim 128 prompt rows on tf_wattn_gqa_128 (or the contract's control `f`): a block 16 rows of 4 heads.
+     pub fn promptGqa(f: Function, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, n: usize, w: Window) !void {
+         const grp = w.h / w.hk;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index 5a5410bd36..ab2e66c598 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -76,7 +76,7 @@ const Pass = struct {
+         return p.project(w, x, out, rows);
+     }
+ 
+-    fn slidingAttn(p: Pass, idx: usize) !void {
++    fn slidingAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
+         const x = p.m.s;
+         const m = p.m;
+         const w: cuda.window_attention.Window = .{
+@@ -86,16 +86,17 @@ const Pass = struct {
+             .win = c.sliding_window,
+             .ring = ring,
+             .scale = kern.scale,
+-            .gqa = true, // prompt rows on tf_wattn_gqa_128
++            .gqa = true, // prompt rows on tf_wattn_gqa_128(_gate)
+         };
+         if (p.prompt) {
+             const off = p.chains[0].slot * ring * m.w.kv_width * 2;
++            if (gate) |g| return p.k.win.promptGqaGate(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
+             return p.k.win.prompt(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, x.att, p.chains[0].p0, p.rows, w);
+         }
+         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
+     }
+ 
+-    fn fullAttn(p: Pass, idx: usize) !void {
++    fn fullAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
+         const x = p.m.s;
+         const m = p.m;
+         const pe = m.pageElems();
+@@ -121,9 +122,11 @@ const Pass = struct {
+             sg.n = @intCast(group.len);
+             try p.k.kvWrite(p.s, sg, x.kv + row0 * 2 * kvw * 2, rows, kvw);
+             const qa = x.q + row0 * qw * 2;
+-            const ya = x.att + row0 * qw * 2;
++            const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
+             if (p.prompt) {
+-                try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
++                if (gate) |g| {
++                    try p.k.promptGate(p.s, qa, kc, vc, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
++                } else try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
+             } else {
+                 const xa = x.xs + row0 * (qw / 64) * 4;
+                 try p.k.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, xa, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
+@@ -296,6 +299,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+     const mlp4 = k.w4a4 != null and (k.mlp4 == .gate_up or (prompt and k.mlp4 == .prompt));
+     var full_at: usize = 0;
+     var sliding_at: usize = 0;
++    var pre_q2 = false;
+     for (w.layers, 0..) |l, li| {
+         // Pre-attention centered RMSNorm (on layers > 0, the previous layer's post-FFN norm and residual add ran it)
+         if (li == 0) {
+@@ -321,14 +325,21 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+             }
+         }
+ 
+-        // Prompt: one [q | k | v | gate] GEMM (rows of qkvg_w). Decode: fused Q+Gate and K+V pairs (qmmf_many sk).
+-        const one = if (prompt) l.qkvg else null;
++        // Prompt: [q | gate] two-term W4A4 + [k | v] W4A16 when TF_MG_ATTN4=qg, else one [q | gate | k | v] GEMM.
++        const use_qg = prompt and k.attn4 == .qg and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
++        const one = if (prompt and !use_qg) l.qkvg else null;
+         var ld: [4]usize = .{ qw, kvw, kvw, qw };
+         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
+-        if (one) |f| {
++        if (use_qg) {
++            if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
++            try k.w4a4.?.rows2Pre(s, l.qg.?.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, l.qg.?.nvfp4.scale, x.wide, rows);
++            try p.project(l.kv.?, x.x, x.att, rows);
++            ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
++            at = .{ x.wide, x.att, x.att + kvw * 2, x.wide + qw * 2 };
++        } else if (one) |f| {
+             try p.attnProject(f, true, x.x, x.wide, rows);
+             ld = @splat(qkvg_w);
+-            at = .{ x.wide, x.wide + qw * 2, x.wide + (qw + kvw) * 2, x.wide + (qw + 2 * kvw) * 2 };
++            at = .{ x.wide, x.wide + 2 * qw * 2, x.wide + (2 * qw + kvw) * 2, x.wide + qw * 2 };
+         } else {
+             try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
+             try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
+@@ -367,17 +378,18 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         }
+         try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
+ 
+-        // Attention (sliding or full paged)
++        // Attention (sliding or full paged); prompt rows fuse outputGate (* sigmoid(gate)) directly into x.y
++        const ag: ?u64 = if (prompt) at[3] else null;
+         if (l.sliding) {
+-            try p.slidingAttn(sliding_at);
++            try p.slidingAttn(sliding_at, ag, ld[3]);
+             sliding_at += 1;
+         } else {
+-            try p.fullAttn(full_at);
++            try p.fullAttn(full_at, ag, ld[3]);
+             full_at += 1;
+         }
+ 
+-        // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
+-        try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
++        // Elementwise sigmoid attention gate (decode only when fused) + o_proj + post-attention RMSNorm
++        if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+         try p.attnProject(l.o, false, x.y, x.o, rows);
+         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
+         const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+@@ -391,9 +403,14 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+         const w4a4 = if (mlp4) mlpW4a4(l) else null;
+         if (two) |gu| {
+-            // two-term gate|up rows with the SwiGLU epilogue, then down as TF_MG_DOWN4 takes it
+-            try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+-            try p.mlpDown(l, rows);
++            // two-term gate|up + SwiGLU + bit-exact row_amax -> 1-pass two-term down (x.xs is decode-only scratch)
++            if (k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
++                try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
++                try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
++            } else {
++                try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
++                try p.mlpDown(l, rows);
++            }
+         } else if (w4a4) |ws| {
+             if (k.mlp4 == .gate_up) {
+                 try k.w4a4.?.gateUp(s, x.x, ws[0], ws[1], x.y, x.q4_codes, x.q4_scales, rows);
+@@ -405,9 +422,19 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+                 if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
+             }
+         } else try p.mlpW4a16(l, mg, mu, rows);
+-        // Post-FFN norm, residual add, then the next layer's input norm (or the final norm) in one launch
++        // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
+         const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
+-        try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++        const next_qg = if (li + 1 < w.layers.len and prompt and k.attn4 == .qg and k.w4a4 != null) blk: {
++            const nl = w.layers[li + 1];
++            break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
++        } else false;
++        if (next_qg) {
++            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, x.x, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
++            pre_q2 = true;
++        } else {
++            try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++            pre_q2 = false;
++        }
+     }
+ 
+     // Final residual add + standard RMSNorm (pre-scaled by output_multiplier): the last layer's fused norm ran it
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index f62e4ccf23..6f4ba0efe4 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -9,6 +9,7 @@ const Stream = cuda.Stream;
+ 
+ /// prefill_attention.cu tf_pattn_gqa_128 over paged caches: pattn_kernel<128, 8, 8, 8>'s bits, 4 heads a block.
+ pub const pattn_sym = "tf_pattn_gqa_128";
++pub const pattn_gate_sym = "tf_pattn_gqa_128_gate";
+ pub const pattn_smem: u32 = 2 * 64 * 128 * 2; // 32768
+ pub const pattn_rows: usize = 16;
+ pub const pattn_heads: usize = 4;
+@@ -60,11 +61,13 @@ pub const Kernels = struct {
+     act: cuda.act_rows.ActRows,
+     win: cuda.window_attention.WindowAttention,
+     pattn: Function,
++    pattn_gate: Function,
+     kv_write: Function,
+     chunk: Function,
+     merge: Function,
+     embed_nvfp4: Function,
+     w4a4: ?W4a4 = null,
++    frag: bool = false,
+     down4: Down4 = .two, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
+     mlp4: Mlp4 = .two, // TF_MG_MLP4 at load: which MLP rows take W4A4
+     attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
+@@ -84,16 +87,20 @@ pub const Kernels = struct {
+         k.round = try cuda.tree_round.Kernels.resolve(m[1]);
+         k.pattn = try m[2].function(pattn_sym);
+         try k.pattn.allowDynamicShared(pattn_smem);
++        k.pattn_gate = try m[2].function(pattn_gate_sym);
++        try k.pattn_gate.allowDynamicShared(pattn_smem);
+         k.kv_write = try m[3].function("tf_nemo_kv_write_segs");
+         k.chunk = try m[3].function("tf_nemo_attn_chunk_segs");
+         k.merge = try m[3].function("tf_nemo_attn_merge_segs");
+         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
+-        k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
++        const cap_major = (try ctx.capability()) / 10;
++        k.frag = cap_major == 12;
++        k.lane = try cuda.qmmf.Lane.loadImage(d, cap_major, if (k.frag) cuda.kernels.qmmf_frag else cuda.kernels.qmmf);
+         k.lane.pdl = true;
+         errdefer k.lane.unload();
+         try cuda.qmmf.fix.enable(&k.lane, d);
+         try cuda.qmmf.rows.enable(&k.lane);
+-        k.prompt16 = try cuda.nvfp4.Prompt.load(d);
++        k.prompt16 = try cuda.nvfp4.Prompt.loadImage(d, if (k.frag) cuda.kernels.prompt16_frag else cuda.kernels.prompt16);
+         errdefer k.prompt16.unload();
+         k.pack = try cuda.modelopt.Packer.load(d);
+         errdefer k.pack.unload();
+@@ -110,12 +117,12 @@ pub const Kernels = struct {
+         k.act.pdl = true;
+         k.qk.pdl = true;
+         errdefer k.win.unload();
+-        k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
++        k.w4a4 = if (cap_major == 12) try W4a4.loadImage(d, if (k.frag) cuda.kernels.muse_glimmer_w4a4_frag else cuda.kernels.muse_glimmer_w4a4) else null;
+         const env = @import("sys").environment;
+         const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));
+         k.mlp4 = ffn.mlp4;
+         k.down4 = ffn.down4;
+-        k.attn4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_ATTN4", 0)));
++        k.attn4 = promptAttn(precision, k.mlp4, try env.read(?u32, "TF_MG_ATTN4", null));
+         return k;
+     }
+ 
+@@ -189,6 +196,20 @@ pub const Kernels = struct {
+         a.add(@as(i64, @intCast(ps)));
+         try go(k.pattn, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a);
+     }
++
++    /// Prompt attention over paged KV caches with fused output sigmoid gate (`tf_pattn_gqa_128_gate`).
++    pub fn promptGate(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, out: u64, p0: usize, rows: usize, h: usize, hk: usize, pt: u64, ps: usize) !void {
++        const g = h / hk;
++        var a: Args = .{};
++        for ([_]u64{ q, kc, vc, gate }) |v| a.add(v);
++        a.add(int(gate_ld));
++        a.add(out);
++        for ([_]usize{ p0, rows, h, hk, g }) |v| a.add(int(v));
++        a.add(scale);
++        a.add(pt);
++        a.add(@as(i64, @intCast(ps)));
++        try go(k.pattn_gate, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a);
++    }
+ };
+ 
+ /// --precision: checkpoint, one-term W4A4 gate|up as the checkpoint's input_scale gives it; full, W4A16 throughout.
+@@ -226,12 +247,28 @@ test "prompt FFN: two-term by default, --precision over the environment, unset d
+ pub const Down4 = enum(u32) { off, one, two };
+ /// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
+ pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
+-/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default), both on two-term W4A4 rows, or only qkvg or o.
++/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qg`.
++pub fn promptAttn(precision: ?Precision, mlp4: Mlp4, attn4_env: ?u32) Attn4 {
++    if (precision != null) return .off;
++    if (attn4_env) |v| return @fromBackingInt(v);
++    return if (mlp4 == .two) .qg else .off;
++}
++
++test "prompt attention: qg follows two-term MLP, --precision keeps W4A16" {
++    try std.testing.expectEqual(Attn4.qg, promptAttn(null, .two, null));
++    try std.testing.expectEqual(Attn4.off, promptAttn(null, .prompt, null));
++    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qg)));
++    try std.testing.expectEqual(Attn4.off, promptAttn(.checkpoint, .two, null));
++    try std.testing.expectEqual(Attn4.off, promptAttn(null, .two, @backingInt(Attn4.off)));
++}
++
++/// TF_MG_ATTN4: prompt attention on W4A16, both qkvg and o two-term, qkvg only, o only, or q|gate two-term + k|v W4A16.
+ pub const Attn4 = enum(u32) {
+     off,
+     two,
+     qkvg,
+     o,
++    qg,
+ 
+     /// Whether the qkvg (else the o) projection takes two-term rows.
+     pub fn takes(a: Attn4, qkvg_proj: bool) bool {
+@@ -248,10 +285,12 @@ pub const W4a4 = struct {
+     gemm_narrow: Function,
+     gemm_swiglu: Function,
+     quant_row2: Function,
++    quant_row2_amax: Function,
+     gemm2: Function,
+     gemm2_narrow: Function,
+     gemm_swiglu_decode: Function,
+     gemm2_swiglu: Function,
++    gemm2_swiglu_amax: Function,
+     add_rms_quant2: Function,
+     rms_add_rms_quant2: Function,
+ 
+@@ -259,6 +298,7 @@ pub const W4a4 = struct {
+     pub const Scales = enum { static, token };
+     const bm = 128;
+     const threads = 256;
++    const threads2 = 288;
+     /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
+     const band = 8;
+     /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
+@@ -274,14 +314,18 @@ pub const W4a4 = struct {
+     fn shared2(stages: u32, tiles: u32) u32 {
+         return stages * (2 * (bm * 32 + bm * 4) + tiles * (2048 + 256)) + stages * 16;
+     }
+-    /// Wide2 (and its gate|up SwiGLU) and Narrow2: projections on two-term rows.
+-    pub const smem2: u32 = shared2(4, 4);
++    /// Pair2 (2 blocks/SM, 128-col tile) and Narrow2: projections on two-term rows.
++    pub const smem2: u32 = shared2(3, 2);
+     pub const smem2_narrow: u32 = shared2(5, 3);
+     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
+     pub const smem_decode: u32 = shared(3, 2);
+ 
+     pub fn load(d: *const cuda.Driver) !W4a4 {
+-        var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_w4a4);
++        return loadImage(d, cuda.kernels.muse_glimmer_w4a4);
++    }
++
++    pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
++        var mod = try cuda.Module.load(d, image);
+         errdefer mod.unload();
+         const q: W4a4 = .{
+             .mod = mod,
+@@ -291,10 +335,12 @@ pub const W4a4 = struct {
+             .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"),
+             .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
+             .quant_row2 = try mod.function("tf_mg4_quant_row2"),
++            .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
+             .gemm2 = try mod.function("tf_mg4_gemm2"),
+             .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
+             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
+             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
++            .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
+             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
+             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+         };
+@@ -305,6 +351,7 @@ pub const W4a4 = struct {
+         try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
+         try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
+         try q.gemm2_swiglu.allowDynamicShared(smem2);
++        try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
+         return q;
+     }
+ 
+@@ -321,7 +368,7 @@ pub const W4a4 = struct {
+     }
+ 
+     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
+-    fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
++    pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+         var a: Args = .{};
+         a.add(x);
+         a.add(int(ldx));
+@@ -330,12 +377,16 @@ pub const W4a4 = struct {
+         try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
+     }
+ 
+-    /// out [rows, w.n] = x w^T on two-term rows: two mma a weight fragment, term 0 then 1; ~100x less row error.
++    /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).
+     pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+         try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
+-        if ((rows + bm - 1) / bm <= narrow_rows_t) {
+-            try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, w, w.scale, null, 0, out, rows);
+-        } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, w, w.scale, null, 0, out, rows);
++        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
++    }
++
++    /// Two-term GEMM on already-quantized codes/sf (inv == 0 for static-scale Q2 outputs from gateUp2Q2).
++    pub fn rows2Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
++        const b: usize = if (w.k > 8192) 4 else band;
++        try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, false);
+     }
+ 
+     /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
+@@ -344,9 +395,41 @@ pub const W4a4 = struct {
+         try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
+     }
+ 
+-    /// gateUp2 on rows already quantized (addRmsQuant2): the GEMM alone.
++    /// gateUp2 on rows already quantized (addRmsQuant2): Pair2 64-feature SwiGLU tiles.
+     pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+-        try product(s, q.gemm2_swiglu, smem2, 128, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows);
++        try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
++    }
++
++    /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).
++    pub fn quantize2Amax(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, row_amax: u64, rows: usize, codes: u64, sf: u64, inv: u64) !void {
++        var a: Args = .{};
++        a.add(x);
++        a.add(int(ldx));
++        a.add(int(k));
++        for ([_]u64{ row_amax, codes, sf, inv }) |v| a.add(v);
++        try go(q.quant_row2_amax, s, .{ rows, 1, 1 }, 256, 0, &a);
++    }
++
++    /// Two-term GEMM on rows quantized via precomputed bit-exact `row_amax` (1-pass DRAM read of `x`).
++    pub fn rows2Amax(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
++        try q.quantize2Amax(s, x, w.k, w.k, row_amax, rows, codes, sf, inv);
++        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
++    }
++
++    /// gateUp2Rows plus bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization.
++    pub fn gateUp2RowsAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
++        try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
++        const rows_t = (rows + bm - 1) / bm;
++        var a: Args = .{};
++        for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
++        a.add(gate.scale);
++        a.add(up.codes);
++        a.add(up.scales);
++        a.add(up.scale);
++        a.add(y);
++        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
++        a.add(row_amax);
++        try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
+     }
+ 
+     /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
+@@ -410,6 +493,10 @@ pub const W4a4 = struct {
+     }
+ 
+     fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
++        return productEx(s, f, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
++    }
++
++    fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
+         const rows_t = (rows + bm - 1) / bm;
+         var a: Args = .{};
+         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+@@ -418,8 +505,8 @@ pub const W4a4 = struct {
+         a.add(if (w2) |u| u.scales else 0);
+         a.add(alpha2);
+         a.add(out);
+-        for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| a.add(int(v));
+-        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, threads, shared_bytes, &a, pdl);
++        for ([_]usize{ rows, w.n, w.k, @min(rows_t, grp_band) }) |v| a.add(int(v));
++        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, block_threads, shared_bytes, &a, pdl);
+     }
+ 
+     /// y [rows, inter] = swiglu(gate x, up x) on static scales; one row's bits whatever the row count (decode too).
+@@ -456,7 +543,7 @@ pub const W4a4 = struct {
+ test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
+     try std.testing.expectEqual(@as(u32, 82992), W4a4.smem);
+     try std.testing.expectEqual(@as(u32, 92224), W4a4.smem_narrow);
+-    try std.testing.expectEqual(@as(u32, 73792), W4a4.smem2);
++    try std.testing.expectEqual(@as(u32, 41520), W4a4.smem2);
+     try std.testing.expectEqual(@as(u32, 80720), W4a4.smem2_narrow);
+     try std.testing.expectEqual(@as(u32, 55344), W4a4.smem_decode);
+ }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/weights.zig b/zig/src/families/muse_glimmer/cuda_q/weights.zig
+index f5f2dfcab4..9866ed59c0 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/weights.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/weights.zig
+@@ -29,7 +29,9 @@ pub const Layer = struct {
+     mlp_gate: Proj,
+     mlp_up: Proj,
+     mlp_down: Proj,
+-    qkvg: ?Proj = null, // NVFP4 [q | k | v | gate] rows in one buffer (shared weight_scale_2): one prompt GEMM
++    qkvg: ?Proj = null, // NVFP4 [q | gate | k | v] rows in one buffer (shared weight_scale_2): one prompt GEMM
++    qg: ?Proj = null, // NVFP4 [q | gate] slice of the same buffer (two-term W4A4 prompt GEMM)
++    kv: ?Proj = null, // NVFP4 [k | v] slice of the same buffer (W4A16 prompt GEMM)
+ };
+ 
+ pub const Weights = struct {
+@@ -167,7 +169,7 @@ const Ctx = struct {
+         }
+         const words = if (into) |d| d[0] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 2));
+         const tiles = if (into) |d| d[1] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 16));
+-        try x.k.pack.fp4Lane(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc);
++        try x.k.pack.fp4LaneIn(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc, x.k.frag);
+         try x.s.synchronize();
+         var q = cuda.nvfp4.weight(words, tiles, g, n_loc, k_loc);
+         // W4A4 projections (the MLP) carry their activation scale; W4A16 ones have none and keep act 0.
+@@ -177,12 +179,12 @@ const Ctx = struct {
+     }
+ };
+ 
+-/// Attention q, k, v, gate NVFP4 packed back to back: one [8704, hidden] weight when their weight_scale_2 agree.
+-const AttnGroup = struct { q: Proj, k: Proj, v: Proj, gate: Proj, qkvg: ?Proj };
++/// Attention [q | gate | k | v] packed contiguously so [q | gate], [k | v], and full views share one buffer.
++const AttnGroup = struct { q: Proj, k: Proj, v: Proj, gate: Proj, qkvg: ?Proj, qg: ?Proj, kv: ?Proj };
+ 
+ fn attnGroup(x: *Ctx, lp: []const u8) !AttnGroup {
+-    const widths = [4]usize{ c.q_width, c.kv_width, c.kv_width, c.q_width };
+-    const names = [4][]const u8{ "q_proj", "k_proj", "v_proj", "gate_proj" };
++    const widths = [4]usize{ c.q_width, c.q_width, c.kv_width, c.kv_width };
++    const names = [4][]const u8{ "q_proj", "gate_proj", "k_proj", "v_proj" };
+     var n: usize = 0;
+     for (widths) |wd| {
+         if (wd % 128 != 0) return error.UnexpectedTensor;
+@@ -198,11 +200,22 @@ fn attnGroup(x: *Ctx, lp: []const u8) !AttnGroup {
+         parts[i] = try x.projNvfp4Slice(name, wd, c.hidden, 0, wd, 0, c.hidden, &x.stage, .{ words + row * (c.hidden / 2), tiles + row * (c.hidden / 16) });
+         row += wd;
+     }
+-    const g = parts[0].nvfp4.scale;
+-    const shared = for (parts) |pt| {
+-        if (pt.nvfp4.scale != g) break false;
+-    } else true;
+-    return .{ .q = parts[0], .k = parts[1], .v = parts[2], .gate = parts[3], .qkvg = if (shared) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n, c.hidden) } else null };
++    const g_qg = parts[0].nvfp4.scale;
++    const qg_ok = parts[1].nvfp4.scale == g_qg;
++    const g_kv = parts[2].nvfp4.scale;
++    const kv_ok = parts[3].nvfp4.scale == g_kv;
++    const shared = qg_ok and kv_ok and g_qg == g_kv;
++    const qg_rows = 2 * c.q_width;
++    const kv_rows = 2 * c.kv_width;
++    return .{
++        .q = parts[0],
++        .gate = parts[1],
++        .k = parts[2],
++        .v = parts[3],
++        .qkvg = if (shared) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g_qg, n, c.hidden) } else null,
++        .qg = if (qg_ok) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g_qg, qg_rows, c.hidden) } else null,
++        .kv = if (kv_ok) .{ .nvfp4 = cuda.nvfp4.weight(words + qg_rows * (c.hidden / 2), tiles + qg_rows * (c.hidden / 16), g_kv, kv_rows, c.hidden) } else null,
++    };
+ }
+ 
+ /// Load one unsharded linear weight (ModelOpt NVFP4 if `<name>.weight_scale` exists, else BF16).
+@@ -315,6 +328,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
+             .mlp_up = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.up_proj", .{lp}), c.intermediate, c.hidden, &x.stage),
+             .mlp_down = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.down_proj", .{lp}), c.hidden, c.intermediate, &x.stage),
+             .qkvg = if (att) |a| a.qkvg else null,
++            .qg = if (att) |a| a.qg else null,
++            .kv = if (att) |a| a.kv else null,
+         };
+     }
+     return w;
+diff --git a/zig/src/platform/environment_muse_glimmer_rules.zig b/zig/src/platform/environment_muse_glimmer_rules.zig
+index 58558de401..8d40913ef3 100644
+--- a/zig/src/platform/environment_muse_glimmer_rules.zig
++++ b/zig/src/platform/environment_muse_glimmer_rules.zig
+@@ -4,5 +4,5 @@ const Rule = @import("environment.zig").Rule;
+ pub const rules = [_]Rule{
+     .{ .name = "TF_MG_DOWN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "one", "two" }, .forms = "off (prompt MLP down on W4A16; the default unless TF_MG_MLP4 is two), one (one-term per-token W4A4 rows) or two (two-term hi + lo W4A4 rows; the default with TF_MG_MLP4 two)" },
+     .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off", "two" }, .forms = "prompt (one-term W4A4 gate|up on prompt rows), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down), off (W4A16) or two (two-term W4A4 gate|up on prompt rows, the default)" },
+-    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two", "qkvg", "o" }, .forms = "off (prompt attention projections on W4A16, the default), two (qkvg and o on two-term W4A4 rows), qkvg or o (that one only)" },
++    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two", "qkvg", "o", "qg" }, .forms = "off (prompt attention projections on W4A16), two (qkvg and o on two-term W4A4 rows), qkvg, o, or qg (q and gate on two-term W4A4 rows, k and v on W4A16; the default with TF_MG_MLP4 two)" },
+ };
+diff --git a/zig/src/platform/environment_muse_glimmer_valid.zig b/zig/src/platform/environment_muse_glimmer_valid.zig
+index 90855b165e..d15504637e 100644
+--- a/zig/src/platform/environment_muse_glimmer_valid.zig
++++ b/zig/src/platform/environment_muse_glimmer_valid.zig
+@@ -17,6 +17,7 @@ fn Cases(comptime Case: type) type {
+             .{ .name = "TF_MG_ATTN4", .raw = "two", .n = 1 },
+             .{ .name = "TF_MG_ATTN4", .raw = "qkvg", .n = 2 },
+             .{ .name = "TF_MG_ATTN4", .raw = "o", .n = 3 },
++            .{ .name = "TF_MG_ATTN4", .raw = "qg", .n = 4 },
+         };
+     };
+ }
+diff --git a/zig/tests/cuda/contract_limits.zig b/zig/tests/cuda/contract_limits.zig
+index a721ce7516..a4c7717c15 100644
+--- a/zig/tests/cuda/contract_limits.zig
++++ b/zig/tests/cuda/contract_limits.zig
+@@ -59,7 +59,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "qwen4_paged_attn", "gemma4_ple" }) |n|
+         if (std.mem.eql(u8, name, n)) return @field(kk, n);
+-    inline for (.{ "tree_round", "act_rows", "gdn_prep", "gdn_prefill", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "qmm_volta", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "prefill_attention_volta", "vit", "embed_rows", "nvfp4_round", "sparse_rows", "sparse_pool", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "muse_glimmer_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "muse_glimmer", "muse_glimmer_w4a4", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
++    inline for (.{ "tree_round", "act_rows", "gdn_prep", "gdn_prefill", "qk_rows", "norms", "moe", "experts", "qwen36_mtp", "nemotron_attention", "nemotron_route", "nemotron_latent", "qmm_group", "qmm_prefill", "qmm_volta", "lane_gemv", "prompt16", "qmmf", "ck_experts", "nvfp4_experts", "nvfp4_experts_tile", "nvfp4_experts32", "rank_sum", "prefill_attention", "prefill_attention_volta", "vit", "embed_rows", "nvfp4_round", "sparse_rows", "sparse_pool", "route_rows", "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_attn", "flashnext_mtp", "qwen_vision", "exl3_linear", "exl3_experts", "exl3_candidate", "experts3", "experts3_prefill", "drama3", "drama3_fp8", "drama3_codec", "glm_mm", "glm_dflash", "glm_glue", "glm_ops", "glm_index", "nemotron_mamba", "sample", "qwen35", "qwen35_bf16_rows", "qwen35_keep", "qwen35_kv8", "w4a8_prefill", "qwen35_draft", "ck_lane", "gdn_train", "train_q4", "train_attn", "flashnext_train", "train", "attn_train", "qwen27_train", "tree_attention", "block_attention", "topk_rows", "sparse_index", "window_attention", "window_pages", "moe_glue", "dense_rows", "qmm", "flashnext_fact", "flashnext_hcf", "flashnext_fexp", "experts_rows", "nemotron_ops", "minimax_m3", "minimax_m3_attn", "experts_bf16", "experts_mxfp4", "nemo_audio", "moss_image", "glm_vision", "muse_glimmer_vision", "idol", "idol_decoder", "lfm3", "lfm2_moe", "lfm2", "dots_mocr", "muse_glue", "muse_attention", "muse_linear", "muse_experts2", "muse_dflash", "muse_dflash2", "muse_glimmer", "muse_glimmer_w4a4", "muse_glimmer_w4a4_frag", "modelopt_pack", "ricursive", "ricursive_prep" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "inkling2_attn", "inkling2_pattn", "inkling2_ops", "inkling2_rows", "inkling2_experts", "inkling2_modelopt", "inkling2_loop_math", "inkling2_vision", "inkling2_dspark", "inkling2_dflash2" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "moss_image_decoder", "moss_image_encoder", "sparse_attention" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+     inline for (.{ "zonos3", "zonos3_codec", "zonos3_encoder", "zonos3_teacher" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
+diff --git a/zig/tests/cuda/contract_muse_glimmer.zig b/zig/tests/cuda/contract_muse_glimmer.zig
+index cbbbb71b6d..bf67700593 100644
+--- a/zig/tests/cuda/contract_muse_glimmer.zig
++++ b/zig/tests/cuda/contract_muse_glimmer.zig
+@@ -5,6 +5,7 @@ const core = @import("core");
+ const check = @import("check.zig");
+ const rig_ = @import("contract_rig.zig");
+ const w4a4_k = @import("contract_muse_glimmer_gemm.zig");
++const prefill_k = @import("contract_muse_glimmer_prefill.zig");
+ 
+ const c = core.contract.spec;
+ const g = core.contract.gates;
+@@ -156,6 +157,7 @@ pub const Set = struct {
+     cases: [2]Case = undefined,
+     used: usize = 0,
+     w4a4: w4a4_k.Set = .{},
++    prefill: prefill_k.Set = .{},
+ 
+     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
+         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
+@@ -174,9 +176,11 @@ pub const Set = struct {
+         self.used = 2;
+         for (&self.cases) |*x| try kernels.append(gpu.gpa, x.kernel());
+         try self.w4a4.add(gpu, s, kernels);
++        try self.prefill.add(gpu, s, kernels);
+     }
+ 
+     pub fn deinit(self: *Set) void {
++        self.prefill.deinit();
+         self.w4a4.deinit();
+         for (self.cases[0..self.used]) |*x| x.deinit();
+         if (self.mod) |*m| m.unload();
+diff --git a/zig/tests/cuda/contract_muse_glimmer_gemm.zig b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+index 0a2fcb618b..3367069ca5 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_gemm.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+@@ -26,9 +26,11 @@ fn paired(kind: Kind) bool {
+ 
+ fn cols(kind: Kind) usize {
+     return switch (kind) {
+-        .wide, .wide2 => 256,
++        .wide => 256,
++        .wide2 => 128,
+         .narrow, .narrow2 => 192,
+-        .swiglu, .swiglu2 => 128,
++        .swiglu => 128,
++        .swiglu2 => 64,
+     };
+ }
+ 
+@@ -42,11 +44,15 @@ fn smem(kind: Kind) u32 {
+     return switch (kind) {
+         .wide, .swiglu => 82992,
+         .narrow => 92224,
+-        .wide2, .swiglu2 => 73792,
++        .wide2, .swiglu2 => 41520,
+         .narrow2 => 80720,
+     };
+ }
+ 
++fn blockThreads(kind: Kind) u32 {
++    return if (kind == .wide2 or kind == .swiglu2) 288 else 256;
++}
++
+ /// The gate-3 baselines: each kernel with frag_b1's B fragments, in the same image.
+ fn baseline(kind: Kind) [:0]const u8 {
+     return switch (kind) {
+@@ -90,7 +96,7 @@ const wide = down ++ [_]c.Shape{.{ .rows = 1152, .n = 6656, .k = 19968 }};
+ const gate_up = [_]c.Shape{ .{ .rows = 512, .n = 19968, .k = 6656 }, .{ .rows = 129, .n = 19968, .k = 6656 }, .{ .rows = 300, .n = 19968, .k = 6656 } };
+ // TF_MG_ATTN4=two: qkvg (8,704 from 6,656) and o (6,656 from 4,096) on two-term rows, Narrow2 then Wide2 past 8 tiles
+ const attn = [_]c.Shape{ .{ .rows = 512, .n = 8704, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 4096 } };
+-const attn_wide = [_]c.Shape{ .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
++const attn_wide = [_]c.Shape{ .{ .rows = 512, .n = 8192, .k = 6656 }, .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
+ const wide2 = wide ++ attn_wide;
+ const narrow2 = down ++ attn;
+ 
+@@ -388,9 +394,10 @@ pub const Gemm = struct {
+             a.add(self.dev[6]);
+             a.add(self.alpha[1]);
+             a.add(out);
+-            for ([_]usize{ rows, n, x.k, @min(rows_t, band) }) |v| a.add(@as(c_int, @intCast(v)));
++            const b: usize = if (self.kind == .wide2 and x.k > 8192) 4 else band;
++            for ([_]usize{ rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
+             const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
+-            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .shared = smem(self.kind) }, self.rig.s, &a);
++            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blockThreads(self.kind) }, .shared = smem(self.kind) }, self.rig.s, &a);
+         }
+         try self.rig.s.synchronize();
+     }
+diff --git a/zig/tests/cuda/contract_muse_glimmer_prefill.zig b/zig/tests/cuda/contract_muse_glimmer_prefill.zig
+new file mode 100644
+index 0000000000..a61f6f2d17
+--- /dev/null
++++ b/zig/tests/cuda/contract_muse_glimmer_prefill.zig
+@@ -0,0 +1,588 @@
++//! Muse Glimmer 1.5 prefill fusions: fragment-order Pair2, 1-pass SwiGLU->quant, fused gated attn + red controls.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const check = @import("check.zig");
++const rig_ = @import("contract_rig.zig");
++const quant = @import("contract_muse_glimmer_quant.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const bm = quant.bm;
++const smem2: u32 = 41520;
++const threads2: u32 = 288;
++const pattn_smem: u32 = 2 * 64 * 128 * 2;
++const head_dim: usize = 128;
++const q_heads: usize = 32;
++const kv_heads: usize = 2;
++const q_width: usize = q_heads * head_dim;
++const kv_width: usize = kv_heads * head_dim;
++const gate_ld: usize = 2 * q_width;
++const page_tokens: usize = 512;
++const win_size: usize = 2048;
++const ring_size: usize = 6144;
++const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
++
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++
++fn uploadRows(rig: *rig_.Rig, rng: std.Random, shape: c.Shape, nonfin: bool, out: *[3]u64) !void {
++    const a = rig.gpu.gpa;
++    const pk = 2 * shape.k;
++    const p = quant.padRows(shape.rows);
++    const xc = try a.alloc(u8, p * pk / 2);
++    defer a.free(xc);
++    const xs = try a.alloc(u8, p * pk / 16);
++    defer a.free(xs);
++    @memset(xc, 0);
++    @memset(xs, 0);
++    rng.bytes(xc[0 .. shape.rows * pk / 2]);
++    for (xs[0 .. shape.rows * pk / 16]) |*v| v.* = 0x20 + rng.uintLessThan(u8, 0x28);
++    const inv = try a.alloc(f32, shape.rows);
++    defer a.free(inv);
++    for (inv) |*v| v.* = 0.5 + rng.float(f32) * 1.5;
++    if (nonfin and shape.rows >= 3) {
++        inv[0] = std.math.nan(f32);
++        inv[1] = std.math.inf(f32);
++        inv[2] = -std.math.inf(f32);
++    }
++    out.* = .{ try rig.input(xc), try rig.input(xs), try rig.input(std.mem.sliceAsBytes(inv)) };
++}
++
++/// Bit-exact: fragment-order `gemm2_swiglu_amax` + 1-pass `quant_row2_amax` vs lane-packed + 2-pass.
++pub const AmaxFuse = struct {
++    rig: rig_.Rig,
++    frag_swiglu_amax: cuda.Function,
++    quant2_amax: cuda.Function,
++    base_swiglu: cuda.Function,
++    base_quant2: cuda.Function,
++    pack: *const cuda.modelopt.Packer,
++    control: bool = false,
++    shape: c.Shape = undefined,
++    alpha: [2]f32 = .{ 0.015, 0.02 },
++    // xc, xs, inv, fw0, fs0, fw1, fs1, bw0, bs0, bw1, bs1, row_amax
++    dev: [12]u64 = @splat(0),
++    out_dev: [4]u64 = @splat(0), // y, codes, scales, inv
++    base_dev: [4]u64 = @splat(0),
++    want: std.ArrayList(u8) = .empty,
++    msg: [240]u8 = undefined,
++
++    const vt = g.hooks(AmaxFuse);
++    const served = [_]c.Shape{
++        .{ .rows = 129, .n = 19968, .k = 6656 },
++        .{ .rows = 300, .n = 19968, .k = 6656 },
++    };
++
++    pub fn kernel(self: *AmaxFuse) g.Kernel {
++        return .{
++            .spec = .{
++                .name = if (self.control) "control: muse_glimmer tf_mg4_gemm2_swiglu_amax told one row fewer" else "cuda muse_glimmer tf_mg4_gemm2_swiglu_amax + tf_mg4_quant_row2_amax (frag)",
++                .accum = .none,
++                .depth = noSums,
++                .out = .raw,
++                .replaces = "tf_mg4_gemm2_swiglu then tf_mg4_quant_row2",
++                .nan = .{ .stated = "NaN/+Inf/-Inf inv and 0x7f e4m3 weight scale match unfused bytes identically" },
++                .tiles = .{ .{ .size = bm }, .{ .size = 64, .step = 128, .min = 128 }, .{ .size = 128, .step = 128, .min = 128 } },
++                .served = &served,
++            },
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
++        };
++    }
++
++    pub fn deinit(self: *AmaxFuse) void {
++        self.want.deinit(self.rig.gpu.gpa);
++        self.rig.deinit();
++    }
++
++    fn sizes(self: *const AmaxFuse) [4]usize {
++        const p = quant.padRows(self.shape.rows);
++        return .{ self.shape.rows * self.shape.n * 2, p * self.shape.n, p * self.shape.n / 8, self.shape.rows * 4 };
++    }
++
++    pub fn count(self: *const AmaxFuse) usize {
++        const sz = self.sizes();
++        return sz[0] + sz[1] + sz[2] + sz[3];
++    }
++
++    pub fn reference(_: *AmaxFuse, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
++
++    pub fn prepare(self: *AmaxFuse, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.rows == 0 or shape.n == 0 or shape.n % 128 != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
++        self.rig.reset();
++        self.shape = shape;
++        const a = self.rig.gpu.gpa;
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        try uploadRows(&self.rig, rng, shape, fill == .nonfinite, self.dev[0..3]);
++        self.alpha = .{ 0.005 + rng.float(f32) * 0.03, 0.005 + rng.float(f32) * 0.03 };
++        const wwords = cuda.modelopt.padded(shape.n) / 64 * (shape.k / 64) * 2048;
++        const wtiles = cuda.modelopt.padded(shape.n) * shape.k / 16;
++        const wc = try a.alloc(u8, shape.n * shape.k / 2);
++        defer a.free(wc);
++        const ws = try a.alloc(u8, shape.n * shape.k / 16);
++        defer a.free(ws);
++        for (0..2) |s| {
++            rng.bytes(wc);
++            for (ws) |*v| v.* = 0x20 + rng.uintLessThan(u8, 0x28);
++            if (fill == .nonfinite and s == 0 and shape.n >= 6) ws[5 * shape.k / 16 + 1] = 0x7f;
++            const swc = try self.rig.scratch(wc.len);
++            const sws = try self.rig.scratch(ws.len);
++            try (cuda.DeviceBuffer{ .d = self.rig.gpu.d, .ptr = swc, .len = wc.len }).upload(0, wc);
++            try (cuda.DeviceBuffer{ .d = self.rig.gpu.d, .ptr = sws, .len = ws.len }).upload(0, ws);
++            self.dev[3 + 2 * s] = try self.rig.scratch(wwords);
++            self.dev[4 + 2 * s] = try self.rig.scratch(wtiles);
++            self.dev[7 + 2 * s] = try self.rig.scratch(wwords);
++            self.dev[8 + 2 * s] = try self.rig.scratch(wtiles);
++            try self.pack.fp4LaneIn(self.rig.s, swc, sws, self.dev[3 + 2 * s], self.dev[4 + 2 * s], shape.n, shape.k, true);
++            try self.pack.fp4LaneIn(self.rig.s, swc, sws, self.dev[7 + 2 * s], self.dev[8 + 2 * s], shape.n, shape.k, false);
++        }
++        try self.rig.s.synchronize();
++        self.dev[11] = try self.rig.scratch(shape.rows * 4);
++        const sz = self.sizes();
++        for (&self.out_dev, sz) |*ptr, len| ptr.* = try self.rig.output(len);
++        for (&self.base_dev, sz) |*ptr, len| ptr.* = try self.rig.scratch(len);
++        return true;
++    }
++
++    pub fn run(self: *AmaxFuse) !void {
++        const x = self.shape;
++        const rows = if (self.control) x.rows - 1 else x.rows;
++        if (rows > 0) {
++            try self.rig.gpu.d.check(self.rig.gpu.d.api.cuMemsetD32Async(self.dev[11], 0, rows, self.rig.s.handle), "cuMemsetD32Async");
++            const rows_t = (rows + bm - 1) / bm;
++            var a: cuda.Args = .{};
++            for ([_]u64{ self.dev[0], self.dev[1], self.dev[2], self.dev[3], self.dev[4] }) |v| a.add(v);
++            a.add(self.alpha[0]);
++            for ([_]u64{ self.dev[5], self.dev[6] }) |v| a.add(v);
++            a.add(self.alpha[1]);
++            a.add(self.out_dev[0]);
++            for ([_]usize{ rows, x.n, x.k, @min(rows_t, 8) }) |v| a.add(@as(c_int, @intCast(v)));
++            a.add(self.dev[11]);
++            try cuda.launch.launch(self.frag_swiglu_amax, .{ .grid = .{ .x = @intCast(rows_t * ((x.n + 63) / 64)) }, .block = .{ .x = threads2 }, .shared = smem2 }, self.rig.s, &a);
++            var q: cuda.Args = .{};
++            q.add(self.out_dev[0]);
++            q.add(@as(c_int, @intCast(x.n)));
++            q.add(@as(c_int, @intCast(x.n)));
++            for ([_]u64{ self.dev[11], self.out_dev[1], self.out_dev[2], self.out_dev[3] }) |v| q.add(v);
++            try cuda.launch.launch(self.quant2_amax, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, self.rig.s, &q);
++        }
++        try self.rig.s.synchronize();
++    }
++
++    pub fn replaced(self: *AmaxFuse) ![]const u8 {
++        const a = self.rig.gpu.gpa;
++        const x = self.shape;
++        const sz = self.sizes();
++        const poison = try a.alloc(u8, @max(sz[0], sz[1]));
++        defer a.free(poison);
++        @memset(poison, 0xff);
++        for (self.base_dev, sz) |ptr, len| try (cuda.DeviceBuffer{ .d = self.rig.gpu.d, .ptr = ptr, .len = len }).upload(0, poison[0..len]);
++        const rows_t = (x.rows + bm - 1) / bm;
++        var ga: cuda.Args = .{};
++        for ([_]u64{ self.dev[0], self.dev[1], self.dev[2], self.dev[7], self.dev[8] }) |v| ga.add(v);
++        ga.add(self.alpha[0]);
++        for ([_]u64{ self.dev[9], self.dev[10] }) |v| ga.add(v);
++        ga.add(self.alpha[1]);
++        ga.add(self.base_dev[0]);
++        for ([_]usize{ x.rows, x.n, x.k, @min(rows_t, 8) }) |v| ga.add(@as(c_int, @intCast(v)));
++        try cuda.launch.launch(self.base_swiglu, .{ .grid = .{ .x = @intCast(rows_t * ((x.n + 63) / 64)) }, .block = .{ .x = threads2 }, .shared = smem2 }, self.rig.s, &ga);
++        var qa: cuda.Args = .{};
++        qa.add(self.base_dev[0]);
++        qa.add(@as(c_int, @intCast(x.n)));
++        qa.add(@as(c_int, @intCast(x.n)));
++        for (self.base_dev[1..4]) |v| qa.add(v);
++        try cuda.launch.launch(self.base_quant2, .{ .grid = .{ .x = @intCast(x.rows) }, .block = .{ .x = 256 } }, self.rig.s, &qa);
++        self.want.clearRetainingCapacity();
++        for (self.base_dev, sz) |ptr, len| try self.want.appendSlice(a, try self.rig.bytes(ptr, len));
++        return self.want.items;
++    }
++
++    pub fn check(self: *AmaxFuse, _: g.Gate) !?[]const u8 {
++        const a = self.rig.gpu.gpa;
++        const got = try a.dupe(u8, try self.rig.outputBytes());
++        defer a.free(got);
++        const want = try self.replaced();
++        if (std.mem.indexOfDiff(u8, got, want)) |at| {
++            return try std.fmt.bufPrint(&self.msg, "byte {d} differs from unfused gemm2_swiglu + quant_row2", .{at});
++        }
++        for (0..self.shape.rows * self.shape.n) |i| if (c.classOf(c.read(.bf16, got, i)) != .finite) return null;
++        return try std.fmt.bufPrint(&self.msg, "no y element is non-finite: gate-4 plants did not reach output", .{});
++    }
++};
++
++/// Bit-exact contract: `muse_glimmer_w4a4_frag` `tf_mg4_gemm2` (with `tf_pack_fp4_frag`) replaces `muse_glimmer_w4a4`.
++pub const FragGemm2 = struct {
++    rig: rig_.Rig,
++    frag_fn: cuda.Function,
++    base_fn: cuda.Function,
++    pack: *const cuda.modelopt.Packer,
++    control: bool = false,
++    shape: c.Shape = undefined,
++    alpha: f32 = 0.02,
++    dev: [7]u64 = @splat(0), // xc, xs, inv, fw, fs, bw, bs
++    out_dev: u64 = 0,
++    base_dev: u64 = 0,
++    msg: [240]u8 = undefined,
++
++    const vt = g.hooks(FragGemm2);
++    const served = [_]c.Shape{
++        .{ .rows = 512, .n = 8192, .k = 6656 },
++        .{ .rows = 129, .n = 8192, .k = 6656 },
++        .{ .rows = 300, .n = 6656, .k = 19968 },
++    };
++
++    pub fn kernel(self: *FragGemm2) g.Kernel {
++        return .{
++            .spec = .{
++                .name = if (self.control) "control: muse_glimmer_w4a4_frag tf_mg4_gemm2 told N - 128" else "cuda muse_glimmer_w4a4_frag tf_mg4_gemm2 (tf_pack_fp4_frag)",
++                .accum = .none,
++                .depth = noSums,
++                .out = .raw,
++                .replaces = "muse_glimmer_w4a4 tf_mg4_gemm2 (qmm.pack weights)",
++                .nan = .{ .stated = "NaN/+Inf inv and 0x7f weight scale match lane-packed gemm2 byte for byte" },
++                .tiles = .{ .{ .size = bm }, .{ .size = 128, .step = 128, .min = 128 }, .{ .size = 128, .step = 128, .min = 128 } },
++                .served = &served,
++            },
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
++        };
++    }
++
++    pub fn deinit(self: *FragGemm2) void {
++        self.rig.deinit();
++    }
++
++    pub fn count(self: *const FragGemm2) usize {
++        return self.shape.rows * self.shape.n * 2;
++    }
++
++    pub fn reference(_: *FragGemm2, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
++
++    pub fn prepare(self: *FragGemm2, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.rows == 0 or shape.n == 0 or shape.n % 128 != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
++        self.rig.reset();
++        self.shape = shape;
++        const a = self.rig.gpu.gpa;
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        try uploadRows(&self.rig, rng, shape, fill == .nonfinite, self.dev[0..3]);
++        self.alpha = 0.005 + rng.float(f32) * 0.03;
++        const wwords = cuda.modelopt.padded(shape.n) / 64 * (shape.k / 64) * 2048;
++        const wtiles = cuda.modelopt.padded(shape.n) * shape.k / 16;
++        const wc = try a.alloc(u8, shape.n * shape.k / 2);
++        defer a.free(wc);
++        const ws = try a.alloc(u8, shape.n * shape.k / 16);
++        defer a.free(ws);
++        rng.bytes(wc);
++        for (ws) |*v| v.* = 0x20 + rng.uintLessThan(u8, 0x28);
++        if (fill == .nonfinite and shape.n >= 6) ws[5 * shape.k / 16 + 1] = 0x7f;
++        const swc = try self.rig.scratch(wc.len);
++        const sws = try self.rig.scratch(ws.len);
++        try (cuda.DeviceBuffer{ .d = self.rig.gpu.d, .ptr = swc, .len = wc.len }).upload(0, wc);
++        try (cuda.DeviceBuffer{ .d = self.rig.gpu.d, .ptr = sws, .len = ws.len }).upload(0, ws);
++        self.dev[3] = try self.rig.scratch(wwords);
++        self.dev[4] = try self.rig.scratch(wtiles);
++        self.dev[5] = try self.rig.scratch(wwords);
++        self.dev[6] = try self.rig.scratch(wtiles);
++        try self.pack.fp4LaneIn(self.rig.s, swc, sws, self.dev[3], self.dev[4], shape.n, shape.k, true);
++        try self.pack.fp4LaneIn(self.rig.s, swc, sws, self.dev[5], self.dev[6], shape.n, shape.k, false);
++        try self.rig.s.synchronize();
++        self.out_dev = try self.rig.output(shape.rows * shape.n * 2);
++        self.base_dev = try self.rig.scratch(shape.rows * shape.n * 2);
++        return true;
++    }
++
++    fn launch(self: *FragGemm2, f: cuda.Function, w: u64, ws: u64, out: u64, n: usize) !void {
++        const x = self.shape;
++        if (n == 0) return;
++        const rows_t = (x.rows + bm - 1) / bm;
++        const b: usize = if (x.k > 8192) 4 else 8;
++        var a: cuda.Args = .{};
++        for ([_]u64{ self.dev[0], self.dev[1], self.dev[2], w, ws }) |v| a.add(v);
++        a.add(self.alpha);
++        a.add(@as(u64, 0));
++        a.add(@as(u64, 0));
++        a.add(@as(f32, 0));
++        a.add(out);
++        for ([_]usize{ x.rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
++        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows_t * ((n + 127) / 128)) }, .block = .{ .x = threads2 }, .shared = smem2 }, self.rig.s, &a);
++        try self.rig.s.synchronize();
++    }
++
++    pub fn run(self: *FragGemm2) !void {
++        const n = if (self.control and self.shape.n > 128) self.shape.n - 128 else if (self.control) 0 else self.shape.n;
++        try self.launch(self.frag_fn, self.dev[3], self.dev[4], self.out_dev, n);
++    }
++
++    pub fn replaced(self: *FragGemm2) ![]const u8 {
++        try self.launch(self.base_fn, self.dev[5], self.dev[6], self.base_dev, self.shape.n);
++        return self.rig.bytes(self.base_dev, self.shape.rows * self.shape.n * 2);
++    }
++
++    pub fn check(self: *FragGemm2, _: g.Gate) !?[]const u8 {
++        const a = self.rig.gpu.gpa;
++        const got = try a.dupe(u8, try self.rig.outputBytes());
++        defer a.free(got);
++        const want = try self.replaced();
++        if (std.mem.indexOfDiff(u8, got, want)) |at| {
++            return try std.fmt.bufPrint(&self.msg, "byte {d} differs from lane-packed tf_mg4_gemm2", .{at});
++        }
++        for (0..self.shape.rows * self.shape.n) |i| if (c.classOf(c.read(.bf16, got, i)) != .finite) return null;
++        return try std.fmt.bufPrint(&self.msg, "no output is non-finite: gate-4 plants did not reach output", .{});
++    }
++};
++
++/// Bit-exact contract: `tf_pattn_gqa_128_gate` / `tf_wattn_gqa_128_gate` replaces unfused attention + `tf_gate_rows`.
++pub const GateAttn = struct {
++    rig: rig_.Rig,
++    paged: bool,
++    control: bool = false,
++    pattn: cuda.Function,
++    pattn_gate: cuda.Function,
++    win: *const cuda.window_attention.WindowAttention,
++    act: *const cuda.act_rows.ActRows,
++    shape: c.Shape = undefined,
++    dev: [5]u64 = @splat(0), // q, kc, vc, gate, pt
++    out_dev: u64 = 0,
++    att_tmp: u64 = 0,
++    base_dev: u64 = 0,
++    page_elems: usize = 0,
++    msg: [240]u8 = undefined,
++
++    const vt = g.hooks(GateAttn);
++    const served = [_]c.Shape{
++        .{ .rows = 64, .n = q_heads, .k = 0 },
++        .{ .rows = 129, .n = q_heads, .k = 513 },
++    };
++
++    pub fn kernel(self: *GateAttn) g.Kernel {
++        const nm = if (self.paged)
++            (if (self.control) "control: muse_glimmer tf_pattn_gqa_128_gate wrong gate_ld" else "cuda muse_glimmer tf_pattn_gqa_128_gate (paged GQA + sigmoid gate)")
++        else
++            (if (self.control) "control: muse_glimmer tf_wattn_gqa_128_gate wrong gate_ld" else "cuda muse_glimmer tf_wattn_gqa_128_gate (window GQA + sigmoid gate)");
++        return .{
++            .spec = .{
++                .name = nm,
++                .accum = .none,
++                .depth = noSums,
++                .out = .raw,
++                .replaces = if (self.paged) "tf_pattn_gqa_128 then tf_gate_rows" else "tf_wattn_gqa_128 then tf_gate_rows",
++                .nan = .{ .stated = "NaN q, +Inf/-Inf v (including wgqa_odd fallback), and NaN gate match unfused bytes" },
++                .tiles = .{ .{ .size = 16 }, .{}, .{ .size = 64 } },
++                .served = &served,
++            },
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
++        };
++    }
++
++    pub fn deinit(self: *GateAttn) void {
++        self.rig.deinit();
++    }
++
++    pub fn count(self: *const GateAttn) usize {
++        return self.shape.rows * q_width * 2;
++    }
++
++    pub fn reference(_: *GateAttn, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
++
++    pub fn prepare(self: *GateAttn, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.rows == 0 or shape.n != q_heads) return false;
++        self.rig.reset();
++        self.shape = shape;
++        const a = self.rig.gpu.gpa;
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        const rows = shape.rows;
++        const p0 = shape.k;
++        const total = p0 + rows;
++        const q = try a.alloc(u16, rows * q_width);
++        defer a.free(q);
++        const gate = try a.alloc(u16, rows * gate_ld);
++        defer a.free(gate);
++        for (q) |*v| v.* = c.toBf16(rng.floatNorm(f32) * 0.5);
++        for (gate) |*v| v.* = c.toBf16(rng.floatNorm(f32) * 1.5);
++        if (fill == .nonfinite) {
++            q[0] = c.toBf16(std.math.nan(f32));
++            if (rows >= 2) gate[1 * gate_ld + 3] = c.toBf16(std.math.nan(f32));
++        }
++        self.dev[0] = try self.rig.input(std.mem.sliceAsBytes(q));
++        self.dev[3] = try self.rig.input(std.mem.sliceAsBytes(gate));
++        if (self.paged) {
++            const np = (total + page_tokens - 1) / page_tokens;
++            self.page_elems = 2 * page_tokens * kv_width;
++            const arena = try a.alloc(u16, np * self.page_elems);
++            defer a.free(arena);
++            for (arena) |*v| v.* = c.toBf16(rng.floatNorm(f32) * 0.5);
++            if (fill == .nonfinite and total >= 2) {
++                arena[page_tokens * kv_width + 0] = c.toBf16(std.math.inf(f32));
++                arena[page_tokens * kv_width + kv_width] = c.toBf16(-std.math.inf(f32));
++            }
++            const pt = try a.alloc(i32, np);
++            defer a.free(pt);
++            for (pt, 0..) |*v, i| v.* = @intCast(np - 1 - i);
++            const ptr = try self.rig.input(std.mem.sliceAsBytes(arena));
++            self.dev[1] = ptr;
++            self.dev[2] = ptr + page_tokens * kv_width * 2;
++            self.dev[4] = try self.rig.input(std.mem.sliceAsBytes(pt));
++        } else {
++            const kc = try a.alloc(u16, ring_size * kv_width);
++            defer a.free(kc);
++            const vc = try a.alloc(u16, ring_size * kv_width);
++            defer a.free(vc);
++            for (kc) |*v| v.* = c.toBf16(rng.floatNorm(f32) * 0.5);
++            for (vc) |*v| v.* = c.toBf16(rng.floatNorm(f32) * 0.5);
++            if (fill == .nonfinite) {
++                vc[(p0 % ring_size) * kv_width + 0] = c.toBf16(std.math.inf(f32));
++                if (rows >= 2) vc[((p0 + 1) % ring_size) * kv_width + 0] = c.toBf16(-std.math.inf(f32));
++            }
++            self.dev[1] = try self.rig.input(std.mem.sliceAsBytes(kc));
++            self.dev[2] = try self.rig.input(std.mem.sliceAsBytes(vc));
++            self.dev[4] = 0;
++        }
++        self.out_dev = try self.rig.output(rows * q_width * 2);
++        self.att_tmp = try self.rig.scratch(rows * q_width * 2);
++        self.base_dev = try self.rig.scratch(rows * q_width * 2);
++        return true;
++    }
++
++    fn window(self: *const GateAttn) cuda.window_attention.Window {
++        _ = self;
++        return .{ .h = q_heads, .hk = kv_heads, .d = head_dim, .win = win_size, .ring = ring_size, .scale = attn_scale, .gqa = true };
++    }
++
++    pub fn run(self: *GateAttn) !void {
++        const gld: usize = if (self.control) q_width else gate_ld;
++        const rows = self.shape.rows;
++        const p0 = self.shape.k;
++        if (self.paged) {
++            var a: cuda.Args = .{};
++            for ([_]u64{ self.dev[0], self.dev[1], self.dev[2], self.dev[3] }) |v| a.add(v);
++            a.add(@as(c_int, @intCast(gld)));
++            a.add(self.out_dev);
++            for ([_]usize{ p0, rows, q_heads, kv_heads, q_heads / kv_heads }) |v| a.add(@as(c_int, @intCast(v)));
++            a.add(attn_scale);
++            a.add(self.dev[4]);
++            a.add(@as(i64, @intCast(self.page_elems)));
++            const cfg: cuda.launch.Config = .{ .grid = .{ .x = @intCast((rows + 15) / 16), .y = @intCast(kv_heads * (q_heads / kv_heads / 4)), .z = 1 }, .block = .{ .x = 128 }, .shared = pattn_smem };
++            try cuda.launch.launch(self.pattn_gate, cfg, self.rig.s, &a);
++        } else {
++            try self.win.promptGqaGate(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.dev[3], gld, self.out_dev, p0, rows, self.window());
++        }
++        try self.rig.s.synchronize();
++    }
++
++    pub fn replaced(self: *GateAttn) ![]const u8 {
++        const rows = self.shape.rows;
++        const p0 = self.shape.k;
++        if (self.paged) {
++            var a: cuda.Args = .{};
++            for ([_]u64{ self.dev[0], self.dev[1], self.dev[2], self.att_tmp }) |v| a.add(v);
++            for ([_]usize{ p0, rows, q_heads, kv_heads, q_heads / kv_heads }) |v| a.add(@as(c_int, @intCast(v)));
++            a.add(attn_scale);
++            a.add(self.dev[4]);
++            a.add(@as(i64, @intCast(self.page_elems)));
++            const cfg: cuda.launch.Config = .{ .grid = .{ .x = @intCast((rows + 15) / 16), .y = @intCast(kv_heads * (q_heads / kv_heads / 4)), .z = 1 }, .block = .{ .x = 128 }, .shared = pattn_smem };
++            try cuda.launch.launch(self.pattn, cfg, self.rig.s, &a);
++        } else {
++            try self.win.prompt(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.att_tmp, p0, rows, self.window());
++        }
++        try self.act.outputGate(self.rig.s, self.att_tmp, self.dev[3], gate_ld, head_dim, self.base_dev, null, rows, q_heads, head_dim);
++        return self.rig.bytes(self.base_dev, rows * q_width * 2);
++    }
++
++    pub fn check(self: *GateAttn, _: g.Gate) !?[]const u8 {
++        const a = self.rig.gpu.gpa;
++        const got = try a.dupe(u8, try self.rig.outputBytes());
++        defer a.free(got);
++        const want = try self.replaced();
++        if (std.mem.indexOfDiff(u8, got, want)) |at| {
++            return try std.fmt.bufPrint(&self.msg, "byte {d} differs from unfused attention + tf_gate_rows", .{at});
++        }
++        for (0..self.shape.rows * q_width) |i| if (c.classOf(c.read(.bf16, got, i)) != .finite) return null;
++        return try std.fmt.bufPrint(&self.msg, "no output is non-finite: gate-4 plants did not reach output", .{});
++    }
++};
++
++pub const Set = struct {
++    mod_base: ?cuda.Module = null,
++    mod_frag: ?cuda.Module = null,
++    mod_pattn: ?cuda.Module = null,
++    pack: ?cuda.modelopt.Packer = null,
++    win: ?cuda.window_attention.WindowAttention = null,
++    act: ?cuda.act_rows.ActRows = null,
++    amax: [2]AmaxFuse = undefined,
++    frag: [2]FragGemm2 = undefined,
++    gate: [4]GateAttn = undefined,
++    has_sm12: bool = false,
++    used: bool = false,
++
++    pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
++        self.mod_pattn = try cuda.Module.load(gpu.d, cuda.kernels.prefill_attention);
++        const pattn = try self.mod_pattn.?.function("tf_pattn_gqa_128");
++        try pattn.allowDynamicShared(pattn_smem);
++        const pattn_gate = try self.mod_pattn.?.function("tf_pattn_gqa_128_gate");
++        try pattn_gate.allowDynamicShared(pattn_smem);
++        self.win = try cuda.window_attention.WindowAttention.load(gpu.d);
++        self.act = try cuda.act_rows.ActRows.load(gpu.d);
++        const cfgs = [4]struct { bool, bool }{ .{ true, false }, .{ true, true }, .{ false, false }, .{ false, true } };
++        for (&self.gate, cfgs) |*x, cfg| {
++            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .paged = cfg[0], .control = cfg[1], .pattn = pattn, .pattn_gate = pattn_gate, .win = &self.win.?, .act = &self.act.? };
++            try kernels.append(gpu.gpa, x.kernel());
++        }
++        self.used = true;
++        if ((try gpu.ctx.capability()) / 10 != 12) return;
++        self.mod_base = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer_w4a4);
++        self.mod_frag = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer_w4a4_frag);
++        self.pack = try cuda.modelopt.Packer.load(gpu.d);
++        const fg_sa = try self.mod_frag.?.function("tf_mg4_gemm2_swiglu_amax");
++        try fg_sa.allowDynamicShared(smem2);
++        const fg_qa = try self.mod_frag.?.function("tf_mg4_quant_row2_amax");
++        const bs_s = try self.mod_base.?.function("tf_mg4_gemm2_swiglu");
++        try bs_s.allowDynamicShared(smem2);
++        const bs_q = try self.mod_base.?.function("tf_mg4_quant_row2");
++        const fg_g2 = try self.mod_frag.?.function("tf_mg4_gemm2");
++        try fg_g2.allowDynamicShared(smem2);
++        const bs_g2 = try self.mod_base.?.function("tf_mg4_gemm2");
++        try bs_g2.allowDynamicShared(smem2);
++        for (&self.amax, 0..) |*x, i| {
++            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .frag_swiglu_amax = fg_sa, .quant2_amax = fg_qa, .base_swiglu = bs_s, .base_quant2 = bs_q, .pack = &self.pack.?, .control = i == 1 };
++            try kernels.append(gpu.gpa, x.kernel());
++        }
++        for (&self.frag, 0..) |*x, i| {
++            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .frag_fn = fg_g2, .base_fn = bs_g2, .pack = &self.pack.?, .control = i == 1 };
++            try kernels.append(gpu.gpa, x.kernel());
++        }
++        self.has_sm12 = true;
++    }
++
++    pub fn deinit(self: *Set) void {
++        if (self.has_sm12) {
++            for (&self.amax) |*x| x.deinit();
++            for (&self.frag) |*x| x.deinit();
++        }
++        if (self.used) {
++            for (&self.gate) |*x| x.deinit();
++        }
++        if (self.act) |*a| a.unload();
++        if (self.win) |*w| w.unload();
++        if (self.pack) |*p| p.unload();
++        if (self.mod_frag) |*m| m.unload();
++        if (self.mod_base) |*m| m.unload();
++        if (self.mod_pattn) |*m| m.unload();
++    }
++};

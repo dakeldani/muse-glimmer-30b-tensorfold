@@ -1,0 +1,193 @@
+From 88b39fb4c8898137be63f32d36f4a190af91afcd Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:58:43 +0700
+Subject: [PATCH 013/146] muse_glimmer: dependent launches for its norm, gate,
+ swiglu and qk rows
+
+The bf16 rms, addRmsH, swiglu, output-gate and tf_qk_rows_w kernels wait for
+the previous grid and release the next at entry (no-ops without a dependent
+launch); Norms, ActRows and QkRows launch them dependent when their pdl field
+is set, which muse_glimmer does, so the decode linears after them prefetch
+weights while they run. Bits unchanged.
+---
+ zig/kernels/cuda/act_rows.cu                     | 8 ++++++++
+ zig/kernels/cuda/norms.cu                        | 8 ++++++++
+ zig/kernels/cuda/qk_rows.cu                      | 4 ++++
+ zig/src/cuda/act_rows.zig                        | 7 ++++---
+ zig/src/cuda/norms.zig                           | 5 +++--
+ zig/src/cuda/qk_rows.zig                         | 4 +++-
+ zig/src/families/muse_glimmer/cuda_q/kernels.zig | 3 +++
+ 7 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/zig/kernels/cuda/act_rows.cu b/zig/kernels/cuda/act_rows.cu
+index f583fb3407..7d6ae9194b 100644
+--- a/zig/kernels/cuda/act_rows.cu
++++ b/zig/kernels/cuda/act_rows.cu
+@@ -72,6 +72,10 @@ extern "C" __global__ void __launch_bounds__(NT) tf_swiglu_rows(const __nv_bfloa
+                                                                 const __nv_bfloat16* __restrict__ up, long long u_ld,
+                                                                 __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+                                                                 int n) {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
++    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++#endif
+     tf_act::glu_rows(gate, g_ld, up, u_ld, out, xs, n, tf_act::SiluMul<false>{});
+ }
+ 
+@@ -96,6 +100,10 @@ extern "C" __global__ void __launch_bounds__(NT) tf_gate_rows(const __nv_bfloat1
+                                                               const __nv_bfloat16* __restrict__ g, long long g_ld,
+                                                               long long g_hs, __nv_bfloat16* __restrict__ out,
+                                                               float* __restrict__ xs, int heads, int d) {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
++    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++#endif
+     const int64_t r = blockIdx.x;
+     const int c = blockIdx.y * blockDim.x + threadIdx.x; // 8 values
+     const int n = heads * d;
+diff --git a/zig/kernels/cuda/norms.cu b/zig/kernels/cuda/norms.cu
+index 2ac2fcb6b7..7962eeec64 100644
+--- a/zig/kernels/cuda/norms.cu
++++ b/zig/kernels/cuda/norms.cu
+@@ -245,6 +245,10 @@ __device__ __forceinline__ float inv_rms_v(float part, int width, float eps) {
+ extern "C" __global__ void __launch_bounds__(VNT) tf_rms_rows_bf16(const __nv_bfloat16* __restrict__ x,
+                                                                     const float* __restrict__ w,
+                                                                     __nv_bfloat16* __restrict__ y, int width, float eps) {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
++    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++#endif
+     const int64_t at = static_cast<int64_t>(blockIdx.x) * width;
+     const int chunks = width / 8;
+     float v[VEC_MOST][8], wv[VEC_MOST][8];
+@@ -343,6 +347,10 @@ template <typename WT>
+ __device__ __forceinline__ void add_rms_h(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
+                                           const WT* __restrict__ w, __nv_bfloat16* __restrict__ h,
+                                           __nv_bfloat16* __restrict__ y, float* __restrict__ xs, int width, float eps) {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
++    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++#endif
+     const int64_t at = static_cast<int64_t>(blockIdx.x) * width;
+     const int chunks = width / 8;
+     float v[VEC_MOST][8], wv[VEC_MOST][8];
+diff --git a/zig/kernels/cuda/qk_rows.cu b/zig/kernels/cuda/qk_rows.cu
+index e7266acffa..a6c0add32f 100644
+--- a/zig/kernels/cuda/qk_rows.cu
++++ b/zig/kernels/cuda/qk_rows.cu
+@@ -65,6 +65,10 @@ extern "C" __global__ void __launch_bounds__(128) tf_qk_rows_w(const QkSrc in, c
+                                                                const int* pos, const int* slot, const QkDst dst,
+                                                                __nv_bfloat16* kc, __nv_bfloat16* vc, long long len,
+                                                                int h, int hk, float eps) {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
++    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++#endif
+     constexpr int D = 128, J = D / 32;
+     const int lane = threadIdx.x & 31;
+     const int64_t r = blockIdx.x;
+diff --git a/zig/src/cuda/act_rows.zig b/zig/src/cuda/act_rows.zig
+index 04110e0a45..590caf86f7 100644
+--- a/zig/src/cuda/act_rows.zig
++++ b/zig/src/cuda/act_rows.zig
+@@ -24,6 +24,7 @@ fn grid(rows: usize, n: usize, t: u32) launch_.Dim3 {
+ 
+ pub const ActRows = struct {
+     mod: Module,
++    pdl: bool = false, // swiglu and outputGate launch dependent: their kernels wait for the previous grid
+     swiglu_fn: Function,
+     gate_fn: Function,
+     sums_fn: Function,
+@@ -90,7 +91,7 @@ pub const ActRows = struct {
+     }
+ 
+     /// The gated rows' launch; betas (or null): SiTU's two.
+-    fn glu(_: *const ActRows, f: Function, s: Stream, gate: u64, g_ld: usize, up: u64, u_ld: usize, out: u64, xs: ?u64, rows: usize, n: usize, betas: ?[2]f32) !void {
++    fn glu(g: *const ActRows, f: Function, s: Stream, gate: u64, g_ld: usize, up: u64, u_ld: usize, out: u64, xs: ?u64, rows: usize, n: usize, betas: ?[2]f32) !void {
+         if (n % 64 != 0 or !aligned(&.{ gate, up, out }, &.{ g_ld, u_ld })) return error.RowShape;
+         if (rows == 0) return;
+         var a: launch_.Args = .{};
+@@ -103,7 +104,7 @@ pub const ActRows = struct {
+         a.add(@as(i32, @intCast(n)));
+         if (betas) |b| for (b) |v| a.add(v);
+         const t = launch_.rowThreads(rows, threads, 128);
+-        try launch_.launch(f, .{ .grid = grid(rows, n, t), .block = .{ .x = t } }, s, &a);
++        try launch_.launch(f, .{ .grid = grid(rows, n, t), .block = .{ .x = t }, .pdl = g.pdl and f.handle == g.swiglu_fn.handle }, s, &a);
+     }
+ 
+     /// out [rows, n] = bf16(cap * tanh(x / cap)) in MLX's bf16 steps (x / cap and tanh rounded); out may be x.
+@@ -133,7 +134,7 @@ pub const ActRows = struct {
+         a.add(@as(i32, @intCast(heads)));
+         a.add(@as(i32, @intCast(d)));
+         const t = launch_.rowThreads(rows, threads, 64);
+-        try launch_.launch(g.gate_fn, .{ .grid = grid(rows, heads * d, t), .block = .{ .x = t } }, s, &a);
++        try launch_.launch(g.gate_fn, .{ .grid = grid(rows, heads * d, t), .block = .{ .x = t }, .pdl = g.pdl }, s, &a);
+     }
+ 
+     /// Dory's gate: out [rows, n] = bf16(l2(bf16(o * sigmoid(g * sg)))), o packed, g rows g_ld apart, sg fp32 [n].
+diff --git a/zig/src/cuda/norms.zig b/zig/src/cuda/norms.zig
+index 3049d34f0b..2789a97129 100644
+--- a/zig/src/cuda/norms.zig
++++ b/zig/src/cuda/norms.zig
+@@ -67,6 +67,7 @@ pub const Tail = struct {
+ 
+ pub const Norms = struct {
+     mod: Module,
++    pdl: bool = false, // rms (bf16) and addRmsH launch dependent: their kernels wait for the previous grid
+     rms_fn: Function,
+     add_rms_fn: Function,
+     rms_bf16_fn: Function,
+@@ -123,7 +124,7 @@ pub const Norms = struct {
+             a.add(y);
+             a.add(@as(i32, @intCast(width)));
+             a.add(eps);
+-            return launch_.launch(n.rms_bf16_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads } }, s, &a);
++            return launch_.launch(n.rms_bf16_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
+         }
+         var a: launch_.Args = .{};
+         a.add(x);
+@@ -203,7 +204,7 @@ pub const Norms = struct {
+         a.add(@as(i32, @intCast(width)));
+         a.add(eps);
+         const f = if (w_kind == .bf16) n.add_rms_h_fn else n.add_rms_h_f32w_fn;
+-        try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads } }, s, &a);
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
+     }
+ 
+     /// h = bf16(x + bf16(the `routed` slots' fma chain by wt + the rest's sum)), y = rms(h) w, xs: moe_row's order.
+diff --git a/zig/src/cuda/qk_rows.zig b/zig/src/cuda/qk_rows.zig
+index 0545cca951..9932d5ecf5 100644
+--- a/zig/src/cuda/qk_rows.zig
++++ b/zig/src/cuda/qk_rows.zig
+@@ -59,6 +59,7 @@ const Dst = extern struct { q: u64, q_ld: i64, q_hs: i64, k: u64, k_ld: i64, k_h
+ 
+ pub const QkRows = struct {
+     mod: Module,
++    pdl: bool = false, // tf_qk_rows_w launches dependent: it waits for the previous grid
+     fn_: Function,
+     /// tf_qk_rows_w: dim 128 with no or full rotation, a warp a head.
+     warp_fn: Function,
+@@ -128,7 +129,8 @@ pub const QkRows = struct {
+         if (f != null or hs.dim > 256 or shape.round or shape.v_norm) {
+             a.add(if (f != null) last else @as(i32, @intFromBool(shape.v_norm)));
+             const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = @intCast(heads), .z = 1 };
+-            return launch_.launch(f orelse if (shape.round) g.round_fn else g.once_fn, .{ .grid = grid, .block = .{ .x = @intCast(hs.dim) } }, s, &a);
++            const fun = f orelse if (shape.round) g.round_fn else g.once_fn;
++            return launch_.launch(fun, .{ .grid = grid, .block = .{ .x = @intCast(hs.dim) }, .pdl = g.pdl and fun.handle == g.warp_fn.handle }, s, &a);
+         }
+         if (hs.dim == 128 and (!roped or shape.rot == 128)) {
+             const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = @intCast((heads + 3) / 4), .z = 1 };
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index a32514c4eb..2ba5ddce48 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -89,6 +89,9 @@ pub const Kernels = struct {
+         k.act = try cuda.act_rows.ActRows.load(d);
+         errdefer k.act.unload();
+         k.win = try cuda.window_attention.WindowAttention.load(d);
++        k.norms.pdl = true;
++        k.act.pdl = true;
++        k.qk.pdl = true;
+         return k;
+     }
+ 

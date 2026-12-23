@@ -1,0 +1,104 @@
+{
+ "schema": 1,
+ "tokens": 256,
+ "greedy_seed": 1234,
+ "seeds": [
+  1234,
+  1235,
+  1236,
+  1237,
+  1238
+ ],
+ "sampled": {
+  "temperature": 0.7,
+  "top_k": 20,
+  "top_p": 0.95
+ },
+ "template_kwargs": {
+  "current_date": "2026-12-20"
+ },
+ "prompts": {
+  "fibonacci-raw": {
+   "kind": "completion",
+   "prompt": "Write a short Python function that computes the Fibonacci sequence and explain it."
+  },
+  "gpu-chat-no-think": {
+   "kind": "chat",
+   "prompt": "Explain how matrix multiplication uses a GPU in plain English, then give a small numerical example.",
+   "thinking": false
+  },
+  "shapes-image": {
+   "kind": "image",
+   "image": "shapes.png",
+   "prompt": "List each shape in this image with its colour and position."
+  }
+ },
+ "expected": {
+  "*": {
+   "fibonacci-raw": {
+    "greedy": "dac89b0c81ee",
+    "sampled": [
+     "41291deaf5dd",
+     "7a0caead8df2",
+     "922d6f8ef2ed",
+     "828e694b1d4d",
+     "b446dc7fba65"
+    ]
+   },
+   "gpu-chat-no-think": {
+    "greedy": "fac42072654f",
+    "sampled": [
+     "a04418a5d629",
+     "532765c16c19",
+     "33a13b892ed3",
+     "ece6dd80c9ac",
+     "27365f8f8750"
+    ]
+   }
+  },
+  "w4a16": {
+   "fibonacci-raw": {
+    "greedy": "6b921cf80960",
+    "sampled": [
+     "41291deaf5dd",
+     "52ea3bc981b5",
+     "a2d155bce2df",
+     "e4b45985f89e",
+     "b446dc7fba65"
+    ]
+   },
+   "gpu-chat-no-think": {
+    "greedy": "0310e548f27f",
+    "sampled": [
+     "3b9fd0f5257b",
+     "4994bc8ceaa2",
+     "983acd480279",
+     "9ef13996098b",
+     "c264d3bf10b0"
+    ]
+   }
+  },
+  "on.r9700x1": {
+   "fibonacci-raw": {
+    "greedy": "596bdcb31c08",
+    "sampled": [
+     "41291deaf5dd",
+     "faf92b25c256",
+     "63b9c2a088f5",
+     "428ff9bf2916",
+     "fe40b27c49e7"
+    ]
+   },
+   "gpu-chat-no-think": {
+    "greedy": "68c5e0b03357",
+    "sampled": [
+     "a04418a5d629",
+     "a78c0213a541",
+     "1bd4ab11419d",
+     "62fd42743954",
+     "5d5d2e03ac0f"
+    ]
+   }
+  }
+ }
+}

@@ -1,0 +1,452 @@
+From 976c0878e3b38e58bfaa7d5b5934e991d556145a Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:03:07 +0700
+Subject: [PATCH 087/146] muse_glimmer hip: --drafter takes the DFlash-2
+ assistant
+
+A tap ring a cache slot, filled by the engine's tap hook from every forward
+(output of layers 1, 13, 25, 37 and 49); features view the ring for the lane
+core's Drafted wrapper. The drafter shares the engine's embedding and head
+codes with their group tables widened to bf16. Its weights and a stream's
+rings are left out of the caches' room, and verify windows are timed at load
+so the lane core prices drafts.
+---
+ zig/src/families/muse_glimmer/hip/draft.zig  | 218 +++++++++++++++++++
+ zig/src/families/muse_glimmer/hip/engine.zig |  11 +-
+ zig/src/families/muse_glimmer/hip/hip.zig    |   2 +
+ zig/src/families/muse_glimmer/hip/lanes.zig  |  16 ++
+ zig/src/families/muse_glimmer/hip/native.zig |  41 +++-
+ 5 files changed, 278 insertions(+), 10 deletions(-)
+ create mode 100644 zig/src/families/muse_glimmer/hip/draft.zig
+
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+new file mode 100644
+index 0000000000..32cea5f45a
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -0,0 +1,218 @@
++//! DFlash-2 on Muse Glimmer's HIP engine: a tap ring a cache slot the forward fills, the drafter's view of it, and the
++//! target handles the drafter (hip_serve/draft) shares: the embedding and head as the shared NVFP4 product reads them.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const lanes = @import("lanes");
++const serve = @import("hip_serve");
++const c = @import("muse_glimmer_config");
++const eng = @import("engine.zig");
++
++const quant = core.quant;
++const dcfg = serve.draft_config;
++
++/// A tap ring's rows: the drafter's window and a prompt chunk past it, as the engine's sliding rings.
++pub fn ringRows(chunk: usize) usize {
++    return dcfg.tap_window + chunk;
++}
++
++/// One ring row: every tapped layer's residual, bf16.
++pub fn rowBytes(taps: usize) usize {
++    return taps * c.hidden * 2;
++}
++
++/// Device bytes a stream's tap ring takes.
++pub fn streamBytes(taps: usize, chunk: usize) usize {
++    return ringRows(chunk) * rowBytes(taps);
++}
++
++/// The drafter's geometry against this target.
++pub fn spec() dcfg.Target {
++    return .{ .hidden = c.hidden, .layers = c.layers, .vocab = c.vocab };
++}
++
++/// Device bytes the drafter in `dir` takes before any stream: its checkpoint as stored (the NVFP4 group tables
++/// widened to bf16, one sixteenth of the codes), the embedding's and head's widened tables, and its scratch.
++pub fn spareBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !usize {
++    const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors" });
++    defer gpa.free(path);
++    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
++    const file: usize = @intCast(stat.size);
++    const tables = 2 * c.vocab * (c.hidden / quant.nvfp4.group) * 2;
++    return file + file / 8 + tables + (512 << 20);
++}
++
++pub const Taps = struct {
++    gpa: std.mem.Allocator,
++    e: *eng.Engine,
++    spec: dcfg.Taps,
++    rings: []hip.DeviceBuffer,
++    buffers: std.ArrayList(hip.DeviceBuffer) = .empty,
++    embed: hip.quant.Projection,
++    head: hip.quant.Projection,
++
++    /// Rings for `e`'s cache slots at `layers`, and the embedding and head (codes shared with the engine) for the
++    /// drafter: their group tables widened to bf16 from the target checkpoint in `dir`.
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *eng.Engine, dir: []const u8, layers: []const u32) !*Taps {
++        if (layers.len == 0 or layers.len > dcfg.max_layers) return error.BadTaps;
++        const t = try gpa.create(Taps);
++        errdefer gpa.destroy(t);
++        t.* = .{ .gpa = gpa, .e = e, .spec = .{ .n = layers.len, .rows = ringRows(e.chunk) }, .rings = &.{}, .embed = undefined, .head = undefined };
++        errdefer t.freeBuffers();
++        for (layers, 0..) |l, i| {
++            if (l >= c.layers) return error.BadTaps;
++            t.spec.layers[i] = l;
++        }
++        const up: hip.Upload = .{ .r = &e.driver, .buffers = &t.buffers, .gpa = gpa };
++        const pre = if (e.w.config.text_prefix) "model.language_model." else "model.";
++        var buf: [96]u8 = undefined;
++        const embed_key = try std.fmt.bufPrint(&buf, "{s}embed_tokens", .{pre});
++        var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{ "lm_head", embed_key });
++        defer ck.close();
++        t.embed = try widened(&up, &ck, embed_key, e.w.embed.codes);
++        t.head = try widened(&up, &ck, "lm_head", e.w.head.codes);
++        t.rings = try gpa.alloc(hip.DeviceBuffer, e.streams());
++        var made: usize = 0;
++        errdefer {
++            for (t.rings[0..made]) |*r| r.free();
++            gpa.free(t.rings);
++        }
++        for (t.rings) |*r| {
++            r.* = try hip.DeviceBuffer.alloc(&e.driver, t.spec.ringBytes(c.hidden));
++            made += 1;
++        }
++        return t;
++    }
++
++    fn freeBuffers(t: *Taps) void {
++        for (t.buffers.items) |*b| b.free();
++        t.buffers.deinit(t.gpa);
++    }
++
++    pub fn deinit(t: *Taps) void {
++        if (t.e.taps) |s| if (s.ctx == @as(*anyopaque, @ptrCast(t))) {
++            t.e.taps = null;
++        };
++        t.e.stream.synchronize() catch {};
++        for (t.rings) |*r| r.free();
++        t.gpa.free(t.rings);
++        t.freeBuffers();
++        t.gpa.destroy(t);
++    }
++
++    /// The engine's hook: every forward then writes its tapped layers' rows into their slots' rings.
++    pub fn sink(t: *Taps) eng.TapSink {
++        return .{ .ctx = t, .layers = t.spec.layers[0..t.spec.n], .take = take };
++    }
++
++    fn take(ctx: *anyopaque, layer: u32, h: u64, segments: []const eng.Segment, _: hip.Stream) anyerror!void {
++        const t: *Taps = @ptrCast(@alignCast(ctx));
++        const index = t.spec.of(layer) orelse return error.BadTaps;
++        const o = t.e.drawOps();
++        var at: usize = 0;
++        for (segments) |s| {
++            const x: hip.ops.Tensor = .{ .ptr = h + at * c.hidden * 2, .kind = .bf16 };
++            try hip.plan_ops.tapRows(o, x, t.rings[s.slot].base(), s.tokens.len, c.hidden, index, t.spec.n, t.spec.rows, s.p0);
++            at += s.tokens.len;
++        }
++    }
++
++    /// The handles the drafter shares with the target.
++    pub fn target(t: *Taps) serve.draft.Target {
++        return .{
++            .driver = &t.e.driver,
++            .lib = &t.e.launcher,
++            .stream = t.e.stream,
++            .blas = &t.e.blas,
++            .act = .bf16,
++            .spec = spec(),
++            .embed = t.embed,
++            .head = t.head,
++            .taps = &t.spec,
++        };
++    }
++
++    /// Rows [start, start + count) of slot `slot`'s ring, `written` the positions it holds (every row a forward wrote).
++    pub fn features(t: *const Taps, slot: usize, layers: []const u32, start: u64, count: u32, written: usize) !lanes.backend.Features {
++        if (!std.mem.eql(u32, layers, t.spec.layers[0..t.spec.n])) return error.TapsMismatch;
++        const end = start + count;
++        if (count == 0 or end > written or start + t.spec.rows < written) return error.RowsNotHeld;
++        return .{
++            .buffer = t.rings[slot].base(),
++            .offset = start,
++            .rows = count,
++            .row_bytes = @intCast(rowBytes(t.spec.n)),
++            .space = .device,
++            .dtype = .bf16,
++        };
++    }
++};
++
++/// Verify forwards timed on the engine's first cache slots before any stream opens: what drafts are priced against.
++const Rig = struct {
++    e: *eng.Engine,
++    tokens: [eng.round_rows]u32 = @splat(1),
++
++    const Run = struct { e: *eng.Engine, segments: []const eng.Segment, rows: usize };
++
++    fn once(x: Run) anyerror!void {
++        _ = try x.e.forward(x.segments, false, x.rows);
++        try x.e.stream.synchronize();
++    }
++
++    pub fn time(r: *Rig, widths: []const usize) !f64 {
++        var segments: [serve.costs.most_streams]eng.Segment = undefined;
++        if (widths.len > segments.len or widths.len > r.e.streams()) return error.WindowTooWide;
++        var rows: usize = 0;
++        for (widths, 0..) |w, i| {
++            segments[i] = .{ .slot = i, .tokens = r.tokens[0..w], .p0 = 0 };
++            rows += w;
++        }
++        return serve.costs.mean(Run{ .e = r.e, .segments = segments[0..widths.len], .rows = rows }, once);
++    }
++};
++
++/// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
++pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
++    var r: Rig = .{ .e = e };
++    try serve.costs.forwards(&r, widest, @min(e.streams(), serve.costs.most_streams), eng.round_rows, out);
++}
++
++/// The timed costs as the lane core reads them: lone windows guard plain decode, shared rounds price shared drafts.
++pub fn applyCosts(m: *lanes.Model, costs: *const serve.costs.Costs) void {
++    if (costs.windows > 0) {
++        m.window_costs = costs.window[0..costs.windows];
++        m.plain_guard = true;
++    }
++    if (costs.shareds > 0) {
++        m.shared_costs = costs.shared[0..costs.shareds];
++        m.window_costs_lone = true;
++    }
++}
++
++/// The engine's NVFP4 projection `key` (codes already on the device at `codes`) with its group table widened to bf16.
++fn widened(up: *const hip.Upload, ck: *core.Checkpoint, key: []const u8, codes: u64) !hip.quant.Projection {
++    var arena: std.heap.ArenaAllocator = .init(up.gpa);
++    defer arena.deinit();
++    const h = try quant.nvfp4.read(arena.allocator(), ck, key);
++    if (h.weight.rank != 2 or h.weight.shape[0] != c.vocab or h.weight.shape[1] * 2 != c.hidden) return error.UnexpectedMuseGlimmerTensor;
++    const scale = try up.uploader().tensor(h.scale);
++    return .{ .n = c.vocab, .k = c.hidden, .nvfp4 = .{ .codes = codes, .scale = scale.ptr, .tables = .bf16, .global = h.global[0] } };
++}
++
++test "muse_glimmer hip draft: a ring holds the drafter's window and a chunk; features hold only written rows" {
++    try std.testing.expectEqual(@as(usize, 2048 + 1024), ringRows(1024));
++    try std.testing.expectEqual(@as(usize, 5 * 6656 * 2), rowBytes(5));
++    var t: Taps = undefined;
++    t.spec = .{ .n = 2, .rows = ringRows(1024) };
++    t.spec.layers[0..2].* = .{ 1, 13 };
++    var ring: [1]hip.DeviceBuffer = undefined;
++    ring[0] = .{ .r = undefined, .ptr = @ptrFromInt(0x4000), .len = 1 };
++    t.rings = &ring;
++    try std.testing.expectError(error.TapsMismatch, t.features(0, &.{1}, 0, 4, 10));
++    try std.testing.expectError(error.RowsNotHeld, t.features(0, &.{ 1, 13 }, 8, 4, 10));
++    try std.testing.expectError(error.RowsNotHeld, t.features(0, &.{ 1, 13 }, 0, 4, 4000));
++    const f = try t.features(0, &.{ 1, 13 }, 6, 4, 10);
++    try std.testing.expectEqual(@as(u64, 6), f.offset);
++    try std.testing.expectEqual(@as(u32, 2 * 6656 * 2), f.row_bytes);
++}
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index 89d8089f29..7ea0154d61 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -149,8 +149,8 @@ pub const Engine = struct {
+     cache_bytes: usize = 0,
+     cache_slots: usize = 0,
+ 
+-    /// `cache_gib`: --prompt-cache-gib, held back before the streams (null: up to 1 GiB of what they leave).
+-    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0 };
++    /// `cache_gib`: --prompt-cache-gib (null: up to 1 GiB the streams leave); `spare`, `stream_spare`: drafter bytes.
++    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0, spare: usize = 0, stream_spare: usize = 0 };
+ 
+     pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
+         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
+@@ -191,12 +191,13 @@ pub const Engine = struct {
+         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(o.chunk));
+         errdefer e.meta.free();
+         const one = kv.Plan.of(o.window, o.chunk, 1);
+-        const free = (try e.ctx.memInfo()).free -| reserve;
++        const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
+         const asked = try cacheAsked(o.cache_gib);
+         if (asked) |b| if (b >= free) return error.MuseGlimmerPromptCacheDoesNotFit;
+-        const fit = @min(o.streams, (free - (asked orelse 0)) / one.streamBytes());
++        const per = one.streamBytes() + o.stream_spare;
++        const fit = @min(o.streams, (free - (asked orelse 0)) / per);
+         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
+-        e.cache_bytes = asked orelse @min(default_cache, free - fit * one.streamBytes());
++        e.cache_bytes = asked orelse @min(default_cache, free - fit * per);
+         e.cache_slots = o.cache_slots;
+         e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, o.chunk, fit));
+         e.round = .{};
+diff --git a/zig/src/families/muse_glimmer/hip/hip.zig b/zig/src/families/muse_glimmer/hip/hip.zig
+index 8f431bdb68..c56299f4aa 100644
+--- a/zig/src/families/muse_glimmer/hip/hip.zig
++++ b/zig/src/families/muse_glimmer/hip/hip.zig
+@@ -7,6 +7,7 @@ pub const disk = @import("disk.zig");
+ pub const weights = @import("weights.zig");
+ pub const engine = @import("engine.zig");
+ pub const lanes = @import("lanes.zig");
++pub const draft = @import("draft.zig");
+ pub const native = @import("native.zig");
+ 
+ test {
+@@ -17,5 +18,6 @@ test {
+     _ = weights;
+     _ = engine;
+     _ = native;
++    _ = draft;
+     @import("std").testing.refAllDecls(lanes.Hip);
+ }
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index 1891490a51..04b2939405 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -8,6 +8,7 @@ const hip = @import("hip");
+ const pc = @import("engine_api").prompt_cache;
+ const snap = @import("snap.zig");
+ const disk = @import("disk.zig");
++const mdraft = @import("draft.zig");
+ 
+ const Engine = eng.Engine;
+ const glue = serve.backend;
+@@ -53,6 +54,8 @@ pub const Hip = struct {
+     tower: ?*vision.Tower = null,
+     /// Kept prompt states (snap.zig); the host reads it only when the budget is above 0.
+     store: pc.Store,
++    /// The drafter's tap rings, when --drafter loaded one.
++    taps: ?*mdraft.Taps = null,
+     const Shared = glue.Backend(Hip);
+     pub const backend = Shared.backend;
+ 
+@@ -300,6 +303,19 @@ pub const Hip = struct {
+ 
+     pub fn flush(_: *Hip) !void {}
+ 
++    /// The drafter's taps were set at load, before the streams were sized: only those are served.
++    pub fn prepareFeatures(h: *Hip, layers: []const u32) !void {
++        const t = h.taps orelse return error.NoTaps;
++        if (!std.mem.eql(u32, layers, t.spec.layers[0..t.spec.n])) return error.TapsMismatch;
++    }
++
++    /// Rows of `lane`'s tap ring: every position a forward wrote, its pending verify rows included.
++    pub fn features(h: *Hip, lane: *Lane, layers: []const u32, start: u64, count: u32) !be.Features {
++        const t = h.taps orelse return error.NoTaps;
++        const written = lane.len + if (lane.pending) |p| p.rows else 0;
++        return t.features(lane.slot, layers, start, count, written);
++    }
++
+     pub fn draft(h: *Hip, requests: []const be.DraftRequest) !void {
+         for (requests) |r| {
+             if (r.depth != 0) return error.NoDraftHead;
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 3017a4e626..68b145d487 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -8,6 +8,7 @@ const eng = @import("engine.zig");
+ const Hip = @import("lanes.zig").Hip;
+ const max_images = @import("lanes.zig").max_images;
+ const vision = @import("muse_glimmer_hip_vision");
++const mdraft = @import("draft.zig");
+ 
+ pub const model_type = "muse_glimmer";
+ pub const also_model_types: []const []const u8 = &.{"muse_glimmer_text"};
+@@ -18,6 +19,8 @@ pub const prefill_step: u32 = 0;
+ pub const slide_refusal = "--slide: Muse Glimmer on HIP has no Sliding Weights learner";
+ pub const confidence_refusal = "--mtp-confidence: Muse Glimmer has no MTP head; its drafts come from a DFlash-2 drafter";
+ pub const tp_refusal = "--tp: Muse Glimmer on HIP runs on one GPU; serve with --tp 1";
++/// --drafter takes the DFlash-2 assistant (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, NVFP4 or BF16).
++pub const takes_drafter = true;
+ 
+ pub fn refusal(o: api.Open) ?[]const u8 {
+     if (o.tp != 1) return tp_refusal;
+@@ -31,6 +34,9 @@ const Owned = struct {
+     gpa: std.mem.Allocator,
+     e: *eng.Engine,
+     h: *Hip,
++    taps: ?*mdraft.Taps = null,
++    draft: ?*serve.draft.Draft = null,
++    costs: serve.costs.Costs = .{},
+     startup: []const u8,
+     tower: ?*vision.Tower = null,
+     offer: vision.Offer = undefined,
+@@ -45,6 +51,8 @@ pub const Loaded = struct {
+     streams: usize,
+     startup: []const u8,
+     offer: serve.Offer,
++    /// The DFlash-2 drafter --drafter loaded, its taps already filling the streams' rings (null: none).
++    drafter: ?lanes.drafter.Drafter = null,
+ };
+ 
+ fn refuse(a: std.mem.Allocator, problem: *[]const u8, comptime fmt: []const u8, args: anytype) error{Refused} {
+@@ -55,8 +63,10 @@ fn refuse(a: std.mem.Allocator, problem: *[]const u8, comptime fmt: []const u8,
+ fn release(ptr: *anyopaque) void {
+     const own: *Owned = @ptrCast(@alignCast(ptr));
+     own.e.ctx.makeCurrent() catch {};
++    if (own.draft) |d| d.deinit();
+     own.h.deinit();
+     if (own.tower) |t| t.deinit();
++    if (own.taps) |t| t.deinit();
+     own.e.deinit();
+     own.gpa.free(own.startup);
+     own.gpa.destroy(own);
+@@ -67,13 +77,24 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+     _ = eng.cacheAsked(o.cache_gib) catch return refuse(a, problem, "--prompt-cache-gib must be a finite number of GiB, 0 or more", .{});
+     // the policy's prefill_step (--policy prefill_step=N) is the prompt chunk; the ring holds a chunk past the window
+     const chunk = @max(@as(usize, dev.policy.prefill_step), eng.round_rows);
+-    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
++    // the drafter's config first: its weights and a stream's rings are left out of the caches' room
++    const dc: ?serve.draft_config.Config = if (o.drafter) |dd| serve.draft_config.Config.read(gpa, io, dd, mdraft.spec()) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ dd, @errorName(err) }) else null;
++    const spare: usize = if (o.drafter) |dd| mdraft.spareBytes(io, gpa, dd) catch |err| return refuse(a, problem, "cannot read the drafter {s}: {s}", .{ dd, @errorName(err) }) else 0;
++    const stream_spare: usize = if (dc) |x| mdraft.streamBytes(x.n_taps, chunk) + x.ringBytes() else 0;
++    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
+     errdefer e.deinit();
++    const taps: ?*mdraft.Taps = if (dc) |x| mdraft.Taps.init(gpa, io, e, dir, x.tapLayers()) catch |err| return refuse(a, problem, "cannot make the drafter's tap rings: {s}", .{@errorName(err)}) else null;
++    errdefer if (taps) |t| t.deinit();
++    if (taps) |t| e.taps = t.sink();
+     const h = try Hip.init(gpa, e);
+     errdefer h.deinit();
++    h.taps = taps;
++    const d: ?*serve.draft.Draft = if (taps) |t| serve.draft.Draft.init(gpa, io, t.target(), o.drafter.?, @min(e.streams(), serve.draft.max_streams)) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ o.drafter.?, @errorName(err) }) else null;
++    errdefer if (d) |x| x.deinit();
++    if (d) |x| try x.reserve(e.streams());
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+-    own.* = .{ .gpa = gpa, .e = e, .h = h, .startup = "" };
++    own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };
+     if (o.vision) |vo| {
+         if (vo.max_images == 0 or vo.max_images > max_images or vo.image_tokens == 0)
+             return refuse(a, problem, "--vision: Muse Glimmer on HIP takes 1 to {d} images a request and a positive token budget", .{max_images});
+@@ -83,7 +104,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+         h.tower = t;
+     }
+     errdefer if (own.tower) |t| t.deinit();
+-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}", .{
++    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}{s}", .{
+         hip.kernels.arch,
+         dev.index,
+         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
+@@ -93,15 +114,25 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+         chunk,
+         @as(f64, @floatFromInt(e.cache_bytes)) / (1 << 30),
+         if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
++        if (d != null) "; DFlash-2 drafter" else "",
+     });
+     own.startup = startup;
++    var facts = h.facts();
++    if (d) |x| {
++        mdraft.measure(e, dc.?.block, &own.costs) catch |err| return refuse(a, problem, "cannot time the verify windows: {s}", .{@errorName(err)});
++        for (own.costs.window[0..own.costs.windows]) |w| x.setCost(w.width, w.ms);
++        mdraft.applyCosts(&facts, &own.costs);
++        for (own.costs.window[0..own.costs.windows]) |w| std.log.info("muse_glimmer HIP verify window {d} rows {d:.2} ms", .{ w.width, w.ms });
++        for (own.costs.shared[0..own.costs.shareds]) |w| std.log.info("muse_glimmer HIP shared round {d} rows {d:.2} ms", .{ w.width, w.ms });
++    }
+     const offered: ?api.Vision = if (own.tower != null) visionOf(&own.offer, o.vision.?) else null;
+-    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{
++    const drafter = if (d) |x| x.drafter() else null;
++    return .{ .backend = h.backend(), .facts = facts, .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{
+         .vision = offered,
+         .cache = if (e.cache_bytes > 0) &h.store else null,
+         .kept = if (e.cache_bytes > 0) h.kept() else null,
+         .cache_capacity = .{ .budget_bytes = e.cache_bytes, .minimum_state_bytes = @import("snap.zig").bytes(1) },
+-    } };
++    }, .drafter = drafter };
+ }
+ 
+ /// The server's view of the tower: the image token run wrapped in <|image_start|> and <|image_end|>, as on CUDA.

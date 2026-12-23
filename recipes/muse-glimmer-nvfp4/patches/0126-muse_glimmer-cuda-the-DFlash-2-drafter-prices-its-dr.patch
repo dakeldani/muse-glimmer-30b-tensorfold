@@ -1,0 +1,130 @@
+From 3c4216da92eb2f2921481414041293415953afc7 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:39:18 +0700
+Subject: [PATCH 126/146] muse_glimmer cuda: the DFlash-2 drafter prices its
+ drafts
+
+Each held draft reports its share of its row's candidate scores, so a shared round gives verify rows to the likeliest
+chains. Sampled streams keep the measured rates.
+---
+ zig/src/families/muse_glimmer/cuda_q/dflash2.zig  | 15 +++++++++++++++
+ .../muse_glimmer/cuda_q/dflash2_config.zig        | 13 ++++++++++++-
+ .../families/muse_glimmer/cuda_q/dflash2_run.zig  |  2 ++
+ 3 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+index 853a00b0c9..32c929a488 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2.zig
+@@ -370,6 +370,7 @@ pub const Drafter = struct {
+                 .absorb = run.absorbFn,
+                 .hold = run.holdFn,
+                 .held = heldFn,
++                .chances = chancesFn,
+                 .release = releaseFn,
+             },
+         };
+@@ -391,6 +392,8 @@ pub const Drafter = struct {
+             .fixed_block = true,
+             .plain_guard = true,
+             .batched = true,
++            .chances = true,
++            .slack = draft_depth, // the block drafts them all: every hold offers its whole depth
+             .stream_bytes = streamBytesFor(self.cfg, self.kv_heads),
+             .window_costs = cs,
+             .lane_costs = cs,
+@@ -426,6 +429,18 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    /// Each held draft's chance of landing: the product of its chain's shares up to it.
++    fn chancesFn(ptr: *anyopaque, st: *Stream, out: []f64) anyerror!bool {
++        const l = cast(ptr).lanes.get(st) orelse return false;
++        if (!l.greedy or l.held_len == 0 or out.len > l.held_len) return false;
++        var reach: f64 = 1;
++        for (out, l.probs[0..out.len]) |*o, p| {
++            reach *= p;
++            o.* = reach;
++        }
++        return true;
++    }
++
+     pub fn calibrate(self: *Drafter) !dr.Facts {
+         return run.calibrate(self);
+     }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+index 5632355f50..af2ca568bf 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_config.zig
+@@ -206,6 +206,8 @@ pub const Lane = struct {
+     end: u64 = 0,
+     held: [draft_depth]u32 = @splat(0),
+     held_len: usize = 0,
++    probs: [draft_depth]f32 = @splat(0), // each held draft's share of its row's candidate scores
++    greedy: bool = false, // held for a greedy stream: a sampled one's drafts have no chances
+ };
+ 
+ pub const Piece = struct {
+@@ -253,6 +255,7 @@ pub fn selWalk(
+     succ: []const u16,
+     anchor: u32,
+     out: []u32,
++    probs: []f32,
+ ) usize {
+     var ah: [512]f32 = undefined;
+     var prev: usize = anchor;
+@@ -262,8 +265,10 @@ pub fn selWalk(
+         for (ah[0..rank], a, h) |*x, p, q| x.* = bfr.round32(bfr.value(p) * bfr.value(q));
+         var best: f32 = -std.math.inf(f32);
+         var pick: usize = 0;
++        var scores: [16]f32 = undefined;
+         for (0..top) |cand_i| {
+             const id = ids[e * top + cand_i];
++            scores[cand_i] = -std.math.inf(f32);
+             if (id >= vocab) continue;
+             const b = succ[@as(usize, id) * rank ..][0..rank];
+             var pair: f32 = 0;
+@@ -274,6 +279,7 @@ pub fn selWalk(
+                 pair += part;
+             }
+             const s = values[e * top + cand_i] + pair;
++            scores[cand_i] = s;
+             if (s > best) {
+                 best = s;
+                 pick = cand_i;
+@@ -283,6 +289,9 @@ pub fn selWalk(
+         if (id >= vocab) return e;
+         o.* = id;
+         prev = id;
++        var sum: f32 = 0;
++        for (scores[0..top]) |s| sum += @exp(s - best);
++        probs[e] = 1 / sum;
+     }
+     return out.len;
+ }
+@@ -317,6 +326,8 @@ test "selWalk picks highest logit + bilinear codebook score" {
+     const vals = [_]f32{ 3.0, 1.0 };
+     const ids = [_]u32{ 1, 2 };
+     var out: [1]u32 = undefined;
+-    try std.testing.expectEqual(@as(usize, 1), selWalk(top, rank, vocab, &vals, &ids, &hid, &pred, &succ, 0, &out));
++    var probs: [1]f32 = undefined;
++    try std.testing.expectEqual(@as(usize, 1), selWalk(top, rank, vocab, &vals, &ids, &hid, &pred, &succ, 0, &out, &probs));
+     try std.testing.expectEqual(@as(u32, 2), out[0]);
++    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / (1.0 + @exp(-2.0))), probs[0], 1e-6); // 1 + 4 against 3
+ }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+index d84d1f6c60..5baf5be12a 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+@@ -232,9 +232,11 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
+             self.succ_cb,
+             it.pending,
+             l.held[0..it.depth],
++            l.probs[0..it.depth],
+         );
+         if (got < it.depth) return error.DraftNonfinite;
+         l.held_len = it.depth;
++        l.greedy = it.sampling == null;
+     }
+ }
+ 

@@ -1,0 +1,366 @@
+From c0c283ffcc562868e0a6b3502fb5d58274dfd6ac Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:32:30 +0700
+Subject: [PATCH 137/146] hip_serve draft: one absorb pass takes every stream's
+ rows
+
+The DFlash2 drafter ran fc and its layers' K/V projections once a stream.
+Streams' rows now share launches of up to 64 rows, and each stream's keys and
+values still land in its own ring.
+---
+ zig/src/hip_serve/draft/absorb.zig | 128 +++++++++++++++++++++++++++++
+ zig/src/hip_serve/draft/draft.zig  |  57 ++++---------
+ zig/src/hip_serve/draft/frame.zig  |  52 ++++++++----
+ 3 files changed, 180 insertions(+), 57 deletions(-)
+ create mode 100644 zig/src/hip_serve/draft/absorb.zig
+
+diff --git a/zig/src/hip_serve/draft/absorb.zig b/zig/src/hip_serve/draft/absorb.zig
+new file mode 100644
+index 0000000000..2aad17ed44
+--- /dev/null
++++ b/zig/src/hip_serve/draft/absorb.zig
+@@ -0,0 +1,128 @@
++//! Absorbs of several streams' target rows in shared launches: one pass over the drafter's weights feeds every ring.
++const std = @import("std");
++const hip = @import("hip");
++const context = @import("context.zig");
++const frame = @import("frame.zig");
++
++/// Rows an absorb runs a launch at most: the most a gather takes by value.
++pub const most_rows = hip.draft_ops.most_rows;
++
++/// A stream's target rows: `n` from position `start` of a tap ring of `tap_rows` rows (`rows`: start + rows[i]).
++pub const Item = struct { ctx: *context.Ctx, taps: u64, tap_rows: usize, start: u64, n: usize, rows: ?[]const u32 = null };
++
++/// Cuts items' spans, in order, into launches of at most `most_rows` rows.
++const Cut = struct {
++    items: []const Item,
++    spans: []const context.Span,
++    item: usize = 0,
++    done: usize = 0,
++
++    fn next(c: *Cut, parts: *[most_rows]frame.Part) []const frame.Part {
++        var n: usize = 0;
++        var rows: usize = 0;
++        while (c.item < c.items.len and rows < most_rows) {
++            const it = c.items[c.item];
++            const span = c.spans[c.item];
++            const k = @min(span.n - c.done, most_rows - rows);
++            if (k > 0) {
++                const skip: usize = @intCast(span.start - it.start);
++                parts[n] = .{
++                    .taps = it.taps,
++                    .tap_rows = it.tap_rows,
++                    .start = if (it.rows != null) it.start else span.start + c.done,
++                    .rows = if (it.rows) |rs| rs[skip + c.done ..][0..k] else null,
++                    .n = k,
++                    .put = span.start + c.done,
++                    .ring = it.ctx.ring,
++                };
++                n += 1;
++                rows += k;
++                c.done += k;
++            }
++            if (c.done == span.n) {
++                c.item += 1;
++                c.done = 0;
++            }
++        }
++        return parts[0..n];
++    }
++};
++
++/// The items' rows into their contexts, as many streams a launch as fit; `d` is the Draft that owns the scalars.
++pub fn run(d: anytype, items: []const Item) !void {
++    const window = d.c.window;
++    for (items) |it| if (it.rows) |rs| if (rs.len != it.n or it.n > window) return error.BadDraftRows;
++    var spans: [64]context.Span = undefined;
++    var at: usize = 0;
++    while (at < items.len) {
++        var n: usize = 0;
++        var rows: usize = 0;
++        while (at + n < items.len and n < spans.len) : (n += 1) {
++            const it = items[at + n];
++            const kept = @min(it.n, window);
++            if (rows + kept > window or repeats(items[at..][0..n], it)) break;
++            spans[n] = if (it.n == 0) .{ .start = it.start, .n = 0 } else context.open(it.ctx, it.start, it.n, window);
++            rows += kept;
++        }
++        if (rows > 0) try group(d, items[at..][0..n], spans[0..n], rows);
++        // a context covers its rows only once their launches are queued
++        for (items[at..][0..n], spans[0..n]) |it, s| if (s.n > 0) context.close(it.ctx, s, window);
++        at += n;
++    }
++}
++
++/// Whether an earlier item feeds the same context: its span opens only after that one closed.
++fn repeats(prior: []const Item, it: Item) bool {
++    for (prior) |p| if (p.ctx == it.ctx) return true;
++    return false;
++}
++
++fn group(d: anytype, items: []const Item, spans: []const context.Span, total: usize) !void {
++    const l = d.layout;
++    // an earlier absorb's positions may still be going up from the pinned buffer
++    if (d.queued) try d.t.stream.synchronize();
++    const pos: []i32 = @alignCast(std.mem.bytesAsSlice(i32, d.scalars.bytes[l.absorb..][0 .. 4 * total]));
++    var at: usize = 0;
++    for (spans) |s| {
++        try context.absorbPositions(s.start, pos[at..][0..s.n]);
++        at += s.n;
++    }
++    try hip.raw.upload(d.scalars_dev, l.absorb, d.scalars.bytes[l.absorb..][0 .. 4 * total], d.t.stream.handle);
++    d.queued = true;
++    var cut: Cut = .{ .items = items, .spans = spans };
++    var parts: [most_rows]frame.Part = undefined;
++    var done: usize = 0;
++    while (done < total) {
++        const some = cut.next(&parts);
++        d.arena.reset();
++        try frame.absorb(d.t.ops(&d.arena), d.net(), some, d.scalars_dev.base() + l.absorb + 4 * done);
++        done += frame.partRows(some);
++    }
++}
++
++test "streams share launches in order; a long span is cut, kept rows follow their ring rows" {
++    var ctx = [_]context.Ctx{ .{ .ring = 1 }, .{ .ring = 2 }, .{ .ring = 3 }, .{ .ring = 4 } };
++    const kept = [_]u32{ 0, 2, 5 };
++    const items = [_]Item{
++        .{ .ctx = &ctx[0], .taps = 10, .tap_rows = 100, .start = 7, .n = 4 },
++        .{ .ctx = &ctx[1], .taps = 20, .tap_rows = 100, .start = 40, .n = 3, .rows = &kept },
++        .{ .ctx = &ctx[2], .taps = 30, .tap_rows = 100, .start = 9, .n = 0 },
++        .{ .ctx = &ctx[3], .taps = 40, .tap_rows = 100, .start = 0, .n = 100 },
++    };
++    // the last item's window dropped its first 20 rows
++    const spans = [_]context.Span{ .{ .start = 7, .n = 4 }, .{ .start = 40, .n = 3 }, .{ .start = 9, .n = 0 }, .{ .start = 20, .n = 80 } };
++    var cut: Cut = .{ .items = &items, .spans = &spans };
++    var parts: [most_rows]frame.Part = undefined;
++    const a = cut.next(&parts);
++    try std.testing.expectEqual(@as(usize, 3), a.len);
++    try std.testing.expectEqual(most_rows, frame.partRows(a));
++    try std.testing.expectEqual(frame.Part{ .taps = 10, .tap_rows = 100, .start = 7, .rows = null, .n = 4, .put = 7, .ring = 1 }, a[0]);
++    try std.testing.expectEqual(@as(u64, 40), a[1].start);
++    try std.testing.expectEqualSlices(u32, &kept, a[1].rows.?);
++    try std.testing.expectEqual(@as(u64, 20), a[2].start);
++    const b = cut.next(&parts);
++    try std.testing.expectEqual(@as(usize, 1), b.len);
++    try std.testing.expectEqual(@as(u64, 20 + 57), b[0].put);
++    try std.testing.expectEqual(@as(usize, 80 - 57), b[0].n);
++    try std.testing.expectEqual(@as(usize, 0), cut.next(&parts).len);
++}
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index abb894d1c4..46fc1c9d06 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -9,6 +9,7 @@ pub const context = @import("context.zig");
+ pub const select = @import("select.zig");
+ pub const frame = @import("frame.zig");
+ pub const shortlist = @import("shortlist.zig");
++pub const absorbs = @import("absorb.zig");
+ 
+ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
+@@ -67,8 +68,6 @@ pub const Target = struct {
+     }
+ };
+ 
+-/// Rows an absorb runs a launch chunk: the most a gather takes by value.
+-pub const absorb_rows = hip.draft_ops.most_rows;
+ /// Streams one frame runs at most.
+ pub const max_streams = 16;
+ 
+@@ -222,7 +221,7 @@ pub const Draft = struct {
+         return prev;
+     }
+ 
+-    fn net(d: *const Draft) frame.Net {
++    pub fn net(d: *const Draft) frame.Net {
+         return .{ .c = d.c, .w = &d.w, .m = .{ .embed = d.t.embed, .head = d.t.head }, .act = d.t.act };
+     }
+ 
+@@ -232,7 +231,7 @@ pub const Draft = struct {
+         var o = d.t.ops(&arena);
+         o.stream = hip.counting;
+         const fake = arena.base;
+-        try frame.absorb(o, d.net(), .{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorb_rows, .put = 0, .pos = fake, .ring = fake });
++        try frame.absorb(o, d.net(), &.{.{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorbs.most_rows, .put = 0, .ring = fake }}, fake);
+         const most = arena.peak;
+         arena.reset();
+         _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, false);
+@@ -269,7 +268,7 @@ pub const Draft = struct {
+     /// An absorb of the blank row at position 0 and a hold of `depth` drafts after it.
+     fn warm(d: *Draft, ctx: *Ctx, depth: usize) !void {
+         ctx.clear();
+-        try d.absorbRows(ctx, d.blank.base(), 1, 0, 1, null);
++        try absorbs.run(d, &.{d.blankRow(ctx)});
+         const item: dr.Hold = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(depth) };
+         try d.frameOf(&.{item}, &.{ctx});
+     }
+@@ -290,7 +289,7 @@ pub const Draft = struct {
+             for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
+                 ctx.* = &o.ctx;
+                 o.ctx.clear();
+-                try d.absorbRows(&o.ctx, d.blank.base(), 1, 0, 1, null);
++                try absorbs.run(d, &.{d.blankRow(&o.ctx)});
+                 it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
+             }
+             var quickest = std.math.inf(f64);
+@@ -320,37 +319,9 @@ pub const Draft = struct {
+         }
+     }
+ 
+-    /// Target rows from position `start` of a tap ring of `tap_rows` rows into the context (`rows`: start + rows[i]).
+-    pub fn absorbRows(d: *Draft, ctx: *Ctx, taps: u64, tap_rows: usize, start: u64, n: usize, rows: ?[]const u32) !void {
+-        if (rows) |rs| if (rs.len != n or n > d.c.window) return error.BadDraftRows;
+-        if (n == 0) return;
+-        const span = context.open(ctx, start, n, d.c.window);
+-        const skip: usize = @intCast(span.start - start);
+-        const l = d.layout;
+-        // an earlier absorb's positions may still be going up from the pinned buffer
+-        if (d.queued) try d.t.stream.synchronize();
+-        const pos = std.mem.bytesAsSlice(i32, d.scalars.bytes[l.absorb..][0 .. 4 * span.n]);
+-        try context.absorbPositions(span.start, @alignCast(pos));
+-        try hip.raw.upload(d.scalars_dev, l.absorb, d.scalars.bytes[l.absorb..][0 .. 4 * span.n], d.t.stream.handle);
+-        d.queued = true;
+-        var done: usize = 0;
+-        while (done < span.n) {
+-            const k = @min(span.n - done, absorb_rows);
+-            d.arena.reset();
+-            const chunk: frame.Chunk = .{
+-                .taps = taps,
+-                .tap_rows = tap_rows,
+-                .start = if (rows != null) start else span.start + done,
+-                .rows = if (rows) |rs| rs[skip + done ..][0..k] else null,
+-                .n = k,
+-                .put = span.start + done,
+-                .pos = d.scalars_dev.base() + l.absorb + 4 * done,
+-                .ring = ctx.ring,
+-            };
+-            try frame.absorb(d.t.ops(&d.arena), d.net(), chunk);
+-            done += k;
+-        }
+-        context.close(ctx, span, d.c.window);
++    /// The warmups' absorb: the blank row at position 0.
++    fn blankRow(d: *const Draft, ctx: *Ctx) absorbs.Item {
++        return .{ .ctx = ctx, .taps = d.blank.base(), .tap_rows = 1, .start = 0, .n = 1 };
+     }
+ 
+     /// Frames of the holds, `frame_streams` at a time; each context then holds its chain.
+@@ -498,6 +469,8 @@ pub const Draft = struct {
+         const t0 = std.Io.Clock.awake.now(d.io);
+         defer d.timed(&d.times.absorbs, &d.times.absorb_ns, t0);
+         const dtype: lanes.backend.Features.Dtype = if (d.t.act == .bf16) .bf16 else .f16;
++        var rows: [64]absorbs.Item = undefined;
++        var n: usize = 0;
+         for (items) |it| {
+             const o = d.streams.get(it.stream) orelse return error.UnknownStream;
+             if (it.offered > 0 and o.ctx.grown > 0) {
+@@ -508,12 +481,17 @@ pub const Draft = struct {
+             }
+             o.ctx.grown = 0;
+             const start = try absorbStart(it, d.c.n_taps * d.c.hidden * 2, dtype);
+-            const n = if (it.rows) |rs| rs.len else it.features.rows;
+-            try d.absorbRows(&o.ctx, it.features.buffer, d.t.taps.rows, start, n, it.rows);
++            if (n == rows.len) {
++                try absorbs.run(d, rows[0..n]);
++                n = 0;
++            }
++            rows[n] = .{ .ctx = &o.ctx, .taps = it.features.buffer, .tap_rows = d.t.taps.rows, .start = start, .n = if (it.rows) |rs| rs.len else it.features.rows, .rows = it.rows };
++            n += 1;
+             const was_widened = o.ctx.widen.widened;
+             o.ctx.widen.observeSlice(it.follow);
+             if (!was_widened and o.ctx.widen.widened) d.times.widened_streams += 1;
+         }
++        try absorbs.run(d, rows[0..n]);
+     }
+ 
+     fn holdFn(p: *anyopaque, items: []const dr.Hold) anyerror!void {
+@@ -582,6 +560,7 @@ pub const fixedStepMs = util.fixedStepMs;
+ pub const widen = util.widen;
+ 
+ test {
++    _ = absorbs;
+     _ = select;
+     _ = context;
+     _ = frame;
+diff --git a/zig/src/hip_serve/draft/frame.zig b/zig/src/hip_serve/draft/frame.zig
+index 62c38b7078..3e79b005c9 100644
+--- a/zig/src/hip_serve/draft/frame.zig
++++ b/zig/src/hip_serve/draft/frame.zig
+@@ -75,42 +75,58 @@ pub fn rings(c: config.Config, ring: u64, layer: usize) [2]u64 {
+     return .{ k, k + half };
+ }
+ 
+-/// What an absorb chunk reads: the target's tap ring, its rows, the chunk's first position and its rows' positions.
+-pub const Chunk = struct {
++/// One stream's rows of an absorb: the target's tap ring, its rows, the first position and the ring they land in.
++pub const Part = struct {
+     taps: u64,
+     tap_rows: usize,
+     start: u64, // the gather's first ring row (rows index from it)
+     rows: ?[]const u32, // a kept path's ring rows (start + rows[i]); null: start + i
+     n: usize,
+     put: u64, // the first absorbed position (ring slot and rope)
+-    pos: u64, // device i32 positions put + i
+     ring: u64, // the context's ring
+ };
+ 
+-/// An absorb chunk: the taps through fc and the hidden norm, then every layer's keys (normed, rotated) and values.
+-pub fn absorb(o: Ops, net: Net, k: Chunk) !void {
++pub fn partRows(parts: []const Part) usize {
++    var n: usize = 0;
++    for (parts) |p| n += p.n;
++    return n;
++}
++
++/// The parts' taps through fc and the hidden norm, then every layer's keys (normed, rotated at `pos`) and values.
++pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
+     const c = net.c;
++    const n = partRows(parts);
+     const width = c.n_taps * c.hidden;
+-    const taps = try take(o, net.act, k.n * width);
+-    if (k.rows) |rs| {
+-        try dops.gatherRows(o, k.taps, k.tap_rows, k.start, rs, width, taps.ptr);
+-    } else try dops.gatherTaps(o, k.taps, k.tap_rows, k.start, k.n, width, taps.ptr);
+-    const th = try o.project(taps, net.w.fc, k.n, false);
+-    const thn = try take(o, net.act, k.n * c.hidden);
+-    try o.rms(th, net.w.hidden_norm, thn, k.n, c.hidden, c.eps);
++    const taps = try take(o, net.act, n * width);
++    var at: usize = 0;
++    for (parts) |p| {
++        const out = taps.ptr + at * width * net.act.size();
++        if (p.rows) |rs| {
++            try dops.gatherRows(o, p.taps, p.tap_rows, p.start, rs, width, out);
++        } else try dops.gatherTaps(o, p.taps, p.tap_rows, p.start, p.n, width, out);
++        at += p.n;
++    }
++    const th = try o.project(taps, net.w.fc, n, false);
++    const thn = try take(o, net.act, n * c.hidden);
++    try o.rms(th, net.w.hidden_norm, thn, n, c.hidden, c.eps);
+     const kvw = c.kvWidth();
+     for (net.w.layers, 0..) |l, i| {
+         const mark = o.arena.mark();
+         defer o.arena.release(mark);
+         var outs: [4]Tensor = undefined;
+-        const keys, const values = if (try o.projectGroup(thn, &.{ l.k, l.v }, k.n, &outs))
++        const keys, const values = if (try o.projectGroup(thn, &.{ l.k, l.v }, n, &outs))
+             .{ outs[0], outs[1] }
+         else
+-            .{ try o.project(thn, l.k, k.n, false), try o.project(thn, l.v, k.n, false) };
+-        const k32 = try o.arena.of(f32, k.n * kvw);
+-        try o.qkRope(keys, kvw, head, l.k_norm, c.eps, k.n, c.kv_heads, head, head, c.theta, k.pos, k32, null, 0);
+-        const r = rings(c, k.ring, i);
+-        try dops.ringPut(o, k32, values, r[0], r[1], k.n, kvw, k.put, c.ringRows());
++            .{ try o.project(thn, l.k, n, false), try o.project(thn, l.v, n, false) };
++        const k32 = try o.arena.of(f32, n * kvw);
++        try o.qkRope(keys, kvw, head, l.k_norm, c.eps, n, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
++        at = 0;
++        for (parts) |p| {
++            const r = rings(c, p.ring, i);
++            const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
++            try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
++            at += p.n;
++        }
+     }
+ }
+ 

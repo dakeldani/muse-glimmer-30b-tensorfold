@@ -1,0 +1,132 @@
+From c37d1ff3e15a743e11574c1b37b77b353a05773e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:26:03 +0700
+Subject: [PATCH 090/146] hip_serve draft: a full_block target runs the
+ drafter's whole noise block at every depth; Muse Glimmer's does
+
+The HIP drafter sized a frame to its deepest hold (depth + 1 rows), so a
+depth-6 hold ran [anchor, mask x6] where the assistant was trained on 16
+rows: its drafts changed even at early positions (accepted given reached,
+depths 2-6 on the 5 bench prompts: 0.72 0.60 0.61 0.61 0.36 short, 0.80
+0.72 0.78 0.84 0.76 whole). A Target with full_block runs the config's
+block always, depth only caps the held drafts, and the drafter reports a
+fixed block so the depth rule prices any positive depth as one pass.
+Muse Glimmer sets it and a flat 0.78 prior (the measured acceptance a
+step at every depth, HIP and lane R's reference).
+
+code-fib/chat-gpu/code-sort/reason-math/copy-edit tokens a round on
+gfx1201: 5.12/2.91/4.20/5.45/9.85 -> 6.24/3.12/5.69/6.74/12.8.
+---
+ zig/src/families/muse_glimmer/hip/draft.zig |  6 ++++++
+ zig/src/hip_serve/draft/context.zig         | 18 +++++++++++-------
+ zig/src/hip_serve/draft/draft.zig           | 10 ++++++----
+ 3 files changed, 23 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index c1a397d3f6..576fad89e6 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -40,6 +40,9 @@ pub fn spareBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !usize {
+     return file + file / 8 + tables + (512 << 20);
+ }
+ 
++/// Acceptance by depth before a stream has its own: the assistant's chains accept about 0.78 a step at every depth.
++pub const prior: [15]f64 = @splat(0.78);
++
+ pub const Taps = struct {
+     gpa: std.mem.Allocator,
+     e: *eng.Engine,
+@@ -128,6 +131,9 @@ pub const Taps = struct {
+             .embed = t.embed,
+             .head = t.head,
+             .taps = &t.spec,
++            .prior = &prior,
++            // the assistant's noise block is always 16 rows: a shorter one changes even its first drafts
++            .full_block = true,
+         };
+     }
+ 
+diff --git a/zig/src/hip_serve/draft/context.zig b/zig/src/hip_serve/draft/context.zig
+index 36486e56db..3a72958290 100644
+--- a/zig/src/hip_serve/draft/context.zig
++++ b/zig/src/hip_serve/draft/context.zig
+@@ -58,8 +58,9 @@ pub fn absorbPositions(start: u64, pos: []i32) !void {
+     for (pos, 0..) |*p, i| p.* = @intCast(start + i);
+ }
+ 
+-/// A frame's rows a stream: its deepest hold's drafts and the pending row, within `block` (a frame costs by its rows).
+-pub fn frameBlock(items: []const dr.Hold, block: usize) usize {
++/// A frame's rows a stream: the whole `block` when `full`, else its deepest hold's drafts and the pending row.
++pub fn frameBlock(items: []const dr.Hold, block: usize, full: bool) usize {
++    if (full) return block;
+     var deepest: usize = 1;
+     for (items) |it| deepest = @max(deepest, it.depth);
+     return @min(block, deepest + 1);
+@@ -184,17 +185,20 @@ const lanes_shape = @import("lanes").shape;
+ 
+ test "a frame runs its deepest hold's drafts and the pending row, at least one draft, at most the block" {
+     const one = [_]dr.Hold{.{ .stream = undefined, .pending = 7, .position = 11, .depth = 3 }};
+-    try std.testing.expectEqual(@as(usize, 4), frameBlock(&one, 16));
++    try std.testing.expectEqual(@as(usize, 4), frameBlock(&one, 16, false));
+     const mixed = [_]dr.Hold{
+         .{ .stream = undefined, .pending = 7, .position = 11, .depth = 1 },
+         .{ .stream = undefined, .pending = 8, .position = 5, .depth = 6 },
+     };
+-    try std.testing.expectEqual(@as(usize, 7), frameBlock(&mixed, 16));
++    try std.testing.expectEqual(@as(usize, 7), frameBlock(&mixed, 16, false));
+     const none = [_]dr.Hold{.{ .stream = undefined, .pending = 7, .position = 11, .depth = 0 }};
+-    try std.testing.expectEqual(@as(usize, 2), frameBlock(&none, 16));
++    try std.testing.expectEqual(@as(usize, 2), frameBlock(&none, 16, false));
+     const deep = [_]dr.Hold{.{ .stream = undefined, .pending = 7, .position = 11, .depth = 15 }};
+-    try std.testing.expectEqual(@as(usize, 16), frameBlock(&deep, 16));
+-    try std.testing.expectEqual(@as(usize, 8), frameBlock(&deep, 8));
++    try std.testing.expectEqual(@as(usize, 16), frameBlock(&deep, 16, false));
++    try std.testing.expectEqual(@as(usize, 8), frameBlock(&deep, 8, false));
++    // a drafter trained on whole noise blocks runs one at every depth
++    try std.testing.expectEqual(@as(usize, 16), frameBlock(&one, 16, true));
++    try std.testing.expectEqual(@as(usize, 16), frameBlock(&none, 16, true));
+ }
+ 
+ test "absorbed rows take their own positions" {
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 9a2aa67263..8d39a3cc92 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -33,6 +33,8 @@ pub const Target = struct {
+     prior: []const f64 = &default_prior,
+     /// Maximum tree draft nodes the target verifies in one window (0: chains only).
+     tree_nodes: usize = 0,
++    /// Every hold runs the config's whole block (the noise rows the drafter was trained on); depth only caps held drafts.
++    full_block: bool = false,
+ 
+     pub fn ops(t: Target, arena: *hip.Arena) hip.ops.Ops {
+         return .{ .l = t.lib, .bf16 = t.act == .bf16, .stream = t.stream.handle, .arena = arena, .blas = t.blas };
+@@ -180,7 +182,7 @@ pub const Draft = struct {
+             try d.warm(&owned.ctx, depth);
+             q.* = @min(q.*, ms(io, t0));
+         };
+-        d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else stepMs(quickest[0], quickest[1], c.block);
++        d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else if (t.full_block) fixedStepMs(quickest[1], c.block - 1) else stepMs(quickest[0], quickest[1], c.block);
+         std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
+         owned.ctx.clear();
+         try d.pool.append(gpa, owned);
+@@ -340,8 +342,8 @@ pub const Draft = struct {
+         const c = d.c;
+         const l = d.layout;
+         const st = d.scalars.bytes;
+-        // a frame's rows are its deepest hold's (or full block when growing trees: fixed-block pass)
+-        const block = if (d.tree_nodes > 0) c.block else context.frameBlock(items, c.block);
++        // a frame's rows are its deepest hold's, or the whole block when growing trees or trained on whole blocks
++        const block = context.frameBlock(items, c.block, d.tree_nodes > 0 or d.t.full_block);
+         const B = items.len * block;
+         for (contexts) |ctx| {
+             ctx.held_n = 0;
+@@ -437,7 +439,7 @@ pub const Draft = struct {
+         const d = cast(p);
+         const costs = d.costs[0..d.n_costs];
+         return .{
+-            .fixed_block = d.tree_nodes > 0,
++            .fixed_block = d.tree_nodes > 0 or d.t.full_block,
+             .depth = @intCast(d.c.block - 1),
+             .step_ms = d.step_ms,
+             .prior = d.t.prior,

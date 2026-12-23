@@ -1,0 +1,23 @@
+From e9780d3c445087df2f3eaf1e6a77f64cf7379f9e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:19:54 +0700
+Subject: [PATCH 118/146] muse_glimmer hip: a grown pool's global layers take
+ the 8-bit page bytes
+
+---
+ zig/src/families/muse_glimmer/hip/kv.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/kv.zig b/zig/src/families/muse_glimmer/hip/kv.zig
+index 2a3738d009..3f705355f7 100644
+--- a/zig/src/families/muse_glimmer/hip/kv.zig
++++ b/zig/src/families/muse_glimmer/hip/kv.zig
+@@ -303,7 +303,7 @@ pub const Kv = struct {
+             made -= 1;
+         };
+         for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full) {
+-            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(.full)) * page_bytes);
++            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(.full)) * layerPageBytes(.full));
+             made += 1;
+         };
+     }

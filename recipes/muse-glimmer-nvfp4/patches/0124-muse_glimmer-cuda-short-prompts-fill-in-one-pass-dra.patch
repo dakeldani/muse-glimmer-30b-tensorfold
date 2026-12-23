@@ -1,0 +1,256 @@
+From bd3c9d0fff3893411375af908717595b686acc24 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 10:36:44 +0700
+Subject: [PATCH 124/146] muse_glimmer cuda: short prompts fill in one pass,
+ drafter graphs captured at load
+
+Several fresh prompts of up to 512 tokens run as chains of one prompt pass (prefill_many), each stream left as its
+own pass leaves it, and the DFlash-2 block's graph is captured for every stream count at load. Sixteen short prompts
+no longer start one a round: GB10, 16 greedy code streams, 492.6 to 579.4 tok/s; solo and x16 text are equal.
+---
+ .../families/muse_glimmer/cuda_q/backend.zig  | 10 ++-
+ .../muse_glimmer/cuda_q/dflash2_run.zig       |  6 ++
+ .../families/muse_glimmer/cuda_q/forward.zig  | 53 ++++++++++++----
+ .../families/muse_glimmer/cuda_q/prompts.zig  | 61 +++++++++++++++++++
+ 4 files changed, 114 insertions(+), 16 deletions(-)
+ create mode 100644 zig/src/families/muse_glimmer/cuda_q/prompts.zig
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/backend.zig b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+index c4ead4f762..86dfd5c75c 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/backend.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/backend.zig
+@@ -8,6 +8,7 @@ const kern = @import("kernels.zig");
+ const mdl = @import("model.zig");
+ const snap = @import("snap.zig");
+ const vision = @import("muse_glimmer_vision");
++const prompts = @import("prompts.zig");
+ const pickAllowed = @import("grammar.zig").pickAllowed;
+ 
+ const be = lanes.backend;
+@@ -140,6 +141,9 @@ pub const Backend = struct {
+     const vtable: be.Backend.VTable = .{
+         .prefill = prefill,
+         .prefill_step = prefillStep,
++        .prefill_many = prompts.prefillMany,
++        .many_rows = prompts.many_rows,
++        .many_streams = prompts.many_streams,
+         .first = first,
+         .first_masked = firstMasked,
+         .queue = queue,
+@@ -165,7 +169,7 @@ pub const Backend = struct {
+         };
+     }
+ 
+-    fn self(ptr: *anyopaque) *Backend {
++    pub fn self(ptr: *anyopaque) *Backend {
+         return @ptrCast(@alignCast(ptr));
+     }
+ 
+@@ -283,7 +287,7 @@ pub const Backend = struct {
+         return slot;
+     }
+ 
+-    fn dropLane(x: *Backend, s: *const Stream) void {
++    pub fn dropLane(x: *Backend, s: *const Stream) void {
+         if (x.lanes.fetchRemove(s)) |kv_entry| {
+             var l = kv_entry.value;
+             if (x.pool) |*p| {
+@@ -296,7 +300,7 @@ pub const Backend = struct {
+         }
+     }
+ 
+-    fn opening(x: *Backend, s: *Stream) !*Lane {
++    pub fn opening(x: *Backend, s: *Stream) !*Lane {
+         const p = s.prompt();
+         if (p.len == 0) return error.EmptyPrompt;
+         if (s.images.len > 0 and x.tower == null) return error.MuseGlimmerTextOnly;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+index 2ff1eb72b2..d84d1f6c60 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+@@ -435,6 +435,12 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
+         try self.s.synchronize();
+         if (run == 2) block_ms = msSince(self.io, t0);
+     }
++    // The block's graph at every stream count, so no round waits for a capture
++    const same: [max_batch]*Lane = @splat(l);
++    const none: [max_batch]u32 = @splat(0);
++    const at0: [max_batch]u64 = @splat(0);
++    for (2..@min(max_batch, self.m.slots) + 1) |n| try runBlock(self, same[0..n], none[0..n], at0[0..n]);
++    try self.s.synchronize();
+     try l.ring.fill8(0, self.s.handle);
+     self.step_ms = block_ms / @as(f64, @floatFromInt(draft_depth));
+ 
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index a587539e33..0cd748aeca 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -92,9 +92,19 @@ const Pass = struct {
+             .gqa = true, // prompt rows on tf_wattn_gqa_128(_gate)
+         };
+         if (p.prompt) {
+-            const off = p.chains[0].slot * ring * m.w.kv_width * 2;
+-            if (gate) |g| return p.k.win.promptGqaGate(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
+-            return p.k.win.prompt(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, x.att, p.chains[0].p0, p.rows, w);
++            const qb = m.w.q_width * 2;
++            var row: usize = 0;
++            for (p.chains) |ch| {
++                const off = ch.slot * ring * m.w.kv_width * 2;
++                const kc = m.ringOf(idx, false) + off;
++                const vc = m.ringOf(idx, true) + off;
++                const n = ch.tokens.len;
++                if (gate) |g| {
++                    try p.k.win.promptGqaGate(p.s, x.q + row * qb, kc, vc, g + row * gate_ld * 2, gate_ld, x.y + row * qb, ch.p0, n, w);
++                } else try p.k.win.prompt(p.s, x.q + row * qb, kc, vc, x.att + row * qb, ch.p0, n, w);
++                row += n;
++            }
++            return;
+         }
+         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
+     }
+@@ -127,9 +137,13 @@ const Pass = struct {
+             const qa = x.q + row0 * qw * 2;
+             const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
+             if (p.prompt) {
+-                if (gate) |g| {
+-                    try p.k.promptGate(p.s, qa, kc, vc, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
+-                } else try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
++                for (group, sg.row0[0..group.len]) |ch, first| {
++                    const r: usize = @intCast(first);
++                    const n = ch.tokens.len;
++                    if (gate) |g| {
++                        try p.k.promptGate(p.s, qa + r * qw * 2, kc, vc, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pe);
++                    } else try p.k.prompt(p.s, qa + r * qw * 2, kc, vc, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pe);
++                }
+             } else {
+                 if (rows > mdl.attn_po_rows) return error.BadWindow;
+                 const xa = x.xs + row0 * (qw / 64) * 4;
+@@ -178,9 +192,13 @@ const Pass = struct {
+             try p.k.kv8.qkKv(p.s, s_grp, m.w.qk_norms, sg, qa, rows, m.w.q_heads, m.w.kv_heads, m.w.config.rms_norm_eps, !p.prompt);
+             const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
+             if (p.prompt) {
+-                if (gate) |g| {
+-                    try p.k.kv8.promptGate(p.s, qa, pl.kc, pl.vc, pl.ks, pl.vs, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
+-                } else try p.k.kv8.prompt(p.s, qa, pl.kc, pl.vc, pl.ks, pl.vs, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
++                for (group, sg.row0[0..group.len]) |ch, first| {
++                    const r: usize = @intCast(first);
++                    const n = ch.tokens.len;
++                    if (gate) |g| {
++                        try p.k.kv8.promptGate(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
++                    } else try p.k.kv8.prompt(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
++                }
+             } else {
+                 if (rows > mdl.attn_po_rows) return error.BadWindow;
+                 try p.k.kv8.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
+@@ -273,7 +291,7 @@ fn scatterTaps(m: *const Model, s: Stream, ch: Chain) !void {
+     }
+ }
+ 
+-/// Forward prompt chunk or decode window chains; writes bf16 logits for rows [head0, head0 + heads) into m.s.logits.
++/// Prompts or decode chains; bf16 logits of rows [head0, head0 + heads), or of each of several prompts' last row.
+ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
+     var rows: usize = 0;
+     for (chains) |ch| {
+@@ -283,7 +301,7 @@ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Cha
+         for (ch.tokens) |t| if (t >= c.vocab) return error.InvalidMuseGlimmerToken;
+         rows += ch.tokens.len;
+     }
+-    if (rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.BadWindow;
++    if (rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1 and (head0 != 0 or heads != chains.len))) return error.BadWindow;
+     if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.BadWindow;
+ 
+     try uploadMeta(m, s, chains, rows);
+@@ -336,7 +354,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+     }
+     try k.norms.rms(s, x.r, .bf16, null, x.h, .bf16, rows, c.hidden, cfg.rms_norm_eps);
+     // 1b. A prompt chunk's image rows replace their placeholders' embeddings (the tower ends in the same norm)
+-    if (prompt) if (chains[0].images) |im| try vision.spliceRows(m.d, s, im.rows, x.h, c.hidden, im.copies);
++    if (prompt and chains.len == 1) if (chains[0].images) |im| try vision.spliceRows(m.d, s, im.rows, x.h, c.hidden, im.copies);
+ 
+     const qw = w.q_width;
+     const kvw = w.kv_width;
+@@ -500,7 +518,16 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+     }
+ 
+     if (heads == 0) return;
+-    const hx = x.x + head0 * c.hidden * 2;
++    var hx = x.x + head0 * c.hidden * 2;
++    if (prompt and chains.len > 1) {
++        const row_b: usize = c.hidden * 2;
++        var end: usize = 0;
++        for (chains, 0..) |ch, j| {
++            end += ch.tokens.len;
++            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(x.r + j * row_b, x.x + (end - 1) * row_b, row_b, s.handle), "cuMemcpyDtoDAsync");
++        }
++        hx = x.r;
++    }
+     try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
+     try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
+ }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/prompts.zig b/zig/src/families/muse_glimmer/cuda_q/prompts.zig
+new file mode 100644
+index 0000000000..3cb67491f9
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/cuda_q/prompts.zig
+@@ -0,0 +1,61 @@
++//! Several short prompts in one pass: each stream is left as its own prompt pass leaves it.
++const lanes = @import("lanes");
++const c = @import("config.zig");
++const mdl = @import("model.zig");
++const be = @import("backend.zig");
++
++const Backend = be.Backend;
++const Stream = lanes.Stream;
++
++/// Streams a call takes, and the most tokens a prompt may have while others fill or decode.
++pub const many_streams: u32 = 16;
++pub const many_rows: u32 = 512;
++
++/// Fresh text prompts whole, packed into passes of up to prompt_rows rows; false for any other prompt.
++pub fn prefillMany(ptr: *anyopaque, ss: []const *Stream) anyerror!bool {
++    const x = Backend.self(ptr);
++    if (ss.len == 0 or ss.len > many_streams) return false;
++    for (ss) |s| {
++        const n = s.prompt().len;
++        if (n == 0 or n > be.prompt_rows or s.images.len != 0 or s.reuse.saved != null or x.lanes.contains(s)) return false;
++    }
++    errdefer for (ss) |s| {
++        x.dropLane(s);
++        s.fill_at.store(0, .monotonic);
++    };
++    for (ss) |s| _ = try x.opening(s);
++    var at: usize = 0;
++    while (at < ss.len) {
++        var rows: usize = 0;
++        var n: usize = 0;
++        while (at + n < ss.len and rows + ss[at + n].prompt().len <= be.prompt_rows) : (n += 1) rows += ss[at + n].prompt().len;
++        try pass(x, ss[at..][0..n]);
++        at += n;
++    }
++    return true;
++}
++
++fn pass(x: *Backend, ss: []const *Stream) !void {
++    var chains: [many_streams]mdl.Chain = undefined;
++    for (ss, chains[0..ss.len]) |s, *ch| {
++        if (s.isCancelled()) return error.Cancelled;
++        ch.* = .{ .slot = x.lanes.getPtr(s).?.slot, .p0 = 0, .tokens = s.prompt() };
++    }
++    const head0 = if (ss.len == 1) chains[0].tokens.len - 1 else 0;
++    try mdl.forward(x.m, x.k, x.s, chains[0..ss.len], true, head0, ss.len);
++    const row_bytes = c.vocab * 2;
++    for (ss, 0..) |s, j| {
++        const l = x.lanes.getPtr(s).?;
++        const n: u32 = @intCast(s.prompt().len);
++        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits + j * row_bytes, row_bytes, x.s.handle), "cuMemcpyDtoDAsync");
++        l.hi = n;
++        l.len = n;
++        // The rows below a mark are all still in the rings, so its state is the one a pass cut there leaves.
++        if (s.reuse.hook) |hk| for (s.reuse.marks) |mk| if (mk > 0 and mk <= n) {
++            l.fill = mk;
++            hk.at(hk.ptr, s, mk);
++        };
++        l.fill = null;
++        s.fill_at.store(n, .monotonic);
++    }
++}

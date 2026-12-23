@@ -1,0 +1,187 @@
+From 66065fd060d7256785aed12338f60434831d398c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:48:38 +0700
+Subject: [PATCH 116/146] muse_glimmer hip: kept prompt states in pinned host
+ memory, so the disk tier takes states past the device and the pages take its
+ bytes
+
+---
+ zig/src/families/muse_glimmer/hip/disk.zig   |  3 +-
+ zig/src/families/muse_glimmer/hip/engine.zig | 17 +++++------
+ zig/src/families/muse_glimmer/hip/lanes.zig  |  6 +++-
+ zig/src/families/muse_glimmer/hip/native.zig |  2 +-
+ zig/src/families/muse_glimmer/hip/snap.zig   | 32 +++++++++++++-------
+ 5 files changed, 36 insertions(+), 24 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/disk.zig b/zig/src/families/muse_glimmer/hip/disk.zig
+index c94bbe115e..97467fbfa9 100644
+--- a/zig/src/families/muse_glimmer/hip/disk.zig
++++ b/zig/src/families/muse_glimmer/hip/disk.zig
+@@ -51,7 +51,8 @@ pub fn copy(stream: hip.Stream, st: *snap.Saved, ranges: []const Range, host: []
+             len -= n;
+         }
+         if (len == 0) continue;
+-        if (out) try st.buf.download(off - words, host[o..][0..len]) else try st.buf.upload(off - words, host[o..][0..len]);
++        const kept = st.buf.bytes[off - words ..][0..len];
++        if (out) @memcpy(host[o..][0..len], kept) else @memcpy(kept, host[o..][0..len]);
+         o += len;
+     }
+     if (!out and w.at != st.at) return error.KeptWordsDiffer;
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index 396d7589db..6dac0d9833 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -139,17 +139,14 @@ pub const Engine = struct {
+         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
+         try e.ctx.makeCurrent();
+         const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
+-        const asked = try cacheAsked(o.cache_gib);
+-        if (asked) |b| if (b >= free) return error.MuseGlimmerPromptCacheDoesNotFit;
+-        const room = free - (asked orelse 0);
++        // kept prompt states live in pinned host memory (snap.zig): the device gives them nothing
++        const room = free;
+         const chunk = plan.pickChunk(room, o.window, o.streams, o.chunk, o.narrow, o.stream_spare);
+         const fit = plan.fitStreams(room, o.window, o.streams, chunk, o.stream_spare);
+         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
+         const left = room - plan.fixedBytes(o.window, fit, chunk, o.stream_spare);
+-        const least = plan.minPages(chunk) * kv.fullPageBytes();
+-        const cache = asked orelse @min(default_cache, left - least);
+-        // an asked cache has already left `room`; the default one comes out of what the streams leave
+-        const pages = @min((left - if (asked == null) cache else 0) / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
++        const cache = try cacheAsked(o.cache_gib) orelse default_cache;
++        const pages = @min(left / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
+         e.chunk = chunk;
+         e.window = o.window;
+         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
+@@ -168,7 +165,7 @@ pub const Engine = struct {
+         const free = (try e.ctx.memInfo()).free;
+         const fit = e.kv.plan.streams;
+         const most = @min(fit * kv.pagesFor(e.window), plan.max_pages);
+-        const extra = (free -| reserve -| floor -| keep -| e.cache_bytes) / kv.fullPageBytes();
++        const extra = (free -| reserve -| floor -| keep) / kv.fullPageBytes();
+         const pages = @min(e.kv.plan.pages + extra, most);
+         if (pages <= e.kv.plan.pages) return 0;
+         const had = e.kv.plan.pages;
+@@ -430,8 +427,8 @@ pub const Engine = struct {
+     }
+ };
+ 
+-/// The prompt cache when --prompt-cache-gib is not given: at most this much of what the streams leave.
+-const default_cache: usize = 1 << 30;
++/// The prompt cache's pinned host bytes when --prompt-cache-gib is not given: a 450K-position state and short ones.
++const default_cache: usize = 8 << 30;
+ 
+ /// The bytes --prompt-cache-gib asks for (null: not given).
+ pub fn cacheAsked(gib: ?f64) !?usize {
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index 3a7ba86afc..1dc6643fc1 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -282,7 +282,11 @@ pub const Hip = struct {
+     }
+ 
+     fn snapDrop(ptr: *anyopaque, saved: pc.Saved) void {
+-        snap.drop(of(ptr).gpa, @ptrCast(@alignCast(saved)));
++        const h = of(ptr);
++        // a save or restore of it may still be on the stream
++        glue.bind(&h.e.ctx);
++        h.e.stream.synchronize() catch {};
++        snap.drop(h.gpa, @ptrCast(@alignCast(saved)));
+     }
+ 
+     const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop, .rows = &image };
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 50fc87fc6f..ecd7517f1c 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -117,7 +117,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+         h.tower = t;
+     }
+     const plan = e.kv.plan;
+-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}; KV pool {d} pages of 64 positions ({d} positions, {d:.2} GiB) shared by every stream, sliding rings {d:.2} GiB each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}{s}", .{
++    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}; KV pool {d} pages of 64 positions ({d} positions, {d:.2} GiB) shared by every stream, sliding rings {d:.2} GiB each; prompt chunks of {d} rows; prompt cache {d:.2} GiB of pinned host memory{s}{s}", .{
+         hip.kernels.arch,
+         dev.index,
+         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
+diff --git a/zig/src/families/muse_glimmer/hip/snap.zig b/zig/src/families/muse_glimmer/hip/snap.zig
+index 3bf752ac9e..14742bc870 100644
+--- a/zig/src/families/muse_glimmer/hip/snap.zig
++++ b/zig/src/families/muse_glimmer/hip/snap.zig
+@@ -1,4 +1,4 @@
+-//! Muse Glimmer prompt-cache states on HIP: the whole pages a cut at `at` reads, copied out of and into a stream.
++//! Muse Glimmer prompt-cache states on HIP: the whole pages a cut at `at` reads, kept in pinned host memory.
+ const std = @import("std");
+ const hip = @import("hip");
+ const c = @import("muse_glimmer_config");
+@@ -52,10 +52,10 @@ pub fn runs(kind: kv.Kind, row: []const u32, at: usize, out: []Run) ![]Run {
+ /// Most runs any span can split into: one a page.
+ pub const most_runs = @max(attn.ringPages(c.sliding_window, attn.page), 1) + 1;
+ 
+-/// A kept state: the pages of every layer at `at`, each layer's four planes of `span(kind, at).n` pages in turn.
++/// A kept state in pinned host memory (none of the device's): every layer's pages at `at`, plane by plane.
+ pub const Saved = struct {
+     at: u32,
+-    buf: hip.DeviceBuffer,
++    buf: hip.HostBuffer,
+ };
+ 
+ /// Where a copy goes: out of the pools into a state (`save`), or back (`restore`).
+@@ -101,26 +101,29 @@ fn runAt(kind: kv.Kind, row: []const u32, s: Span, i: usize) Run {
+     return .{ .index = i, .page = page, .count = n };
+ }
+ 
+-const Device = struct { buf: hip.DeviceBuffer, way: Way, stream: hip.Stream, pools: *const kv.Kv };
++const Host = struct { buf: hip.HostBuffer, way: Way, stream: hip.Stream, pools: *const kv.Kv };
+ 
+-fn copyOne(d: Device, cp: Copy) anyerror!void {
++fn copyOne(d: Host, cp: Copy) anyerror!void {
++    if (cp.off + cp.len > d.buf.bytes.len) return error.PastSaved;
++    const dev: hip.abi.DevicePtr = @ptrFromInt(d.pools.pools[cp.layer].base() + cp.pool);
++    const host = d.buf.bytes[cp.off..].ptr;
+     switch (d.way) {
+-        .save => try d.buf.copyFromAsync(cp.off, d.pools.pools[cp.layer].base() + cp.pool, cp.len, d.stream),
+-        .restore => try d.pools.pools[cp.layer].copyFromAsync(cp.pool, d.buf.base() + cp.off, cp.len, d.stream),
++        .save => try hip.runtime.check(d.buf.r.api.hipMemcpyDtoHAsync(host, dev, cp.len, d.stream.handle)),
++        .restore => try hip.runtime.check(d.buf.r.api.hipMemcpyHtoDAsync(dev, host, cp.len, d.stream.handle)),
+     }
+ }
+ 
+-/// A new state holding slot `slot`'s pages at `at`, copied on `stream` (in order before the slot's next chunk).
++/// Slot `slot`'s pages at `at`, copied on `stream`; its host bytes are whole once that stream passes the copies.
+ pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k: *const kv.Kv, slot: usize, at: u32) !*Saved {
+     const saved = try blank(gpa, r, at);
+     errdefer drop(gpa, saved);
+-    try each(k, slot, at, Device{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
++    try each(k, slot, at, Host{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
+     return saved;
+ }
+ 
+ /// An empty state at `at`, for the disk tier to fill before it restores.
+ pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32) !*Saved {
+-    var buf = try hip.DeviceBuffer.alloc(r, @max(bytes(at), 256));
++    var buf = try hip.HostBuffer.alloc(r, @max(bytes(at), 256));
+     errdefer buf.free();
+     const saved = try gpa.create(Saved);
+     saved.* = .{ .at = at, .buf = buf };
+@@ -129,9 +132,10 @@ pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32) !*Saved {
+ 
+ /// The state's pages into slot `slot` on `stream`: each page to the slot's page of the same position.
+ pub fn restore(stream: hip.Stream, k: *const kv.Kv, slot: usize, saved: *const Saved) !void {
+-    try each(k, slot, saved.at, Device{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
++    try each(k, slot, saved.at, Host{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
+ }
+ 
++/// The state freed; copies into or out of it on any stream have finished.
+ pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
+     saved.buf.free();
+     gpa.destroy(saved);
+@@ -221,3 +225,9 @@ test "muse_glimmer hip snap: a wrapped ring splits into two runs" {
+     try testing.expectEqual(Run{ .index = 0, .page = 17, .count = 30 }, got[0]);
+     try testing.expectEqual(Run{ .index = 30, .page = 10, .count = 3 }, got[1]);
+ }
++
++test "muse_glimmer hip snap: host copies compile for the device" {
++    _ = &save;
++    _ = &restore;
++    _ = &blank;
++}

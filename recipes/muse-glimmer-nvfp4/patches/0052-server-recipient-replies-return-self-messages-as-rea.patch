@@ -1,0 +1,100 @@
+From b422022467bbeba364176dc297a2869b12338b36 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 17:52:10 +0700
+Subject: [PATCH 052/146] server: recipient replies return self messages as
+ reasoning with thinking off
+
+With thinking off the Muse template only lowers its effort; the model still
+writes a to=self plan, which usage counted as reasoning_tokens but neither
+content nor reasoning_content carried. A thinking-off reply with a small
+max_tokens came back empty with every token spent. The plan now returns as
+reasoning_content, whole and streamed alike.
+---
+ zig/src/server/chat.zig                 |  2 +-
+ zig/src/server/recipient_reply.zig      | 12 +++++-------
+ zig/src/server/recipient_reply_test.zig |  4 ++--
+ 3 files changed, 8 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index f95d04e5c6..ec17412957 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -525,7 +525,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .loop_guard = @import("tool_loop_guard.zig").threshold(input.fields) != 0, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+     defer if (gen.incremental) |*s| s.deinit();
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+-    if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
++    if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools);
+     if (@import("stream_tool_bridge.zig").eligible(&gen)) gen.incremental = try @import("stream_tool_bridge.zig").Stream.init(&gen);
+     var stop_hook: StopHook = .{ .srv = srv, .stops = .{ .strings = stops_opt.strings } };
+     if (gen.incremental != null) {
+diff --git a/zig/src/server/recipient_reply.zig b/zig/src/server/recipient_reply.zig
+index 4e37d3c078..bcc5897541 100644
+--- a/zig/src/server/recipient_reply.zig
++++ b/zig/src/server/recipient_reply.zig
+@@ -153,13 +153,11 @@ fn grow(a: Allocator, out: *std.ArrayList(u8), o: *Open, text: []const u8) Alloc
+     try keep(a, out, piece);
+ }
+ 
+-/// How one chat's reply reads: the message its prompt left open, the request's tools and thinking switch.
++/// How one chat's reply reads: its prompt's open message and tools; `self` messages are reasoning, thinking on or off.
+ pub const Reading = struct {
+     /// The prompt after its last `<|start|>` when no end follows it (`assistant`, or `assistant to=self<|message|>`).
+     lead: []const u8 = "",
+     tools: []const Value = &.{},
+-    /// Thinking on: `self` messages are the reasoning; off, they stay out of the reply.
+-    reasoning: bool = true,
+     /// What a streamed reply's text gave so far: each call reads only the bytes after the last (the reply grows).
+     st: State = .{},
+ 
+@@ -176,8 +174,8 @@ pub const Reading = struct {
+         tail_n: usize = 0,
+     };
+ 
+-    pub fn of(a: Allocator, text: anytype, prompt: []const u32, tools: []const Value, thinking: bool) Allocator.Error!Reading {
+-        var r: Reading = .{ .tools = tools, .reasoning = thinking };
++    pub fn of(a: Allocator, text: anytype, prompt: []const u32, tools: []const Value) Allocator.Error!Reading {
++        var r: Reading = .{ .tools = tools };
+         const id = text.tokenId(start) orelse return r;
+         const at = std.mem.lastIndexOfScalar(u32, prompt, id) orelse return r;
+         const lead = try text.decode(a, prompt[at + 1 ..]);
+@@ -186,7 +184,7 @@ pub const Reading = struct {
+         return r;
+     }
+ 
+-    /// The reply tokens of its `self` messages, header to closer, whether thinking shows them or not.
++    /// The reply tokens of its `self` messages, header to closer.
+     pub fn reasoningTokens(r: *const Reading, a: Allocator, text: anytype, ids: []const u32) !usize {
+         const start_id = text.tokenId(start) orelse return 0;
+         const message_id = text.tokenId(message) orelse return 0;
+@@ -243,7 +241,7 @@ pub const Reading = struct {
+     /// An open message's text into the split: reasoning and answer as they grow, a call once closed or at the end.
+     fn body(r: *Reading, a: Allocator, o: *Open, text: []const u8, done: bool, as: End) Allocator.Error!void {
+         switch (o.kind) {
+-            .reasoning => if (r.reasoning) try grow(a, &r.st.reasoning, o, text),
++            .reasoning => try grow(a, &r.st.reasoning, o, text),
+             .answer => try grow(a, &r.st.answer, o, text),
+             .call => if (done and !o.begun) try grow(a, &r.st.answer, o, (try calls(a, text, o.recipient, r.tools, as)) orelse text),
+         }
+diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
+index d20ae597f8..11b06620ca 100644
+--- a/zig/src/server/recipient_reply_test.zig
++++ b/zig/src/server/recipient_reply_test.zig
+@@ -368,7 +368,7 @@ test "recipient replies: a call to no offered tool stays as the model wrote it,
+     }
+ }
+ 
+-test "recipient replies: thinking off keeps self messages out of the reply and the template at its lowest effort" {
++test "recipient replies: thinking off returns self messages as reasoning and keeps the template at its lowest effort" {
+     for ([_][]const u8{ no_thinking, ",\"reasoning_effort\":\"none\"" }) |off| {
+         const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, off, "}" });
+         defer std.testing.allocator.free(body);
+@@ -381,7 +381,7 @@ test "recipient replies: thinking off keeps self messages out of the reply and t
+             defer streamed.deinit();
+             for ([_]*const Shown{ &whole, &streamed }) |s| {
+                 try std.testing.expectEqualStrings("Blue sky.", s.content.items);
+-                try std.testing.expectEqualStrings("", s.reasoning.items);
++                try std.testing.expectEqualStrings("The sky question is simple.", s.reasoning.items);
+                 try std.testing.expectEqualStrings("low", s.effort[0..s.effort_len]);
+             }
+         }

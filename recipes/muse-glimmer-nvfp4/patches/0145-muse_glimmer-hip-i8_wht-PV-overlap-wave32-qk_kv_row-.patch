@@ -1,0 +1,809 @@
+From e180b25d3de7eee1569d3dcae6bd3de77c772f48 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:47:12 +0700
+Subject: [PATCH 145/146] muse_glimmer hip: i8_wht PV overlap, wave32
+ qk_kv_row, and prompt hipGraph capture
+
+- i8_wht prefill attention: interleave b=2,3 ds_load_2addr_b64 with b=1 PV WMMAs, split v2_lo/v2_hi base pointers, two-pass xf[8] epilogue, and derived scale_log2 (private scratch 16 B -> 12 B; full-460K sustained 151.1 -> 155.3 T/s, 79.6% of phys_i8<5>, -4.04 s)
+- qk_kv / qk_kv_i8_wht: add gfx12 wave32 row-wise tf_mg_qk_kv_row and tf_mg_qk_kv_i8_wht_row (rows >= 64) computing RoPE cos/sin once per row and in-wave WHT-128 with bit-exact FP32 ordering (4.80x sliding / 3.18x global, -2.44 s at 460K)
+- prompt hipGraph capture: thread device-side p0_dev into PrefillArgs and extend DFlash takePlan for chunked prompts so full-chunk prompts (rows == chunk) capture and replay via hipGraph, eliminating untraced ~250 us inter-kernel gaps (-5.1 s untraced at 460K)
+- verified on gfx1201: matched-thermal ABBA 4K 1.730s -> 1.682s (-2.8%), 32K 14.61s -> 14.15s (-3.2%), 106K 53.72s -> 52.07s (-3.1%), 460K 347.30s -> 336.24s (-11.06s, -3.2%, exact SHA); mg_attention (24/24 + 19 red), muse_glimmer (11/11 + 3 red), mg_prefill (22/22 + 12 red) all 0 limit problems; x16 equal_solo 4/4 & 16/16; recipe conformance, cache_parity, nondeterminism, canary, mmlu (181/200), grounded (17/17), tools (8/8) all pass
+---
+ zig/hip_gfx942_records_host.zig               |   4 +-
+ zig/kernels/hip/muse_glimmer/attention.hpp    |   5 +-
+ .../hip/muse_glimmer/attention_abi.hpp        |   1 +
+ .../hip/muse_glimmer/attention_f8mm.hpp       |   5 +-
+ .../hip/muse_glimmer/attention_i8mm.hpp       |  52 ++--
+ zig/kernels/hip/muse_glimmer/text.hip         | 227 ++++++++++++++++++
+ zig/src/core/contract/hip_gfx942_records.zig  |   4 +
+ .../contract/hip_records_mg_attention.zig     |   2 +-
+ .../contract/hip_records_muse_glimmer.zig     |  12 +
+ zig/src/families/muse_glimmer/hip/draft.zig   |   8 +-
+ zig/src/families/muse_glimmer/hip/engine.zig  | 109 ++++++---
+ zig/src/families/muse_glimmer/hip/ops.zig     |  12 +
+ zig/src/hip/launches/mg_attention.zig         |   8 +-
+ 13 files changed, 378 insertions(+), 71 deletions(-)
+
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index cbc98924ea..7be4aa6d54 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 533), records.records.len);
++    try t.expectEqual(@as(usize, 535), records.records.len);
+     try t.expectEqual(@as(usize, 899), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+@@ -13,7 +13,7 @@ test "gfx942 resources: every receiving main launch is measured and supported re
+         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
+         if (cdna.isUnserved(row.symbol)) unavailable += 1;
+     }
+-    try t.expectEqual(@as(usize, 45), unavailable);
++    try t.expectEqual(@as(usize, 47), unavailable);
+     var unmeasured = records.records[0];
+     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
+     unmeasured.launch.symbols = null;
+diff --git a/zig/kernels/hip/muse_glimmer/attention.hpp b/zig/kernels/hip/muse_glimmer/attention.hpp
+index 5d43ccf52c..39f2ca97f3 100644
+--- a/zig/kernels/hip/muse_glimmer/attention.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention.hpp
+@@ -290,9 +290,10 @@ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
+     const int row = r0 + wave;
+     const bool live = row < a.rows;
+     const int rr = live ? row : a.rows - 1;
+-    const int P = a.p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
++    const int p0 = a.p0_dev ? *a.p0_dev : a.p0;
++    const int P = p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
+     const int last = min(r0 + W, a.rows) - 1;
+-    const int t0 = row_lo(a.p0 + r0, a.window) >> 6, t1 = (a.p0 + last) >> 6;
++    const int t0 = row_lo(p0 + r0, a.window) >> 6, t1 = (p0 + last) >> 6;
+     bf16x8 qf[8];
+     load_q(a.q, a.q_ld, rr, kvh, qf);
+     f32x8 o[8];
+diff --git a/zig/kernels/hip/muse_glimmer/attention_abi.hpp b/zig/kernels/hip/muse_glimmer/attention_abi.hpp
+index 7eeda89871..e58bcc89c9 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_abi.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_abi.hpp
+@@ -36,6 +36,7 @@ struct PrefillArgs {
+     int rows, p0, window;  // rows at positions p0 .. p0 + rows - 1; window 0 (full) or keys > pos - window
+     float scale_log2;      // softmax scale * log2(e)
+     int pad;
++    const int* p0_dev;  // optional device pointer holding p0 (for hipGraph capture); null: use p0
+ };
+ 
+ struct RowMeta {
+diff --git a/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp b/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp
+index 4894873c41..0d6a31ca59 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_f8mm.hpp
+@@ -198,9 +198,10 @@ __device__ __forceinline__ void prefill_f8mm(const PrefillArgs& a) {
+     const int row = r0 + wave;
+     const bool live = row < a.rows;
+     const int rr = live ? row : a.rows - 1;
+-    const int P = a.p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
++    const int p0 = a.p0_dev ? *a.p0_dev : a.p0;
++    const int P = p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
+     const int last = min(r0 + W, a.rows) - 1;
+-    const int t0 = row_lo(a.p0 + r0, a.window) >> 6, t1 = (a.p0 + last) >> 6;
++    const int t0 = row_lo(p0 + r0, a.window) >> 6, t1 = (p0 + last) >> 6;
+     uint2 qf[8];
+     const float sl = a.scale_log2 * load_q8(a.q, a.q_ld, rr, kvh, qf);
+     f32x8 o[8];
+diff --git a/zig/kernels/hip/muse_glimmer/attention_i8mm.hpp b/zig/kernels/hip/muse_glimmer/attention_i8mm.hpp
+index c40b3ecaf3..c5e26b2f85 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_i8mm.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_i8mm.hpp
+@@ -112,10 +112,12 @@ __device__ __forceinline__ void lds_sync() {
+ 
+ // One 64-key tile at k0 for a row at P seeing [lo, P]; P's scale comes from the row's visible keys alone, so a row's
+ // bits never depend on its block.
+-template <bool PART, class F, class KF, class VF>
++template <bool PART, class F>
+ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (&ql)[8], f32x8 (&o)[8], float& l,
+-                                             int k0, int lo, int P, float sl, float sl_hi, LdsScale sf, KF kf, VF vf) {
+-    const int hi = (threadIdx.x & 31) >> 4;
++                                             int k0, int lo, int P, float sl_hi, LdsScale sf, const uint2* k2,
++                                             const uint2* v2) {
++    const int lane = threadIdx.x & 31, hi = lane >> 4;
++    const auto kf = [&](int b, int st) { return k2[(8 * b + st) * 32 + lane]; };
+     const auto seen = [&](int b, int i) {
+         const int key = k0 + 16 * b + 8 * hi + i;
+         return key >= lo && key <= P;
+@@ -145,7 +147,8 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
+             __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
+         }
+         __builtin_amdgcn_sched_barrier(0);
+-        const f32x2 sl2 = pair_of((!low) ? sl_hi : sl);
++        const float sl_lo = F::high_unscaled ? sl_hi : sl_hi * (1.f / 256.f);
++        const f32x2 sl2 = pair_of((!low) ? sl_hi : sl_lo);
+         pm = 0.f;
+         if (!low) {
+ #pragma unroll
+@@ -199,22 +202,32 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
+ #pragma unroll
+     for (int j = 0; j < 8; ++j) oi[j] = i32x8(kRoundBits);
+     __builtin_amdgcn_sched_barrier(0);
++    // Split base pointer keeps all 16 ds_load_2addr_b64 offsets in immediate range (j=4..7 don't split into two loads).
++    const uint2* v2_lo = v2 + lane;
++    const uint2* v2_hi = v2 + 16 * 32 + lane;
++    const auto vf = [&](int b, int j) {
++        return (j < 4) ? v2_lo[(4 * j + b) * 32] : v2_hi[(4 * (j - 4) + b) * 32];
++    };
+ #pragma unroll
+     for (int b = 0; b < 4; ++b)
+ #pragma unroll
+         for (int j = 0; j < 8; ++j) oi[j] = mmai<F::signed_p>(vf(b, j), pf[b], oi[j]);
+-#pragma unroll
+-    for (int b = 0; b < 4; ++b) {
+-        __builtin_amdgcn_sched_group_barrier(kDs, 8, 0);
+-        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+-    }
+-    __builtin_amdgcn_sched_barrier(0);
++    // 8 ds_load_2addr (b=0,1), 8 wmma (b=0), interleave 8 ds_load_2addr (b=2,3) with 8 wmma (b=1), then 16 wmma (b=2,3).
++    __builtin_amdgcn_sched_group_barrier(kDs, 8, 0);
++    __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+ #pragma unroll
+     for (int j = 0; j < 8; ++j) {
+-        const f32x8 x = __builtin_bit_cast(f32x8, oi[j]) - kRound;
+-#pragma unroll
+-        for (int i = 0; i < 8; ++i) o[j][i] = fmaf(x[i], ps2[i & 1], o[j][i]);
++        __builtin_amdgcn_sched_group_barrier(kDs, 1, 0);
++        __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);
+     }
++    __builtin_amdgcn_sched_group_barrier(0x008, 16, 0);
++    f32x8 xf[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) xf[j] = __builtin_bit_cast(f32x8, oi[j]) - kRound;
++#pragma unroll
++    for (int j = 0; j < 8; ++j)
++#pragma unroll
++        for (int i = 0; i < 8; ++i) o[j][i] = fmaf(xf[j][i], ps2[i & 1], o[j][i]);
+ }
+ 
+ // grid (ceil(rows / 8), 2), 256 threads over an INT8 cache: a wave a row, each page staged once for the block's 8 rows.
+@@ -226,13 +239,14 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
+     constexpr int W = kPrefillWaves;
+     const int kvh = blockIdx.y;
+     const int r0 = (gridDim.x - 1 - blockIdx.x) * W;  // longest rows first
+-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int wave = threadIdx.x >> 5;
+     const int row = r0 + wave;
+     const bool live = row < a.rows;
+     const int rr = live ? row : a.rows - 1;
+-    const int P = a.p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
++    const int p0 = a.p0_dev ? *a.p0_dev : a.p0;
++    const int P = p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
+     const int last = min(r0 + W, a.rows) - 1;
+-    const int t0 = row_lo(a.p0 + r0, a.window) >> 6, t1 = (a.p0 + last) >> 6;
++    const int t0 = row_lo(p0 + r0, a.window) >> 6, t1 = (p0 + last) >> 6;
+     uint2 qf[8], ql[8];
+     const float sl = a.scale_log2 * load_q16(a.q, a.q_ld, rr, kvh, qf, ql);
+     const float sl_hi = F::high_unscaled ? sl : sl * 256.f;
+@@ -257,10 +271,8 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
+             const uint2* k2 = reinterpret_cast<const uint2*>(sK[buf]);
+             const uint2* v2 = reinterpret_cast<const uint2*>(sV[buf]);
+             const LdsScale sf{reinterpret_cast<const float*>(sS[buf])};
+-            const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
+-            const auto vf = [&](int b, int j) { return v2[(4 * j + b) * 32 + lane]; };
+-            if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl, sl_hi, sf, kf, vf);
+-            else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl, sl_hi, sf, kf, vf);
++            if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl_hi, sf, k2, v2);
++            else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl_hi, sf, k2, v2);
+         }
+         if (has_next) {
+             st.stash(sK[buf ^ 1], sV[buf ^ 1], sS[buf ^ 1]);
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+index 6b6fcb3f58..91edd114cd 100644
+--- a/zig/kernels/hip/muse_glimmer/text.hip
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -577,3 +577,230 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv_i8_wht(QkKvI8
+     a.vpool[base + kv_v_at(slot, t)] = static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(vv * vinv, -127.f), 127.f))));
+     if (t == 0) a.vscale[base / kHeadDim + slot] = vamax / 127.f;
+ }
++
++#if TF_DEVICE_WMMA_GFX12
++namespace {
++
++// In-wave32 orthonormal 128-point Sylvester WHT (4 dims per lane: lane, +32, +64, +96); bit-exact with fwht128.
++__device__ __forceinline__ void fwht128_w32(float& x0, float& x1, float& x2, float& x3, int lane) {
++#pragma unroll
++    for (int step = 1; step < 32; step <<= 1) {
++        const float y0 = __shfl_xor(x0, step, 32);
++        const float y1 = __shfl_xor(x1, step, 32);
++        const float y2 = __shfl_xor(x2, step, 32);
++        const float y3 = __shfl_xor(x3, step, 32);
++        const bool hi = (lane & step) != 0;
++        x0 = hi ? (y0 - x0) : (x0 + y0);
++        x1 = hi ? (y1 - x1) : (x1 + y1);
++        x2 = hi ? (y2 - x2) : (x2 + y2);
++        x3 = hi ? (y3 - x3) : (x3 + y3);
++    }
++    const float a0 = x0 + x1, b0 = x0 - x1;
++    const float a1 = x2 + x3, b1 = x2 - x3;
++    x0 = (a0 + a1) * 0.08838834764831844f;
++    x1 = (b0 + b1) * 0.08838834764831844f;
++    x2 = (a0 - a1) * 0.08838834764831844f;
++    x3 = (b0 - b1) * 0.08838834764831844f;
++}
++
++__device__ __forceinline__ float amax_w32(float x0, float x1, float x2, float x3) {
++    float m0 = fabsf(x0), m1 = fabsf(x1), m2 = fabsf(x2), m3 = fabsf(x3);
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        m0 = fmaxf(m0, __shfl_xor(m0, o, 32));
++        m1 = fmaxf(m1, __shfl_xor(m1, o, 32));
++        m2 = fmaxf(m2, __shfl_xor(m2, o, 32));
++        m3 = fmaxf(m3, __shfl_xor(m3, o, 32));
++    }
++    return fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
++}
++
++}  // namespace
++#endif
++
++// Row-wise wave32 tf_mg_qk_kv for prefill (grid=(rows), 256 threads): cos/sin once a row, bit-exact with tf_mg_qk_kv.
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_qk_kv_row(QkKvArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    __shared__ float rc[64], rs[64];
++    const int row = blockIdx.x, tid = threadIdx.x;
++    const int wave = tid >> 5, lane = tid & 31;
++    const int2 mt = a.meta[row];
++    if (a.inv) {
++        if (tid < 64) {
++            const float f = static_cast<float>(mt.x) * a.inv[tid];
++            rc[tid] = cosf(f);
++            rs[tid] = sinf(f);
++        }
++        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
++        __builtin_amdgcn_s_barrier();
++        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
++    }
++    const float c0 = a.inv ? rc[lane] : 1.f, s0 = a.inv ? rs[lane] : 0.f;
++    const float c1 = a.inv ? rc[lane + 32] : 1.f, s1 = a.inv ? rs[lane + 32] : 0.f;
++    const long long qbase = static_cast<long long>(row) * 32 * kHeadDim;
++#pragma unroll
++    for (int it = 0; it < 4; ++it) {
++        const int h = wave + it * 8;
++        const long long at = qbase + h * kHeadDim + lane;
++        const float x0 = float(a.q[at]), x1 = float(a.q[at + 32]);
++        const float x2 = float(a.q[at + 64]), x3 = float(a.q[at + 96]);
++        float r0 = x0 * x0, r1 = x1 * x1, r2 = x2 * x2, r3 = x3 * x3;
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            r0 += __shfl_xor(r0, o, 32);
++            r1 += __shfl_xor(r1, o, 32);
++            r2 += __shfl_xor(r2, o, 32);
++            r3 += __shfl_xor(r3, o, 32);
++        }
++        const float total = ((r0 + r1) + r2) + r3;
++        const float inv_rms = rsqrtf(total / kHeadDim + a.eps);
++        const float sc0 = (x0 * inv_rms) * a.qk_scale, sc1 = (x1 * inv_rms) * a.qk_scale;
++        const float sc2 = (x2 * inv_rms) * a.qk_scale, sc3 = (x3 * inv_rms) * a.qk_scale;
++        a.q_out[at] = B(a.inv ? (sc0 * c0 - sc2 * s0) : sc0);
++        a.q_out[at + 32] = B(a.inv ? (sc1 * c1 - sc3 * s1) : sc1);
++        a.q_out[at + 64] = B(a.inv ? (sc2 * c0 + sc0 * s0) : sc2);
++        a.q_out[at + 96] = B(a.inv ? (sc3 * c1 + sc1 * s1) : sc3);
++    }
++    if (wave < 2) {
++        const int kvh = wave;
++        const long long at = static_cast<long long>(row) * kKvHeads * kHeadDim + kvh * kHeadDim + lane;
++        const float x0 = float(a.k[at]), x1 = float(a.k[at + 32]);
++        const float x2 = float(a.k[at + 64]), x3 = float(a.k[at + 96]);
++        float r0 = x0 * x0, r1 = x1 * x1, r2 = x2 * x2, r3 = x3 * x3;
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            r0 += __shfl_xor(r0, o, 32);
++            r1 += __shfl_xor(r1, o, 32);
++            r2 += __shfl_xor(r2, o, 32);
++            r3 += __shfl_xor(r3, o, 32);
++        }
++        const float total = ((r0 + r1) + r2) + r3;
++        const float fac = rsqrtf(total / kHeadDim + a.eps);
++        const float sc0 = x0 * fac, sc1 = x1 * fac, sc2 = x2 * fac, sc3 = x3 * fac;
++        int page = mt.x >> 6;
++        if (a.wrap > 0) page %= a.wrap;
++        const unsigned pg = a.tables[static_cast<long long>(mt.y) * a.table_ld + page];
++        const long long base = (static_cast<long long>(kvh) * a.count + pg) * (64 * kHeadDim);
++        const int slot = mt.x & 63;
++        a.kpool[base + kv_k_at(slot, lane)] = B(a.inv ? (sc0 * c0 - sc2 * s0) : sc0);
++        a.kpool[base + kv_k_at(slot, lane + 32)] = B(a.inv ? (sc1 * c1 - sc3 * s1) : sc1);
++        a.kpool[base + kv_k_at(slot, lane + 64)] = B(a.inv ? (sc2 * c0 + sc0 * s0) : sc2);
++        a.kpool[base + kv_k_at(slot, lane + 96)] = B(a.inv ? (sc3 * c1 + sc1 * s1) : sc3);
++        a.vpool[base + kv_v_at(slot, lane)] = a.v[at];
++        a.vpool[base + kv_v_at(slot, lane + 32)] = a.v[at + 32];
++        a.vpool[base + kv_v_at(slot, lane + 64)] = a.v[at + 64];
++        a.vpool[base + kv_v_at(slot, lane + 96)] = a.v[at + 96];
++    }
++#else
++    (void)a;
++    __builtin_trap();
++#endif
++}
++
++// Row-wise wave32 tf_mg_qk_kv_i8_wht for prefill (grid=(rows), 256 threads): in-wave WHT, bit-exact with tf_mg_qk_kv_i8_wht.
++extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_qk_kv_i8_wht_row(QkKvI8Args a) {
++#if TF_DEVICE_WMMA_GFX12
++    __shared__ float rc[64], rs[64];
++    const int row = blockIdx.x, tid = threadIdx.x;
++    const int wave = tid >> 5, lane = tid & 31;
++    const int2 mt = a.meta[row];
++    if (a.inv) {
++        if (tid < 64) {
++            const float f = static_cast<float>(mt.x) * a.inv[tid];
++            rc[tid] = cosf(f);
++            rs[tid] = sinf(f);
++        }
++        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
++        __builtin_amdgcn_s_barrier();
++        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
++    }
++    const float c0 = a.inv ? rc[lane] : 1.f, s0 = a.inv ? rs[lane] : 0.f;
++    const float c1 = a.inv ? rc[lane + 32] : 1.f, s1 = a.inv ? rs[lane + 32] : 0.f;
++    const long long qbase = static_cast<long long>(row) * 32 * kHeadDim;
++#pragma unroll
++    for (int it = 0; it < 4; ++it) {
++        const int h = wave + it * 8;
++        const long long at = qbase + h * kHeadDim + lane;
++        const float x0 = float(a.q[at]), x1 = float(a.q[at + 32]);
++        const float x2 = float(a.q[at + 64]), x3 = float(a.q[at + 96]);
++        float r0 = x0 * x0, r1 = x1 * x1, r2 = x2 * x2, r3 = x3 * x3;
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            r0 += __shfl_xor(r0, o, 32);
++            r1 += __shfl_xor(r1, o, 32);
++            r2 += __shfl_xor(r2, o, 32);
++            r3 += __shfl_xor(r3, o, 32);
++        }
++        const float total = ((r0 + r1) + r2) + r3;
++        const float inv_rms = rsqrtf(total / kHeadDim + a.eps);
++        float o0 = (x0 * inv_rms) * a.qk_scale, o1 = (x1 * inv_rms) * a.qk_scale;
++        float o2 = (x2 * inv_rms) * a.qk_scale, o3 = (x3 * inv_rms) * a.qk_scale;
++        if (a.inv) {
++            const float t0 = o0 * c0 - o2 * s0, t2 = o2 * c0 + o0 * s0;
++            const float t1 = o1 * c1 - o3 * s1, t3 = o3 * c1 + o1 * s1;
++            o0 = t0;
++            o1 = t1;
++            o2 = t2;
++            o3 = t3;
++        }
++        fwht128_w32(o0, o1, o2, o3, lane);
++        a.q_out[at] = B(o0);
++        a.q_out[at + 32] = B(o1);
++        a.q_out[at + 64] = B(o2);
++        a.q_out[at + 96] = B(o3);
++    }
++    if (wave < 2) {
++        const int kvh = wave;
++        const long long at = static_cast<long long>(row) * kKvHeads * kHeadDim + kvh * kHeadDim + lane;
++        const float x0 = float(a.k[at]), x1 = float(a.k[at + 32]);
++        const float x2 = float(a.k[at + 64]), x3 = float(a.k[at + 96]);
++        float r0 = x0 * x0, r1 = x1 * x1, r2 = x2 * x2, r3 = x3 * x3;
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            r0 += __shfl_xor(r0, o, 32);
++            r1 += __shfl_xor(r1, o, 32);
++            r2 += __shfl_xor(r2, o, 32);
++            r3 += __shfl_xor(r3, o, 32);
++        }
++        const float total = ((r0 + r1) + r2) + r3;
++        const float fac = rsqrtf(total / kHeadDim + a.eps);
++        float o0 = x0 * fac, o1 = x1 * fac, o2 = x2 * fac, o3 = x3 * fac;
++        if (a.inv) {
++            const float t0 = o0 * c0 - o2 * s0, t2 = o2 * c0 + o0 * s0;
++            const float t1 = o1 * c1 - o3 * s1, t3 = o3 * c1 + o1 * s1;
++            o0 = t0;
++            o1 = t1;
++            o2 = t2;
++            o3 = t3;
++        }
++        fwht128_w32(o0, o1, o2, o3, lane);
++        int page = mt.x >> 6;
++        if (a.wrap > 0) page %= a.wrap;
++        const unsigned pg = a.tables[static_cast<long long>(mt.y) * a.table_ld + page];
++        const long long base = (static_cast<long long>(kvh) * a.count + pg) * (64 * kHeadDim);
++        const int slot = mt.x & 63;
++        const float kamax = amax_w32(o0, o1, o2, o3);
++        const float kinv = kamax > 0.f ? 127.f / kamax : 0.f;
++        const auto q8 = [](float v) { return static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(v, -127.f), 127.f)))); };
++        a.kpool[base + kv_k_at(slot, lane)] = q8(o0 * kinv);
++        a.kpool[base + kv_k_at(slot, lane + 32)] = q8(o1 * kinv);
++        a.kpool[base + kv_k_at(slot, lane + 64)] = q8(o2 * kinv);
++        a.kpool[base + kv_k_at(slot, lane + 96)] = q8(o3 * kinv);
++        if (lane == 0) a.kscale[base / kHeadDim + slot] = kamax / 127.f;
++
++        float v0 = float(a.v[at]), v1 = float(a.v[at + 32]);
++        float v2 = float(a.v[at + 64]), v3 = float(a.v[at + 96]);
++        fwht128_w32(v0, v1, v2, v3, lane);
++        const float vamax = amax_w32(v0, v1, v2, v3);
++        const float vinv = vamax > 0.f ? 127.f / vamax : 0.f;
++        a.vpool[base + kv_v_at(slot, lane)] = q8(v0 * vinv);
++        a.vpool[base + kv_v_at(slot, lane + 32)] = q8(v1 * vinv);
++        a.vpool[base + kv_v_at(slot, lane + 64)] = q8(v2 * vinv);
++        a.vpool[base + kv_v_at(slot, lane + 96)] = q8(v3 * vinv);
++        if (lane == 0) a.vscale[base / kHeadDim + slot] = vamax / 127.f;
++    }
++#else
++    (void)a;
++    __builtin_trap();
++#endif
++}
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index f058bf8c0f..48e1e5ad0c 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -95,6 +95,8 @@ const mg_text_rows = [_]Row{
+     affineTrap("tf_mg_attn_prefill_i8_wht", 256),
+     affineTrap("tf_mg_attn_decode_i8", 128),
+     affineTrap("tf_mg_attn_verify_i8", 512),
++    affineTrap("tf_mg_qk_kv_row", 256),
++    affineTrap("tf_mg_qk_kv_i8_wht_row", 256),
+ };
+ 
+ pub fn find(symbol: []const u8) ?*const Row {
+@@ -178,6 +180,8 @@ pub const unserved = [_][]const u8{
+     nv4_rows[6].symbol,
+     mg_text_rows[3].symbol,
+     mg_text_rows[4].symbol,
++    mg_text_rows[8].symbol,
++    mg_text_rows[9].symbol,
+ };
+ 
+ pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };
+diff --git a/zig/src/core/contract/hip_records_mg_attention.zig b/zig/src/core/contract/hip_records_mg_attention.zig
+index d135eb0438..b2ae3181b8 100644
+--- a/zig/src/core/contract/hip_records_mg_attention.zig
++++ b/zig/src/core/contract/hip_records_mg_attention.zig
+@@ -79,7 +79,7 @@ pub const records = [_]Record{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+-        .{ .vgprs = 240, .sgprs = 70, .lds = 33792, .private = 16, .bound = 256, .wave = 32 },
++        .{ .vgprs = 240, .sgprs = 70, .lds = 33792, .private = 12, .bound = 256, .wave = 32 },
+     }),
+     gfx12("tf_mg_attn_decode_i8", 128, .{
+         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
+diff --git a/zig/src/core/contract/hip_records_muse_glimmer.zig b/zig/src/core/contract/hip_records_muse_glimmer.zig
+index ff16889de0..1f818e2d76 100644
+--- a/zig/src/core/contract/hip_records_muse_glimmer.zig
++++ b/zig/src/core/contract/hip_records_muse_glimmer.zig
+@@ -43,6 +43,18 @@ pub const records = [_]Record{
+         .{ .vgprs = 26, .sgprs = 37, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+         .{ .vgprs = 26, .sgprs = 40, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+     } },
++    .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv_row", .symbol = "tf_mg_qk_kv_row", .image = "muse_glimmer", .threads = 256 }, .usage = .{
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 30, .sgprs = 33, .lds = 512, .private = 0, .bound = 256, .wave = 32 },
++    } },
++    .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv_i8_wht_row", .symbol = "tf_mg_qk_kv_i8_wht_row", .image = "muse_glimmer", .threads = 256 }, .usage = .{
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 0, .served = false },
++        .{ .vgprs = 31, .sgprs = 37, .lds = 512, .private = 0, .bound = 256, .wave = 32 },
++    } },
+     .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r16", .symbol = "tf_mg_nv4_tail_r16", .image = "muse_glimmer", .threads = 128 }, .usage = .{
+         .{ .vgprs = 0, .served = false },
+         .{ .vgprs = 0, .served = false },
+diff --git a/zig/src/families/muse_glimmer/hip/draft.zig b/zig/src/families/muse_glimmer/hip/draft.zig
+index b0719165c8..475024084e 100644
+--- a/zig/src/families/muse_glimmer/hip/draft.zig
++++ b/zig/src/families/muse_glimmer/hip/draft.zig
+@@ -139,10 +139,12 @@ pub const Taps = struct {
+         const t: *Taps = @ptrCast(@alignCast(ctx));
+         const index = t.spec.of(layer) orelse return error.BadTaps;
+         const o = t.e.drawOps();
+-        const x: hip.ops.Tensor = .{ .ptr = h, .kind = .bf16 };
++        // a prompt chunk wider than the ring writes only the rows the ring keeps, so no two rows share one
++        const skip = rows -| t.spec.rows;
++        const x: hip.ops.Tensor = .{ .ptr = h + skip * c.hidden * 2, .kind = .bf16 };
+         const p: hip.plan_ops.Plan = .{
+-            .args = .{ .pos = pos, .slot = slot, .desc = t.plan_desc, .pages = 1 },
+-            .rows = rows,
++            .args = .{ .pos = pos + skip * 4, .slot = slot + skip * 4, .desc = t.plan_desc, .pages = 1 },
++            .rows = rows - skip,
+             .slots = t.rings.len,
+         };
+         try hip.plan_ops.tap(o, x, p, c.hidden, index, t.spec.n, t.spec.rows);
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index c8fb2c8b3c..81bec40432 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -331,8 +331,8 @@ pub const Engine = struct {
+         }
+     }
+ 
+-    /// Prefill (one or several prompt segments) or decode/verify and merge over the pages qkKv filled.
+-    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
++    /// Prefill (wide ring or per-slot segments) or decode/verify and merge over the pages qkKv filled.
++    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, slot: usize) !void {
+         const d = e.scratch;
+         const s = e.stream.handle;
+         const kind = kv.kindOf(li);
+@@ -342,11 +342,15 @@ pub const Engine = struct {
+         const window = kv.windowOf(kind);
+         const rows32: u32 = @intCast(rows);
+         if (prompt) {
++            if (use_wide) {
++                const row = e.kv.promptRow(kind, slot);
++                const chunk: attn.Chunk = .{ .q = d.qn, .gate = d.g, .out = d.att, .table = row, .rows = rows32, .p0 = 0, .p0_dev = d.pos, .window = window };
++                return attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
++            }
+             var row_off: usize = 0;
+             for (segments) |seg| {
+                 const q_off = @as(u64, row_off) * c.q_width * 2;
+-                const row_tbl = if (use_wide) e.kv.promptRow(kind, seg.slot) else e.kv.slotRow(kind, seg.slot);
+-                const chunk: attn.Chunk = .{ .q = d.qn + q_off, .gate = d.g + q_off, .out = d.att + q_off, .table = row_tbl, .rows = @intCast(seg.tokens.len), .p0 = @intCast(seg.p0), .window = window };
++                const chunk: attn.Chunk = .{ .q = d.qn + q_off, .gate = d.g + q_off, .out = d.att + q_off, .table = e.kv.slotRow(kind, seg.slot), .rows = @intCast(seg.tokens.len), .p0 = @intCast(seg.p0), .window = window };
+                 try attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
+                 row_off += seg.tokens.len;
+             }
+@@ -383,7 +387,20 @@ pub const Engine = struct {
+         return rows;
+     }
+ 
+-    fn graphKey(e: *const Engine, rows: usize, heads: usize) GraphKey {
++    fn graphKey(e: *const Engine, rows: usize, heads: usize, prompt: bool, slot: usize) GraphKey {
++        if (prompt) {
++            return .{
++                .rows = @intCast(rows),
++                .heads = @intCast(heads),
++                .groups = 0,
++                .verify = false,
++                .chunks = .{ 0, 0 },
++                .supers = .{ 0, 0 },
++                .taps = e.taps != null,
++                .prompt = true,
++                .slot = @intCast(slot),
++            };
++        }
+         return .{
+             .rows = @intCast(rows),
+             .heads = @intCast(heads),
+@@ -392,6 +409,8 @@ pub const Engine = struct {
+             .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) },
+             .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) },
+             .taps = e.taps != null,
++            .prompt = false,
++            .slot = 0,
+         };
+     }
+ 
+@@ -399,13 +418,15 @@ pub const Engine = struct {
+         e: *Engine,
+         rows: usize,
+         heads: usize,
++        prompt: bool,
++        slot: usize,
+         fn run(x: Capture) anyerror!void {
+-            return x.e.forwardBody(&.{}, x.rows, false, false, x.heads);
++            return x.e.forwardBody(&.{}, x.rows, x.prompt, x.prompt, x.heads, x.slot);
+         }
+     };
+ 
+-    /// The decoder kernels after metadata upload: graph-capturable when `!prompt` and no vision splice.
+-    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, heads: usize) !void {
++    /// Decoder kernels after metadata upload: graph-capturable without vision splice (wide prompt uses p0_dev and takePlan).
++    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, heads: usize, slot: usize) !void {
+         const d = e.scratch;
+         const s = e.stream;
+         const cfg = &e.w.config;
+@@ -427,14 +448,14 @@ pub const Engine = struct {
+         for (e.w.layers, 0..) |l, li| {
+             try e.project(d.x, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16, prompt, !prompt);
+             const inv = if (l.sliding) e.w.inv else 0;
+-            try e.qkKv(li, inv, rows, if (use_wide) segments[0].slot else null);
+-            try e.attend(li, segments, rows, prompt, use_wide);
++            try e.qkKv(li, inv, rows, if (use_wide) slot else null);
++            try e.attend(li, segments, rows, prompt, use_wide, slot);
+             try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
+             try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, prompt, !prompt);
+             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
+             try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
+             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
+-                if (!prompt and t.takePlan != null) {
++                if (t.takePlan != null and (!prompt or segments.len <= 1)) {
+                     try t.takePlan.?(t.ctx, @intCast(li), d.h, d.pos, d.slot, rows, s);
+                 } else {
+                     try t.take(t.ctx, @intCast(li), d.h, segments, s);
+@@ -461,6 +482,29 @@ pub const Engine = struct {
+         try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq, d.xsc, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
+     }
+ 
++    fn runGraph(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, heads: usize, slot: usize) !void {
++        const entry = try e.graphs.find(e.graphKey(rows, heads, prompt, slot));
++        e.graphs.rounds += 1;
++        switch (entry.state) {
++            .ready => {
++                try entry.exec.?.launchOn(e.stream);
++                e.graphs.replayed += 1;
++            },
++            .seen => {
++                try e.stream.synchronize();
++                if (try Graphs.record(e.stream, Capture{ .e = e, .rows = rows, .heads = heads, .prompt = prompt, .slot = slot }, Capture.run)) |rec| {
++                    if (e.graphs.keep(entry, rec.graph, e.stream, {})) {
++                        try entry.exec.?.launchOn(e.stream);
++                    } else |_| try e.forwardBody(segments, rows, prompt, prompt, heads, slot);
++                } else {
++                    entry.state = .failed;
++                    try e.forwardBody(segments, rows, prompt, prompt, heads, slot);
++                }
++            },
++            .failed => try e.forwardBody(segments, rows, prompt, prompt, heads, slot),
++        }
++    }
++
+     /// Decoder forward over segments: K/V written; logits [heads, vocab] of the last rows (or one per prompt seg).
+     pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
+         const rows = try e.validate(segments, prompt);
+@@ -468,43 +512,30 @@ pub const Engine = struct {
+         if (prompt and segments.len > 1 and heads != 0 and heads != segments.len) return error.Invalid;
+         const use_wide = prompt and segments.len == 1 and !e.fitsRing(segments[0]);
+         try e.uploadMeta(segments, rows, prompt, use_wide);
+-        const can_graph = !prompt and !e.round.split and e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
+-        if (can_graph) {
+-            const entry = try e.graphs.find(e.graphKey(rows, heads));
+-            e.graphs.rounds += 1;
+-            switch (entry.state) {
+-                .ready => {
+-                    try entry.exec.?.launchOn(e.stream);
+-                    e.graphs.replayed += 1;
+-                },
+-                .seen => {
+-                    try e.stream.synchronize();
+-                    if (try Graphs.record(e.stream, Capture{ .e = e, .rows = rows, .heads = heads }, Capture.run)) |rec| {
+-                        if (e.graphs.keep(entry, rec.graph, e.stream, {})) {
+-                            try entry.exec.?.launchOn(e.stream);
+-                        } else |_| try e.forwardBody(segments, rows, false, false, heads);
+-                    } else {
+-                        entry.state = .failed;
+-                        try e.forwardBody(segments, rows, false, false, heads);
+-                    }
+-                },
+-                .failed => try e.forwardBody(segments, rows, false, false, heads),
+-            }
+-        } else if (prompt) {
++        const graph_ok = e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
++        if (prompt) {
+             if (use_wide) {
+-                // a wide prompt chunk's sliding layers run in the wide ring: window in, then back
+                 const seg = segments[0];
+                 try e.kv.stage(e.stream, seg.slot, seg.p0);
+                 errdefer e.kv.wide_slot = null;
+-                try e.forwardBody(segments, rows, true, true, heads);
++                // only full-chunk prompts capture so variable-length tails do not churn the graph cache
++                if (graph_ok and rows == e.chunk) {
++                    try e.runGraph(segments, rows, true, heads, seg.slot);
++                } else {
++                    try e.forwardBody(segments, rows, true, true, heads, seg.slot);
++                }
+                 try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
+             } else {
+                 for (segments) |seg| if (e.kv.wide_slot == seg.slot) {
+                     e.kv.wide_slot = null;
+                 };
+-                try e.forwardBody(segments, rows, true, false, heads);
++                try e.forwardBody(segments, rows, true, false, heads, 0);
+             }
+-        } else try e.forwardBody(segments, rows, false, false, heads);
++        } else if (graph_ok and !e.round.split) {
++            try e.runGraph(segments, rows, false, heads, 0);
++        } else {
++            try e.forwardBody(segments, rows, false, false, heads, 0);
++        }
+         return if (heads == 0) null else e.scratch.logits;
+     }
+ };
+@@ -525,7 +556,7 @@ pub fn cacheAsked(gib: ?f64) !?usize {
+     return @intFromFloat(g * (1 << 30));
+ }
+ 
+-const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool };
++const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool, prompt: bool, slot: u16 };
+ const Graphs = hip.graph_cache.Cache(GraphKey, void);
+ 
+ fn hasSplice(segments: []const Segment) bool {
+diff --git a/zig/src/families/muse_glimmer/hip/ops.zig b/zig/src/families/muse_glimmer/hip/ops.zig
+index b9b8c24265..99eb6f8432 100644
+--- a/zig/src/families/muse_glimmer/hip/ops.zig
++++ b/zig/src/families/muse_glimmer/hip/ops.zig
+@@ -92,10 +92,13 @@ pub const Ops = struct {
+     post_add_q8: Function,
+     qk_fn: Function,
+     qk_kv_fn: Function,
++    qk_kv_row_fn: Function,
+     qk_kv_i8_wht_fn: Function,
++    qk_kv_i8_wht_row_fn: Function,
+     softcap_fn: Function,
+     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
+     tail_fns: [2]Function,
++    gfx12: bool,
+ 
+     pub fn load(r: *hip.Runtime, device: c_int) !Ops {
+         var buf: [64]u8 = undefined;
+@@ -112,9 +115,12 @@ pub const Ops = struct {
+             .post_add_q8 = try module.function("tf_mg_post_add_rms_q8"),
+             .qk_fn = try module.function("tf_mg_qk"),
+             .qk_kv_fn = try module.function("tf_mg_qk_kv"),
++            .qk_kv_row_fn = try module.function("tf_mg_qk_kv_row"),
+             .qk_kv_i8_wht_fn = try module.function("tf_mg_qk_kv_i8_wht"),
++            .qk_kv_i8_wht_row_fn = try module.function("tf_mg_qk_kv_i8_wht_row"),
+             .softcap_fn = try module.function("tf_mg_softcap"),
+             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
++            .gfx12 = std.mem.startsWith(u8, arch, "gfx12"),
+         };
+     }
+ 
+@@ -168,12 +174,18 @@ pub const Ops = struct {
+     /// `qk` with the normed k rows and the v rows written into the bf16 KV pages (tf_mg_kv_write_bf16's layout).
+     pub fn qkKv(o: *const Ops, s: Stream, a: QkKvArgs, rows: usize) !void {
+         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0) return error.Invalid;
++        if (o.gfx12 and rows >= 64) {
++            return go(o.qk_kv_row_fn, s, .{ .x = @intCast(rows) }, threads, .{a});
++        }
+         try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
+     }
+ 
+     /// `qk` with WHT-128 and symmetric INT8 K/V + per-key f32 scales written into the KV pages.
+     pub fn qkKvI8Wht(o: *const Ops, s: Stream, a: QkKvI8Args, rows: usize) !void {
+         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0 or a.kscale == 0 or a.vscale == 0) return error.Invalid;
++        if (o.gfx12 and rows >= 64) {
++            return go(o.qk_kv_i8_wht_row_fn, s, .{ .x = @intCast(rows) }, threads, .{a});
++        }
+         try go(o.qk_kv_i8_wht_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
+     }
+ 
+diff --git a/zig/src/hip/launches/mg_attention.zig b/zig/src/hip/launches/mg_attention.zig
+index 3e84071d18..1e8e795677 100644
+--- a/zig/src/hip/launches/mg_attention.zig
++++ b/zig/src/hip/launches/mg_attention.zig
+@@ -57,6 +57,7 @@ pub const PrefillArgs = extern struct {
+     window: c_int,
+     scale_log2: f32,
+     pad: c_int = 0,
++    p0_dev: u64 = 0,
+ };
+ 
+ /// A decode or verify row: its position and the row of `tables` its sequence's pages are in.
+@@ -119,12 +120,12 @@ pub const KvWriteArgs = extern struct {
+ };
+ 
+ comptime {
+-    std.debug.assert(@sizeOf(PrefillArgs) == 104);
++    std.debug.assert(@sizeOf(PrefillArgs) == 112);
+     std.debug.assert(@sizeOf(DecodeArgs) == 112);
+     std.debug.assert(@sizeOf(MergeArgs) == 56);
+     std.debug.assert(@sizeOf(KvWriteArgs) == 88);
+     std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
+-    std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96);
++    std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96 and @offsetOf(PrefillArgs, "p0_dev") == 104);
+     std.debug.assert(@offsetOf(DecodeArgs, "q_ld") == 80 and @offsetOf(DecodeArgs, "scale_log2") == 104);
+     std.debug.assert(@offsetOf(KvWriteArgs, "ld") == 64 and @offsetOf(KvWriteArgs, "rows") == 80);
+ }
+@@ -310,6 +311,7 @@ pub const Chunk = struct {
+     table: u64,
+     rows: u32,
+     p0: u32,
++    p0_dev: u64 = 0,
+     window: u32 = 0,
+ };
+ 
+@@ -324,6 +326,7 @@ pub fn spanPages(p0: u32, rows: u32, window: u32) u32 {
+ fn chunkOk(pool: Pool, c: Chunk) bool {
+     if (c.rows == 0 or @as(u64, c.p0) + c.rows > std.math.maxInt(c_int) or c.window > std.math.maxInt(c_int)) return false;
+     if (!rowsOk(c.q, c.q_ld, q_width) or !rowsOk(c.out, c.o_ld, q_width) or c.table == 0 or c.table % 4 != 0) return false;
++    if (c.p0_dev != 0 and !aligned(c.p0_dev, 4)) return false;
+     if (c.gate != 0 and !rowsOk(c.gate, c.g_ld, q_width)) return false;
+     if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or !scalesOk(pool)) return false;
+     if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
+@@ -370,6 +373,7 @@ pub fn prefillWith(l: *const Launcher, f: Function, pool: Pool, c: Chunk, scale:
+         .p0 = @intCast(c.p0),
+         .window = @intCast(c.window),
+         .scale_log2 = scaleLog2(scale),
++        .p0_dev = c.p0_dev,
+     });
+     try l.go(f, dim(util.cdiv(c.rows, 8), kv_heads, 1), dim(256, 1, 1), 0, s, &a);
+ }

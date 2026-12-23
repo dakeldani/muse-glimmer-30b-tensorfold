@@ -1,0 +1,23 @@
+From 56ea8143c810ffc3709f4fbbdbab9b11c86f3f8c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:27:02 +0700
+Subject: [PATCH 091/146] hip_serve draft: full_block's comment within 120
+ columns
+
+---
+ zig/src/hip_serve/draft/draft.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 8d39a3cc92..46dc89b09a 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -33,7 +33,7 @@ pub const Target = struct {
+     prior: []const f64 = &default_prior,
+     /// Maximum tree draft nodes the target verifies in one window (0: chains only).
+     tree_nodes: usize = 0,
+-    /// Every hold runs the config's whole block (the noise rows the drafter was trained on); depth only caps held drafts.
++    /// Every hold runs the whole block (the noise rows the drafter was trained on); depth only caps held drafts.
+     full_block: bool = false,
+ 
+     pub fn ops(t: Target, arena: *hip.Arena) hip.ops.Ops {

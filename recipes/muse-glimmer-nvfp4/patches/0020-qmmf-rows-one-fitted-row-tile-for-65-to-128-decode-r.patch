@@ -1,0 +1,281 @@
+From 05ba141351f6676282e799d3870d9b7f6203c16c Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:37:09 +0700
+Subject: [PATCH 020/146] qmmf rows: one fitted row tile for 65 to 128 decode
+ rows
+
+Split and unsplit NVFP4 decode calls of 65 to 128 rows (multi-stream drafted
+verifies) ran as 64-row tiles side by side, so every call streamed its weights
+twice. They now take one row tile of 80, 96 or 128 rows with two stages, single
+and grouped (q+g, k+v, gate+up). Same body and K-slice order as the 64-row
+tiles, so the same bits; opt-in per lane (Muse Glimmer enables it).
+
+Cold layer bench, 52 layers: 80 rows 145.2 -> 97.9 ms, 96 rows 147.3 -> 102.5,
+128 rows 145.5 -> 127.5; 0 mismatching outputs against the 64-row lane over
+M in 33..128. Muse Glimmer shared verify: 96 rows 150.8 -> 107.4 ms, 128 rows
+153.6 -> 130.9; x16 drafted aggregate code 268.1 -> 303.1, chat 288.5 -> 313.4
+tok/s with 16/16 streams equal to their solo runs.
+---
+ zig/kernels/cuda/qmmf.cu                      |   6 +-
+ zig/kernels/cuda/qmmf_rows.cuh                |  34 +++++
+ zig/src/cuda/qmmf.zig                         |   5 +
+ zig/src/cuda/qmmf_many.zig                    |   1 +
+ zig/src/cuda/qmmf_rows.zig                    | 123 ++++++++++++++++++
+ .../families/muse_glimmer/cuda_q/kernels.zig  |   1 +
+ 6 files changed, 168 insertions(+), 2 deletions(-)
+ create mode 100644 zig/kernels/cuda/qmmf_rows.cuh
+ create mode 100644 zig/src/cuda/qmmf_rows.zig
+
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 9f3f6a7896..579b8e9bbd 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -83,10 +83,10 @@ struct ManyPart {
+ struct ManyParts { ManyPart p[4]; int count; };
+ static_assert(sizeof(ManyPart) == 40 && sizeof(ManyParts) == 168, "grouped launch ABI");
+ 
+-template <int BM, bool CLUSTER>
++template <int BM, bool CLUSTER, int ST = 4>
+ __device__ __forceinline__ void qmmf_many_body(const __nv_bfloat16* x, ManyParts parts,
+                                                int M, int K, int SK, int ldx, int group) {
+-    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
++    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = ST;
+     constexpr bool F32 = false, FUSE = false;
+     int local_tile = int(blockIdx.x);
+     // constant-index selection keeps the descriptors in parameter space (no stack copy)
+@@ -574,3 +574,5 @@ extern "C" __global__ void tf_qmmf_native_fp4_check(unsigned long long* __restri
+ #endif
+ 
+ #include "qmmf_bf16_tails.cuh"
++
++#include "qmmf_rows.cuh"
+diff --git a/zig/kernels/cuda/qmmf_rows.cuh b/zig/kernels/cuda/qmmf_rows.cuh
+new file mode 100644
+index 0000000000..9e0379ad3f
+--- /dev/null
++++ b/zig/kernels/cuda/qmmf_rows.cuh
+@@ -0,0 +1,34 @@
++// End of qmmf.cu: the fitted row tiles qmmf_rows.zig loads (65 to 128 decode rows); same body, weights read once.
++namespace tf_qmmf {
++#define TF_QMMF_MANY_ROWS(NAME, BM, CLUSTER) \
++extern "C" __global__ void __launch_bounds__(128) NAME( \
++        const __nv_bfloat16* x, ManyParts parts, int M, int K, int SK, int ldx, int group) { \
++    qmm_frag::grid_launch(); \
++    qmmf_many_body<BM, CLUSTER, 2>(x, parts, M, K, SK, ldx, group); \
++}
++TF_QMMF_MANY_ROWS(tf_qmmf_many80, 80, false)
++TF_QMMF_MANY_ROWS(tf_qmmf_many80c, 80, true)
++TF_QMMF_MANY_ROWS(tf_qmmf_many96, 96, false)
++TF_QMMF_MANY_ROWS(tf_qmmf_many96c, 96, true)
++TF_QMMF_MANY_ROWS(tf_qmmf_many128, 128, false)
++TF_QMMF_MANY_ROWS(tf_qmmf_many128c, 128, true)
++#undef TF_QMMF_MANY_ROWS
++template __global__ void qmmf_kernel<FP4, 80, 64, 1, 4, 2, false, false, false>(
++    const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,
++    void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<FP4, 80, 64, 1, 4, 2, false, true, false>(
++    const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,
++    void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<FP4, 96, 64, 1, 4, 2, false, false, false>(
++    const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,
++    void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<FP4, 96, 64, 1, 4, 2, false, true, false>(
++    const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,
++    void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<FP4, 128, 64, 1, 4, 2, false, false, false>(
++    const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,
++    void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<FP4, 128, 64, 1, 4, 2, false, true, false>(
++    const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float,
++    void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++}  // namespace tf_qmmf
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 5d0999d1b3..5efeb69e67 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -59,6 +59,8 @@ pub const Weight = struct { mode: Mode, codes: u64, scales: u64, scale: f32 = 1.
+ pub const Many = @import("qmmf_many.zig").Many;
+ /// Split FP4 decode tiles whose slices meet in lane-owned scratch rather than a cluster (opt-in per lane).
+ pub const fix = @import("qmmf_fix.zig");
++/// FP4 decode calls of 65 to 128 rows in one fitted row tile, so each reads its weights once (opt-in per lane).
++pub const rows = @import("qmmf_rows.zig");
+ /// Whether matmulMany takes `parts` in one grouped launch rather than one matmulOut each.
+ pub const manyEligible = @import("qmmf_many.zig").eligible;
+ /// `w` with its K slices pinned to `sk`: 1, 2, 4 or 8, dividing its groups and leaving at least 8 a slice.
+@@ -221,6 +223,7 @@ pub const Lane = struct {
+     bf16_prompt_k64: ?Function = null, // BF16 64x128 BK=64 fused prompt tile GEMM (sm_80+)
+     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
+     fix: ?fix.Fix = null, // fix.enable: split FP4 decode tiles meet in this scratch, not a cluster
++    rows: ?rows.Rows = null, // rows.enable: FP4 decode calls of 65 to 128 rows take one fitted row tile
+     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
+ 
+     pub fn load(d: *const Driver, capability_major: u32) !Lane {
+@@ -431,6 +434,7 @@ pub const Lane = struct {
+         }
+         const fp4_wide = try @import("qmmf_wide.zig").checked(l, x, ldx, m, w, y, out, part);
+         if (fp4_wide == null and !prompt and l.half_n == null and try fix.tile(l, s, x, ldx, m, w, y, out, p)) return;
++        if (fp4_wide == null and !prompt and l.half_n == null and l.fuse_split_n == 0 and try rows.tile(l, s, x, ldx, m, w, y, out, p)) return;
+         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
+         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
+         const k32 = prompt and w.mode == .bf16 and p.sk == 1 and l.prompt_k32 != null;
+@@ -494,6 +498,7 @@ test {
+ }
+ test {
+     _ = @import("qmmf_fix.zig");
++    _ = @import("qmmf_rows.zig");
+     _ = @import("qmmf_many.zig");
+     _ = @import("qmmf_quant.zig");
+     _ = @import("qmmf_quarter.zig");
+diff --git a/zig/src/cuda/qmmf_many.zig b/zig/src/cuda/qmmf_many.zig
+index 5b9510897b..cf8bf6b2b7 100644
+--- a/zig/src/cuda/qmmf_many.zig
++++ b/zig/src/cuda/qmmf_many.zig
+@@ -51,6 +51,7 @@ pub fn matmulMany(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts:
+         return;
+     }
+     if (try @import("qmmf_fix.zig").group(l, s, x, ldx, rows, parts)) return;
++    if (try @import("qmmf_rows.zig").group(l, s, x, ldx, rows, parts)) return;
+     const w = parts[0].w;
+     const p = q.planFor(rows, w, l.clusters);
+     const bm: usize = p.bm;
+diff --git a/zig/src/cuda/qmmf_rows.zig b/zig/src/cuda/qmmf_rows.zig
+new file mode 100644
+index 0000000000..d9cfba20f8
+--- /dev/null
++++ b/zig/src/cuda/qmmf_rows.zig
+@@ -0,0 +1,123 @@
++//! NVFP4 decode calls of 65 to 128 rows in one fitted row tile: weights read once, same body and slice order.
++const std = @import("std");
++const q = @import("qmmf.zig");
++const many = @import("qmmf_many.zig");
++const launch = @import("launch.zig");
++const Stream = @import("stream.zig").Stream;
++const Function = @import("module.zig").Function;
++
++/// The fitted row tiles, smallest first; a call takes the first that holds all its rows.
++pub const row_tiles = [_]u32{ 80, 96, 128 };
++const stages = 2;
++
++/// One lane's fitted entries per row tile, unsplit then cluster: the single-weight tile and the grouped one.
++pub const Rows = struct { tiles: [row_tiles.len][2]Function, many: [row_tiles.len][2]Function };
++
++fn tileSymbol(comptime bm: u32, comptime cluster: bool) [:0]const u8 {
++    return std.fmt.comptimePrint("_ZN7tf_qmmf11qmmf_kernelILi0ELi{d}ELi64ELi1ELi4ELi{d}ELb0ELb{d}ELb0" ++
++        "EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", .{ bm, stages, @intFromBool(cluster) });
++}
++
++fn manySymbol(comptime bm: u32, comptime cluster: bool) [:0]const u8 {
++    return std.fmt.comptimePrint("tf_qmmf_many{d}{s}", .{ bm, if (cluster) "c" else "" });
++}
++
++/// Dynamic shared bytes of a fitted tile (qmmf.cu Tile<FP4, BM, 64, 1, 4, 2>::SMEM).
++pub fn sharedBytes(bm: u32) u32 {
++    const stage = (bm * q.group * 2 + 64 * q.group / 2 + 64 * 4 + 127) / 128 * 128;
++    const partials = (bm / 16) * 2 * 4 * 128 * 4;
++    return @max(stages * stage, partials);
++}
++
++/// FP4 decode calls on `l` of 65 to 128 rows take the fitted tiles from here on.
++pub fn enable(l: *q.Lane) !void {
++    var r: Rows = undefined;
++    inline for (row_tiles, 0..) |bm, i| inline for (.{ false, true }, 0..) |cl, c| {
++        r.tiles[i][c] = try l.mod.function(tileSymbol(bm, cl));
++        try r.tiles[i][c].allowDynamicShared(sharedBytes(bm));
++        r.many[i][c] = try l.mod.function(manySymbol(bm, cl));
++        try r.many[i][c].allowDynamicShared(sharedBytes(bm));
++    };
++    l.rows = r;
++}
++
++/// The fitted row tile for `m` rows, or null when 64-row tiles (or smaller) stay.
++pub fn fit(m: usize) ?usize {
++    if (m <= 64) return null;
++    for (row_tiles, 0..) |bm, i| if (m <= bm) return i;
++    return null;
++}
++
++/// Whether a plan takes a fitted tile: an FP4 call of 64-row tiles, unsplit or with its slices meeting in a cluster.
++fn takes(p: q.Plan, mode: q.Mode, out: q.Out, m: usize) bool {
++    return mode == .fp4 and out == .bf16 and (p.cluster or p.sk == 1) and !p.fused and p.bm == 64 and fit(m) != null;
++}
++
++/// Launches `w`'s call through a fitted tile; false leaves it to the lane's own tiles.
++pub fn tile(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, p: q.Plan) !bool {
++    const r = l.rows orelse return false;
++    if (!takes(p, w.mode, out, m)) return false;
++    const i = fit(m).?;
++    var args: launch.Args = .{};
++    args.add(x);
++    args.add(w.codes);
++    args.add(w.scales);
++    args.add(w.scale);
++    args.add(y);
++    args.add(@as(u64, 0));
++    for ([_]usize{ m, w.n, w.k, p.sk, w.npad, if (m == 1) w.k else ldx, 1 }) |v| args.add(@as(i32, @intCast(v)));
++    try launch.launch(r.tiles[i][@intFromBool(p.cluster)], .{
++        .grid = .{ .x = @intCast((w.n + 63) / 64), .y = 1, .z = p.sk },
++        .block = .{ .x = 128, .y = 1, .z = 1 },
++        .shared = sharedBytes(row_tiles[i]),
++        .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
++        .pdl = l.pdl,
++    }, s, &args);
++    return true;
++}
++
++/// matmulMany's grouped launch through a fitted tile; false leaves it to the 64-row form.
++pub fn group(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts: []const many.Many) !bool {
++    const r = l.rows orelse return false;
++    const w = parts[0].w;
++    const p = q.planFor(rows, w, l.clusters);
++    if (!takes(p, w.mode, .bf16, rows)) return false;
++    const i = fit(rows).?;
++    var descriptors: many.Parts = std.mem.zeroes(many.Parts);
++    var total: usize = 0;
++    for (parts, 0..) |member, j| {
++        const count = (member.w.n + 63) / 64;
++        descriptors.p[j] = .{ .codes = member.w.codes, .scales = member.w.scales, .out = member.out, .scale = member.w.scale, .n = @intCast(member.w.n), .npad = @intCast(member.w.npad), .tiles = @intCast(count) };
++        total += count;
++    }
++    descriptors.count = @intCast(parts.len);
++    var args: launch.Args = .{};
++    args.add(x);
++    args.add(descriptors);
++    for ([_]usize{ rows, w.k, p.sk, if (rows == 1) w.k else ldx, 1 }) |v| args.add(@as(i32, @intCast(v)));
++    try launch.launch(r.many[i][@intFromBool(p.cluster)], .{
++        .grid = .{ .x = @intCast(total), .z = p.sk },
++        .block = .{ .x = 128 },
++        .shared = sharedBytes(row_tiles[i]),
++        .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
++        .pdl = l.pdl,
++    }, s, &args);
++    return true;
++}
++
++test "qmmf rows: only unsplit or cluster FP4 calls of 65 to 128 rows take a fitted tile" {
++    const w: q.Weight = .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 };
++    const wide: q.Weight = .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 39936, .k = 6656, .npad = 39936 };
++    try std.testing.expect(takes(q.planFor(96, wide, false), .fp4, .bf16, 96));
++    try std.testing.expect(!takes(q.planFor(64, w, true), .fp4, .bf16, 64));
++    try std.testing.expect(takes(q.planFor(65, w, true), .fp4, .bf16, 65));
++    try std.testing.expect(takes(q.planFor(128, w, true), .fp4, .bf16, 128));
++    try std.testing.expect(!takes(q.planFor(129, w, true), .fp4, .bf16, 129));
++    try std.testing.expect(!takes(q.planFor(96, w, false), .fp4, .bf16, 96));
++    try std.testing.expect(!takes(q.planFor(96, w, true), .fp4, .f32, 96));
++    try std.testing.expect(!takes(q.planFor(96, w, true), .fp8g, .bf16, 96));
++    try std.testing.expectEqual(@as(?usize, 0), fit(80));
++    try std.testing.expectEqual(@as(?usize, 1), fit(81));
++    try std.testing.expectEqual(@as(?usize, 2), fit(97));
++    try std.testing.expectEqual(@as(u32, 37376), sharedBytes(128));
++}
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 2ba5ddce48..703b7cc18b 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -76,6 +76,7 @@ pub const Kernels = struct {
+         k.lane.pdl = true;
+         errdefer k.lane.unload();
+         try cuda.qmmf.fix.enable(&k.lane, d);
++        try cuda.qmmf.rows.enable(&k.lane);
+         k.prompt16 = try cuda.nvfp4.Prompt.load(d);
+         errdefer k.prompt16.unload();
+         k.pack = try cuda.modelopt.Packer.load(d);

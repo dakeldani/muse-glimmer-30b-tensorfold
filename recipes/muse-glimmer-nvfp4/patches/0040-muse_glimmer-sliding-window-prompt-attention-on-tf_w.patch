@@ -1,0 +1,994 @@
+From bde4bcd6b08c8688d7d353edfa48ee8ef7bbe9ad Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:22:27 +0700
+Subject: [PATCH 040/146] muse_glimmer: sliding-window prompt attention on
+ tf_wattn_gqa_128, fused residual norms
+
+tf_wattn_gqa_128 takes Muse Glimmer's sliding-layer prompt rows: 4 query
+heads of one KV head a block, 2 blocks an SM, whole 64-key K/V tiles from
+the ring (wrap at ring % 64 == 0), unmasked whole tiles on ex2.approx.ftz
+when every input is >= -126. Its bytes equal wattn_kernel<128, 8, 8, 8>'s
+(gate 3, replaces), including NaN/Inf rows (the ODD rerun) and ring wraps.
+4096-row passes on GB10: 2.59 -> 1.62 ms (p0 0), 3.45 -> 2.12 ms (p0 > 0),
+about 40 -> 64.5 TFLOPS. wattn_rows takes the block from the caller only
+when XY is set; the existing kernels keep their registers.
+
+tf_rms_add_rms_rows_bf16h_f32w runs rms(o) and addRmsH(branch, h) in one
+launch with the branch kept in registers: the post-attention pair, and the
+post-FFN norm with the next layer's input norm (or the final norm). Its
+bytes equal tf_rms_rows_bf16 then tf_add_rms_rows_bf16h_f32w (gate 3);
+1.49x faster than the pair at 4096 rows x 6656.
+
+Cold TTFT ABBA vs 02a3abba (fresh server per arm): 8K 4.17 -> 3.95 s,
+32K 17.29 -> 16.38 s, 128K 84.69 -> 81.42 s; hashes 349e8109781c /
+877e5aef5bc6 equal, decode 14.6 tok/s on both.
+---
+ zig/kernels/cuda/contract_controls.cu         |   2 +-
+ zig/kernels/cuda/contract_ctl_wattn_gqa.cuh   |  10 +
+ zig/kernels/cuda/norms.cu                     |   2 +
+ zig/kernels/cuda/norms_rms_add.cuh            |  70 ++++++
+ zig/kernels/cuda/window_attention.cu          |  23 +-
+ zig/kernels/cuda/window_attention_gqa.cuh     | 235 ++++++++++++++++++
+ .../core/contract/muse_glimmer_records.zig    |  22 +-
+ zig/src/cuda/norms.zig                        |  16 ++
+ zig/src/cuda/window_attention.zig             |  30 ++-
+ .../families/muse_glimmer/cuda_q/forward.zig  |  19 +-
+ zig/tests/cuda/contract_norms_tail.zig        |  60 ++++-
+ zig/tests/cuda/contract_tests.zig             |   2 +-
+ zig/tests/cuda/contract_window.zig            |  42 +++-
+ 13 files changed, 497 insertions(+), 36 deletions(-)
+ create mode 100644 zig/kernels/cuda/contract_ctl_wattn_gqa.cuh
+ create mode 100644 zig/kernels/cuda/norms_rms_add.cuh
+ create mode 100644 zig/kernels/cuda/window_attention_gqa.cuh
+
+diff --git a/zig/kernels/cuda/contract_controls.cu b/zig/kernels/cuda/contract_controls.cu
+index d80bc5c184..f4fd4c38d4 100644
+--- a/zig/kernels/cuda/contract_controls.cu
++++ b/zig/kernels/cuda/contract_controls.cu
+@@ -219,7 +219,6 @@ extern "C" __global__ void tf_ctl_vit_unrounded_bias(const float* ACC, const __n
+     O[at] = __float2bfloat16_rn(__fadd_rn(__fadd_rn(ACC[at], __bfloat162float(BIAS[c])), __bfloat162float(R[at])));
+ }
+ 
+-
+ // Gate 3: vit.cu's LayerNorm rows (8192 wide) keeping the points in `keep`; the shapes gate must go red.
+ #include "vit_norm.cuh"
+ 
+@@ -501,6 +500,7 @@ extern "C" __global__ void __launch_bounds__(GQA_THREADS, 2) tf_ctl_pattn_gqa_12
+     int W, int H, int HK, int G, float scale, const int* __restrict__ PT, long long PS) {
+     gqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, PT, PS);
+ }
++#include "contract_ctl_wattn_gqa.cuh"
+ }  // namespace tf_prefill_attention
+ #include "contract_ctl_router.cuh"
+ #include "contract_glm_mtp_pick.cuh"
+diff --git a/zig/kernels/cuda/contract_ctl_wattn_gqa.cuh b/zig/kernels/cuda/contract_ctl_wattn_gqa.cuh
+new file mode 100644
+index 0000000000..0dad0ec23f
+--- /dev/null
++++ b/zig/kernels/cuda/contract_ctl_wattn_gqa.cuh
+@@ -0,0 +1,10 @@
++// tf_wattn_gqa_128 (window_attention_gqa.cuh, same helpers by name) reading its values from the neighbouring 8 dims.
++#pragma once
++#define WGQA_VLANE 1
++#define WGQA_NO_ODD 1
++#include "window_attention_gqa.cuh"
++extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2) tf_ctl_wattn_gqa_128(const __nv_bfloat16* __restrict__ q,
++    const __nv_bfloat16* __restrict__ kc, const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0,
++    int W, int H, int HK, int G, float scale, int win, int ring) {
++    wgqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
++}
+diff --git a/zig/kernels/cuda/norms.cu b/zig/kernels/cuda/norms.cu
+index 7962eeec64..dcc8d0032c 100644
+--- a/zig/kernels/cuda/norms.cu
++++ b/zig/kernels/cuda/norms.cu
+@@ -418,6 +418,8 @@ extern "C" __global__ void __launch_bounds__(VNT) tf_add_rms_rows_bf16h_f32w(con
+     add_rms_h(x, r, w, h, y, xs, width, eps);
+ }
+ 
++#include "norms_rms_add.cuh"
++
+ // Per head of dv = 8 L: out = bf16(silu(z) * rms(y) * w), y and z rows at strides y_ld, z_ld; xs its 64-value sums.
+ template <int L>
+ __device__ __forceinline__ void gated_rms(const __nv_bfloat16* __restrict__ y, long long y_ld,
+diff --git a/zig/kernels/cuda/norms_rms_add.cuh b/zig/kernels/cuda/norms_rms_add.cuh
+new file mode 100644
+index 0000000000..aef65d0e50
+--- /dev/null
++++ b/zig/kernels/cuda/norms_rms_add.cuh
+@@ -0,0 +1,70 @@
++// Included by norms.cu where VEC_MOST, VNT and its row helpers are in scope.
++#pragma once
++
++// tf_rms_rows_bf16 (o, wb, eps_b) then tf_add_rms_rows_bf16h_f32w in one pass, the branch in registers, the same bits.
++extern "C" __global__ void __launch_bounds__(VNT) tf_rms_add_rms_rows_bf16h_f32w(
++    const __nv_bfloat16* __restrict__ o, const float* __restrict__ wb, float eps_b, __nv_bfloat16* __restrict__ h,
++    const float* __restrict__ w, __nv_bfloat16* __restrict__ y, float* __restrict__ xs, int width, float eps) {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
++    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++#endif
++    const int64_t at = static_cast<int64_t>(blockIdx.x) * width;
++    const int chunks = width / 8;
++    float v[VEC_MOST][8], bv[VEC_MOST][8], wv[VEC_MOST][8];
++    uint4 hp[VEC_MOST];
++#pragma unroll
++    for (int j = 0; j < VEC_MOST; ++j) { // every load issued before any is used
++        const int c = threadIdx.x + j * VNT;
++        if (c < chunks) {
++            unpack8(reinterpret_cast<const uint4*>(o + at)[c], v[j]);
++            load8f(wb + 8 * c, bv[j]);
++            hp[j] = reinterpret_cast<const uint4*>(h + at)[c];
++            load8f(w + 8 * c, wv[j]);
++        }
++    }
++    float part = 0.f;
++#pragma unroll
++    for (int j = 0; j < VEC_MOST; ++j)
++        if (threadIdx.x + j * VNT < chunks)
++#pragma unroll
++            for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
++    const float inv_b = inv_rms_v(part, width, eps_b);
++#pragma unroll
++    for (int j = 0; j < VEC_MOST; ++j) {
++        const int c = threadIdx.x + j * VNT;
++        if (c < chunks) {
++            float b[8], hv[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], inv_b), bv[j][i]);
++            unpack8(pack8(b), v[j]); // the branch as tf_rms_rows_bf16 stores it
++            unpack8(hp[j], hv);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(v[j][i], hv[i]);
++            hp[j] = pack8(v[j]);
++            reinterpret_cast<uint4*>(h + at)[c] = hp[j];
++            unpack8(hp[j], v[j]); // the norm reads h as stored
++        }
++    }
++    part = 0.f;
++#pragma unroll
++    for (int j = 0; j < VEC_MOST; ++j)
++        if (threadIdx.x + j * VNT < chunks)
++#pragma unroll
++            for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
++    const float inv = inv_rms_v<true>(part, width, eps);
++#pragma unroll
++    for (int j = 0; j < VEC_MOST; ++j) {
++        const int c = threadIdx.x + j * VNT;
++        const bool live = c < chunks;
++        float r[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) r[i] = __fmul_rn(__fmul_rn(v[j][i], inv), wv[j][i]);
++        const uint4 yp = pack8(r);
++        if (live) reinterpret_cast<uint4*>(y + at)[c] = yp;
++        if (xs != nullptr && j * VNT < chunks) { // whole warps of whole groups: width % 64 == 0
++            const float s = group_sum8(yp, live);
++            if (live && (c & 7) == 0) xs[static_cast<int64_t>(blockIdx.x) * (width / 64) + c / 8] = s;
++        }
++    }
++}
+diff --git a/zig/kernels/cuda/window_attention.cu b/zig/kernels/cuda/window_attention.cu
+index 95764803eb..f918589b2d 100644
+--- a/zig/kernels/cuda/window_attention.cu
++++ b/zig/kernels/cuda/window_attention.cu
+@@ -5,6 +5,8 @@
+ #include <math.h>
+ #include <stdint.h>
+ 
++#include <type_traits>
++
+ #include "attn_odd.cuh"
+ #include "common/kv_pages.cuh"
+ #include "common/qmm_frag.cuh"
+@@ -58,20 +60,21 @@ __device__ __forceinline__ float rowsum(const float (&c)[8]) {
+                      __fadd_rn(__fadd_rn(w[1], w[5]), __fadd_rn(w[3], w[7])));
+ }
+ 
+-// ODD: every NaN and infinite value leaves the mma, and the rows that see them add them back at float64's weights.
+-template <int D, int WARPS, int HPC, int NS, bool ODD, typename... P> // P: empty, or one Pg read as tab[k / tok]
++// ODD: NaN/Inf leave the mma and rows add them back at float64's weights; XY: block (bx, by), else blockIdx.
++template <int D, int WARPS, int HPC, int NS, bool ODD, bool XY = false, typename... P> // P: empty, or one Pg read as tab[k / tok]
+ __device__ __forceinline__ bool wattn_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+                                            const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out,
+                                            int p0, int W, int H, int HK, int G, float scale, int win, int ring,
+-                                           P... pg) {
++                                           int bx, int by, P... pg) {
+     constexpr int C = D / 8, K16 = D / 16, NB = D / 8, RB = WARPS / HPC, THREADS = 32 * WARPS;
+     constexpr bool QREG = D <= 128;               // the queries' fragments stay in registers, else in shared memory
+     extern __shared__ uint4 wsmem[];
+     uint4* slots = wsmem;
+     uint4* qs = wsmem + NS * HALF * C;
+     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
+-    const int groups = G / HPC, hk = blockIdx.y / groups, hg = blockIdx.y % groups;
+-    const int row0 = blockIdx.x * 16 * RB, last = min(row0 + 16 * RB, W) - 1;
++    const unsigned ux = XY ? unsigned(bx) : blockIdx.x, uy = XY ? unsigned(by) : blockIdx.y; // unsigned, as blockIdx
++    const int groups = G / HPC, hk = uy / groups, hg = uy % groups;
++    const int row0 = ux * 16 * RB, last = min(row0 + 16 * RB, W) - 1;
+     const int head = hk * G + hg * HPC + warp % HPC, wrow = row0 + (warp / HPC) * 16;
+     // the first tile any row of the block sees: its first row's window start (win 0: key 0)
+     const int t0 = win > 0 ? max(p0 + row0 - win + 1, 0) / BN : 0;
+@@ -282,7 +285,7 @@ template <int D, int WARPS, int HPC, int NS>
+ __device__ __noinline__ void wattn_odd(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
+                                        __nv_bfloat16* out, int p0, int W, int H, int HK, int G, float scale, int win,
+                                        int ring) {
+-    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
++    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0);
+ }
+ 
+ template <int D, int WARPS, int HPC, int NS>
+@@ -290,7 +293,7 @@ __global__ void __launch_bounds__(32 * WARPS, 1)
+ wattn_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+              const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK,
+              int G, float scale, int win, int ring) {
+-    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring))
++    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0))
+         wattn_odd<D, WARPS, HPC, NS>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
+ }
+ 
+@@ -299,7 +302,7 @@ template <int D, int WARPS, int HPC, int NS>
+ __device__ __noinline__ void wattn_odd_pg(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
+                                           __nv_bfloat16* out, int p0, int W, int H, int HK, int G, float scale,
+                                           int win, int ring, Pg pg) {
+-    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, pg);
++    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0, pg);
+ }
+ 
+ // wattn_kernel over a stream's pages: kc/vc a layer's region, tab the stream's row of page ids.
+@@ -309,7 +312,7 @@ __device__ __forceinline__ void wattn_pg(const __nv_bfloat16* __restrict__ q, co
+                                          int W, int H, int HK, int G, float scale, int win, int ring,
+                                          const int* __restrict__ tab, long long page, int tok) {
+     const Pg pg{tab, page, tok, 0};
+-    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, pg))
++    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0, pg))
+         wattn_odd_pg<D, WARPS, HPC, NS>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, pg);
+ }
+ 
+@@ -565,6 +568,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_window_decode_tc(
+         decode_tc_odd(q, kc, vc, out, pos, slot, h, hk, win, ring, scale);
+ }
+ 
++#include "window_attention_gqa.cuh"
++
+ } // namespace tf_window_prompt
+ 
+ // Head dim 128, eight warps, four or eight query heads a block, eight staging slots.
+diff --git a/zig/kernels/cuda/window_attention_gqa.cuh b/zig/kernels/cuda/window_attention_gqa.cuh
+new file mode 100644
+index 0000000000..9352dd0dde
+--- /dev/null
++++ b/zig/kernels/cuda/window_attention_gqa.cuh
+@@ -0,0 +1,235 @@
++// wattn_kernel<128, 8, 8, 8>'s bits as tf_pattn_gqa_128 was rebuilt: 4 warps a block, 2 blocks an SM, 64-key tiles.
++#pragma once
++
++#ifndef WGQA_VLANE
++#define WGQA_VLANE 0
++#endif
++
++constexpr int WGQA_THREADS = 128, WGQA_HEADS = 4, WGQA_ROWS = 16, WGQA_SMEM = 2 * BN * 128 * 2;
++
++// wattn_rows' fold of a tile's 64 scores: rows pos0, pos1 see keys [lo, pos]; MASK false: every key of the tile.
++template <bool MASK>
++__device__ __forceinline__ void wgqa_fold(float (&sc)[8][4], int kb, int lo0, int lo1, int pos0, int pos1, float scale,
++                                          float& m0, float& m1, float& l0, float& l1, float& a0, float& a1) {
++    float tm0 = -INFINITY, tm1 = -INFINITY;
++#pragma unroll
++    for (int n = 0; n < 8; ++n) {
++        const int c = kb + 8 * n;
++        if constexpr (MASK) {
++            sc[n][0] = c >= lo0 && c <= pos0 ? __fmul_rn(sc[n][0], scale) : -INFINITY;
++            sc[n][1] = c + 1 >= lo0 && c + 1 <= pos0 ? __fmul_rn(sc[n][1], scale) : -INFINITY;
++            sc[n][2] = c >= lo1 && c <= pos1 ? __fmul_rn(sc[n][2], scale) : -INFINITY;
++            sc[n][3] = c + 1 >= lo1 && c + 1 <= pos1 ? __fmul_rn(sc[n][3], scale) : -INFINITY;
++        } else {
++#pragma unroll
++            for (int e = 0; e < 4; ++e) sc[n][e] = __fmul_rn(sc[n][e], scale);
++        }
++        tm0 = fmaxf(tm0, fmaxf(sc[n][0], sc[n][1]));
++        tm1 = fmaxf(tm1, fmaxf(sc[n][2], sc[n][3]));
++    }
++    for (int x = 1; x <= 2; x *= 2) {
++        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, x));
++        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, x));
++    }
++    const bool act0 = tm0 != -INFINITY, act1 = tm1 != -INFINITY;
++    const float n0 = act0 ? fmaxf(m0, tm0) : m0, n1 = act1 ? fmaxf(m1, tm1) : m1;
++    a0 = act0 ? (m0 == -INFINITY ? 0.0f : texp(__fsub_rn(m0, n0))) : 1.0f;
++    a1 = act1 ? (m1 == -INFINITY ? 0.0f : texp(__fsub_rn(m1, n1))) : 1.0f;
++    float c0[8], c1[8];
++    if constexpr (MASK) {
++#pragma unroll
++        for (int n = 0; n < 8; ++n) {
++            const int c = kb + 8 * n;
++            sc[n][0] = act0 && c >= lo0 && c <= pos0 ? texp(__fsub_rn(sc[n][0], n0)) : 0.0f;
++            sc[n][1] = act0 && c + 1 >= lo0 && c + 1 <= pos0 ? texp(__fsub_rn(sc[n][1], n0)) : 0.0f;
++            sc[n][2] = act1 && c >= lo1 && c <= pos1 ? texp(__fsub_rn(sc[n][2], n1)) : 0.0f;
++            sc[n][3] = act1 && c + 1 >= lo1 && c + 1 <= pos1 ? texp(__fsub_rn(sc[n][3], n1)) : 0.0f;
++            c0[n] = __fadd_rn(sc[n][0], sc[n][1]);
++            c1[n] = __fadd_rn(sc[n][2], sc[n][3]);
++        }
++    } else {
++        // texp(s - n) is ex2.approx(fmul_rn(fsub_rn(s, n), LOG2E)); .ftz returns the same value for exponents >= -126
++        float lo = INFINITY;
++#pragma unroll
++        for (int n = 0; n < 8; ++n) {
++            sc[n][0] = __fmul_rn(__fsub_rn(sc[n][0], n0), LOG2E);
++            sc[n][1] = __fmul_rn(__fsub_rn(sc[n][1], n0), LOG2E);
++            sc[n][2] = __fmul_rn(__fsub_rn(sc[n][2], n1), LOG2E);
++            sc[n][3] = __fmul_rn(__fsub_rn(sc[n][3], n1), LOG2E);
++            lo = fminf(lo, fminf(fminf(sc[n][0], sc[n][1]), fminf(sc[n][2], sc[n][3])));
++        }
++        if (__all_sync(0xffffffffu, act0 && act1 && lo >= -126.0f)) {
++#pragma unroll
++            for (int n = 0; n < 8; ++n)
++#pragma unroll
++                for (int e = 0; e < 4; ++e) asm("ex2.approx.ftz.f32 %0, %0;\n" : "+f"(sc[n][e]));
++        } else {
++#pragma unroll
++            for (int n = 0; n < 8; ++n)
++#pragma unroll
++                for (int e = 0; e < 4; ++e) {
++                    float y;
++                    asm("ex2.approx.f32 %0, %1;\n" : "=f"(y) : "f"(sc[n][e]));
++                    sc[n][e] = (e < 2 ? act0 : act1) ? y : 0.0f;
++                }
++        }
++#pragma unroll
++        for (int n = 0; n < 8; ++n) {
++            c0[n] = __fadd_rn(sc[n][0], sc[n][1]);
++            c1[n] = __fadd_rn(sc[n][2], sc[n][3]);
++        }
++    }
++    l0 = __fmaf_rn(l0, a0, rowsum(c0));
++    l1 = __fmaf_rn(l1, a1, rowsum(c1));
++    m0 = n0;
++    m1 = n1;
++}
++
++#ifndef WGQA_NO_ODD
++// wattn_rows' ODD path for one block of tf_wattn_gqa_128: four warps, a head each, 16 rows (row tile bx, group by).
++__device__ __noinline__ void wgqa_odd(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
++                                      __nv_bfloat16* out, int p0, int W, int H, int HK, int G, float scale, int win,
++                                      int ring, int bx, int by) {
++    wattn_rows<128, WGQA_HEADS, WGQA_HEADS, 4, true, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, bx, by);
++}
++#endif
++
++__device__ __forceinline__ void wgqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
++                                          const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0,
++                                          int W, int H, int HK, int G, float scale, int win, int ring) {
++    constexpr int D = 128, C = 16, K16 = 8, WARPS = WGQA_HEADS, THREADS = 32 * WARPS, NSL = 2, ITEM = BN * C;
++    extern __shared__ uint4 wsmem[];
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
++    const int groups = G / WARPS, bid = blockIdx.x + gridDim.x * blockIdx.y;
++    const int hy = bid % gridDim.y, rt = bid / gridDim.y;
++    const int hk = hy / groups, head = hk * G + (hy % groups) * WARPS + warp;
++    const int bx = gridDim.x - 1 - rt, row0 = bx * 16, last = min(row0 + 16, W) - 1;  // the longest rows first
++    const int t0 = win > 0 ? max(p0 + row0 - win + 1, 0) / BN : 0;  // the first tile any row of the block sees
++    const int tend = (p0 + last) / BN + 1, items = 2 * (tend - t0), limit = p0 + W;
++    auto stage = [&](int item) {  // item 2i: tile t0 + i's 64 keys, 2i + 1: its 64 values
++        const int key0 = (t0 + item / 2) * BN;
++        const int base = ring > 0 ? key0 % ring : key0;  // a ring keeps key p at row p % ring
++        const __nv_bfloat16* src = (item & 1) ? vc : kc;
++#pragma unroll
++        for (int j = 0; j < ITEM / THREADS; ++j) {
++            const int i = threadIdx.x + j * THREADS, r = i / C, c = i % C;
++            int row = base + r;
++            if (ring > 0 && row >= ring) row -= ring;
++            const bool in = key0 + r < limit;  // past the cache's filled keys: zeros, never read
++            cp16z(wsmem + (item % NSL) * ITEM + sw<D>(r, c), src + ((int64_t)(in ? row : 0) * HK + hk) * D + c * 8, in);
++        }
++    };
++    uint32_t qa[K16][4];
++    const int r0 = row0 + g, r1 = r0 + 8;
++    {
++        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(q + ((int64_t)min(r0, W - 1) * H + head) * D);
++        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(q + ((int64_t)min(r1, W - 1) * H + head) * D);
++#pragma unroll
++        for (int k = 0; k < K16; ++k) {
++            qa[k][0] = r0 < W ? q0[8 * k + qd] : 0u;
++            qa[k][1] = r1 < W ? q1[8 * k + qd] : 0u;
++            qa[k][2] = r0 < W ? q0[8 * k + qd + 4] : 0u;
++            qa[k][3] = r1 < W ? q1[8 * k + qd + 4] : 0u;
++        }
++    }
++    if (items > 0) stage(0);
++    commit();
++    float o[C][4];
++#pragma unroll
++    for (int i = 0; i < C; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
++    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
++    const int pos0 = p0 + r0, pos1 = pos0 + 8;
++    const int lo0 = win > 0 ? pos0 - win + 1 : 0, lo1 = win > 0 ? pos1 - win + 1 : 0;
++    auto take = [&](int it) -> const uint4* {  // item it landed, and every warp is done with the other slot
++        cp_wait<0>();
++        __syncthreads();
++        if (it + 1 < items) stage(it + 1);
++        commit();
++        return wsmem + (it % NSL) * ITEM;
++    };
++    auto step = [&](int t, auto masked) {
++        constexpr bool MASK = decltype(masked)::value;
++        const int i2 = 2 * (t - t0);
++        float sc[8][4];
++        const uint4* ks = take(i2);
++#pragma unroll
++        for (int k = 0; k < K16; ++k) {
++#pragma unroll
++            for (int n = 0; n < 8; n += 2) {
++                uint32_t b[4];
++                ldmatrix4(b, ks + sw<D>(8 * (n + mt / 2) + lane % 8, 2 * k + mt % 2));
++                if (k == 0) {
++                    mma0(sc[n], qa[k], b[0], b[1]);
++                    mma0(sc[n + 1], qa[k], b[2], b[3]);
++                } else {
++                    mma(sc[n], qa[k], b[0], b[1]);
++                    mma(sc[n + 1], qa[k], b[2], b[3]);
++                }
++            }
++        }
++        float a0, a1;
++        wgqa_fold<MASK>(sc, t * BN + 2 * qd, lo0, lo1, pos0, pos1, scale, m0, m1, l0, l1, a0, a1);
++#pragma unroll
++        for (int i = 0; i < C; ++i) {
++            o[i][0] = __fmul_rn(o[i][0], a0);
++            o[i][1] = __fmul_rn(o[i][1], a0);
++            o[i][2] = __fmul_rn(o[i][2], a1);
++            o[i][3] = __fmul_rn(o[i][3], a1);
++        }
++        uint32_t pa[4][4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            pa[j][0] = pack(sc[2 * j][0], sc[2 * j][1]);
++            pa[j][1] = pack(sc[2 * j][2], sc[2 * j][3]);
++            pa[j][2] = pack(sc[2 * j + 1][0], sc[2 * j + 1][1]);
++            pa[j][3] = pack(sc[2 * j + 1][2], sc[2 * j + 1][3]);
++        }
++        const uint4* vs = take(i2 + 1);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {  // 16-key chunks in key order, as wattn_rows' values
++#pragma unroll
++            for (int i = 0; i < C; i += 2) {
++                uint32_t b[4];
++                ldmatrix4t(b, vs + sw<D>(16 * j + 8 * (mt % 2) + lane % 8, (i + mt / 2) ^ WGQA_VLANE));
++                mma(o[i], pa[j], b[0], b[1]);
++                mma(o[i + 1], pa[j], b[2], b[3]);
++            }
++        }
++    };
++    // tiles every row of the block sees whole: past the last row's window start, before the first row's position
++    const int hi_lo = win > 0 ? p0 + row0 + 15 - win + 1 : 0;
++    const int wlo = min(tend, max(t0, hi_lo > 0 ? (hi_lo + BN - 1) / BN : 0));
++    const int whi = max(wlo, min(tend, (p0 + row0 + 1) / BN));
++    int t = t0;
++    for (; t < wlo; ++t) step(t, std::true_type{});
++    for (; t < whi; ++t) step(t, std::false_type{});
++    for (; t < tend; ++t) step(t, std::true_type{});
++    cp_wait<0>();
++#ifndef WGQA_NO_ODD
++    if (__syncthreads_or(attn_odd::nonfinite_out<C>(o, r0 < W, r1 < W))) {
++        __syncthreads();
++        wgqa_odd(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, bx, hy);
++        return;
++    }
++#endif
++#pragma unroll
++    for (int i = 0; i < C; ++i) {
++        const int d = 8 * i + 2 * qd;
++        if (r0 < W)
++            *reinterpret_cast<uint32_t*>(out + ((int64_t)r0 * H + head) * D + d) =
++                pack(tdiv(o[i][0], l0), tdiv(o[i][1], l0));
++        if (r1 < W)
++            *reinterpret_cast<uint32_t*>(out + ((int64_t)r1 * H + head) * D + d) =
++                pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
++    }
++}
++
++#if !WGQA_VLANE
++// Head dim 128, G a multiple of 4: wattn_kernel<128, 8, 8, 8>'s bits at two blocks an SM.
++extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
++    tf_wattn_gqa_128(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
++                     const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK,
++                     int G, float scale, int win, int ring) {
++    wgqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
++}
++#endif
+diff --git a/zig/src/core/contract/muse_glimmer_records.zig b/zig/src/core/contract/muse_glimmer_records.zig
+index b224351009..7bc4a1aa4a 100644
+--- a/zig/src/core/contract/muse_glimmer_records.zig
++++ b/zig/src/core/contract/muse_glimmer_records.zig
+@@ -1,4 +1,4 @@
+-//! Muse Glimmer 1.5 CUDA kernel records: NVFP4 embedding, global prompt attention, W4A4 prompt MLP (nvcc 13.0).
++//! Muse Glimmer 1.5 CUDA kernel records: NVFP4 embedding, prompt attention, fused norms, W4A4 prompt MLP (nvcc 13.0).
+ const std = @import("std");
+ const registry = @import("registry.zig");
+ const R = registry.CudaRecord;
+@@ -34,6 +34,26 @@ pub const cuda = [_]R{
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_narrow", .threads = 256, .dynamic = 80720, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu", .threads = 256, .dynamic = 73792, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 } } },
++    .{
++        .launch = .{ .name = "muse_glimmer norms tf_rms_add_rms_rows_bf16h_f32w", .image = "norms", .symbol = "tf_rms_add_rms_rows_bf16h_f32w", .threads = 256 },
++        .usage = .{
++            .{ .regs = 140, .static = 64, .bound = 256 },
++            .{ .regs = 140, .static = 64, .bound = 256 },
++            .{ .regs = 140, .static = 64, .bound = 256 },
++            .{ .regs = 124, .static = 64, .bound = 256 },
++            .{ .regs = 124, .static = 64, .bound = 256 },
++        },
++    },
++    .{
++        .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128", .image = "window_attention", .symbol = "tf_wattn_gqa_128", .threads = 128, .dynamic = 32768 },
++        .usage = .{
++            .{ .regs = 255, .static = 0, .bound = 128 },
++            .{ .regs = 255, .static = 0, .bound = 128 },
++            .{ .regs = 255, .static = 0, .bound = 128 },
++            .{ .regs = 245, .static = 0, .bound = 128 },
++            .{ .regs = 245, .static = 0, .bound = 128 },
++        },
++    },
+ };
+ 
+ test "Muse Glimmer records: each launch fits every SM by its measured record" {
+diff --git a/zig/src/cuda/norms.zig b/zig/src/cuda/norms.zig
+index 2789a97129..c3e64424ef 100644
+--- a/zig/src/cuda/norms.zig
++++ b/zig/src/cuda/norms.zig
+@@ -74,6 +74,7 @@ pub const Norms = struct {
+     add_rms_bf16_fn: Function,
+     add_rms_h_fn: Function,
+     add_rms_h_f32w_fn: Function,
++    rms_add_rms_h_fn: Function, // rms then addRmsH (fp32 weights) in one launch
+     moe_add_rms_h_fn: Function, // the expert slots' sum added to the residual, then the strided norm
+     gated_fns: [3]Function, // head dim 64, 128, 256
+     rms_sums_fn: Function,
+@@ -97,6 +98,7 @@ pub const Norms = struct {
+             .add_rms_bf16_fn = try mod.function("tf_add_rms_rows_bf16"),
+             .add_rms_h_fn = try mod.function("tf_add_rms_rows_bf16h"),
+             .add_rms_h_f32w_fn = try mod.function("tf_add_rms_rows_bf16h_f32w"),
++            .rms_add_rms_h_fn = try mod.function("tf_rms_add_rms_rows_bf16h_f32w"),
+             .moe_add_rms_h_fn = try mod.function("tf_moe_add_rms_rows_bf16h"),
+             .gated_fns = .{ try mod.function("tf_gated_rms_rows_64"), try mod.function("tf_gated_rms_rows_128"), try mod.function("tf_gated_rms_rows_256") },
+             .rms_sums_fn = try mod.function("tf_rms_rows_sums"),
+@@ -207,6 +209,20 @@ pub const Norms = struct {
+         try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
+     }
+ 
++    /// rms(o, wb, eps_b) to a bf16 branch kept in registers, then addRmsH(branch, h, w, h, y, xs, eps): the same bits.
++    pub fn rmsAddRmsH(n: *const Norms, s: Stream, o: u64, wb: u64, eps_b: f32, h: u64, w: u64, y: u64, xs: ?u64, rows: usize, width: usize, eps: f32) !void {
++        if (width % 64 != 0 or !vectorOk(width, &.{ o, wb, h, w, y })) return error.RowShape;
++        if (rows == 0) return;
++        var a: launch_.Args = .{};
++        a.add(o);
++        a.add(wb);
++        a.add(eps_b);
++        for ([_]u64{ h, w, y, xs orelse 0 }) |v| a.add(v);
++        a.add(@as(i32, @intCast(width)));
++        a.add(eps);
++        try launch_.launch(n.rms_add_rms_h_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
++    }
++
+     /// h = bf16(x + bf16(the `routed` slots' fma chain by wt + the rest's sum)), y = rms(h) w, xs: moe_row's order.
+     pub fn moeAddRmsH(n: *const Norms, s: Stream, x: u64, ys: u64, ys_kind: Kind, wt: u64, routed: usize, slots: usize, w: u64, h: u64, y: u64, xs: u64, rows: usize, width: usize, eps: f32) !void {
+         if (width % 64 != 0 or width > strided_most or ys_kind == .f16) return error.RowShape;
+diff --git a/zig/src/cuda/window_attention.zig b/zig/src/cuda/window_attention.zig
+index 92618ea70c..c8bc91ae1e 100644
+--- a/zig/src/cuda/window_attention.zig
++++ b/zig/src/cuda/window_attention.zig
+@@ -13,8 +13,8 @@ const Stream = stream_.Stream;
+ /// A Window's `pg` (win 0, 128's prompt, 256, 512): caches name a layer in page 0, `table` rows of ids a slot.
+ pub const Pages = struct { table: u64, page_elems: usize, tokens: usize, stride: usize = 0 };
+ 
+-/// A row's heads and keys (pos - win, pos] (win 0: all) at cache row slot * ring + key % ring; p32: wide P in halves.
+-pub const Window = struct { h: usize, hk: usize, d: usize, win: usize, ring: usize, scale: f32, p32: bool = false, pg: ?Pages = null };
++/// Keys (pos - win, pos] (win 0: all) at row slot * ring + key % ring; p32: P in halves; gqa: tf_wattn_gqa_128 rows.
++pub const Window = struct { h: usize, hk: usize, d: usize, win: usize, ring: usize, scale: f32, p32: bool = false, pg: ?Pages = null, gqa: bool = false };
+ 
+ /// Positions a head dim 256 page holds (a multiple of): the decode chunk, so a chunk and a prompt tile stay in a page.
+ pub const page_unit = chunk_keys;
+@@ -61,6 +61,11 @@ const rows_smem = [_]u32{ 4 * 32 * 32 * 16 + 8 * 16 * 32 * 4, 2 * 32 * 64 * 16 +
+ /// The prompt kernel's instances: head dim 128, 8 warps, 4 or 8 query heads a block (`hpc`), 8 staging slots.
+ const prompt_name = "_ZN16tf_window_prompt12wattn_kernelILi128ELi8ELi{d}ELi8EEEvPK13__nv_bfloat16S3_S3_PS1_iiiiifii";
+ const prompt_smem: u32 = 8 * 32 * 16 * 16; // NS * HALF * (D / 8) uint4
++/// tf_wattn_gqa_128: four warps (a query head each) over 16 rows, two 64-key K or V slots, two blocks an SM.
++pub const gqa_heads = 4;
++pub const gqa_rows = 16;
++pub const gqa_threads = 128;
++pub const gqa_smem: u32 = 2 * 64 * 128 * 2;
+ /// tf_window_decode_tc: four warps' K and V slots of 32 keys (64 KiB), reused for the warps' partials.
+ const tc_smem: u32 = 4 * 2 * 32 * 16 * 16;
+ 
+@@ -71,6 +76,7 @@ pub const WindowAttention = struct {
+     tc_fn: Function,
+     prompt_fns: [2]Function, // 4, then 8 query heads a block
+     prompt_pg_fns: [2]Function, // the same over a stream's pages (tf_window_prompt_h4_pg, _h8_pg)
++    gqa_fn: Function, // tf_wattn_gqa_128 (Window.gqa)
+     rows: Module, // window_rows.cu
+     pages: ?Module = null, // window_pages.cu (loadPages): window_rows.cuh over paged caches
+     put_fn: ?Function = null, // tf_wrows_put: rows into paged caches
+@@ -102,7 +108,9 @@ pub const WindowAttention = struct {
+             for (f.prompt) |pf| try pf.allowDynamicShared(smem);
+             if (dim == 512) try f.part.allowDynamicShared(staged_smem);
+         }
+-        return .{ .mod = mod, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
++        const gqa_fn = try mod.function("tf_wattn_gqa_128");
++        try gqa_fn.allowDynamicShared(gqa_smem);
++        return .{ .mod = mod, .gqa_fn = gqa_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
+             const f = try mod.function("tf_window_decode_tc");
+             try f.allowDynamicShared(tc_smem);
+             break :tc f;
+@@ -275,6 +283,7 @@ pub const WindowAttention = struct {
+         if (w.d != 128 or w.hk == 0 or w.h % w.hk != 0 or grp % 4 != 0) return error.WindowShape;
+         if (w.pg) |pg| if (w.win != 0 or pg.tokens == 0 or pg.page_elems > std.math.maxInt(i63)) return error.WindowShape;
+         if (n == 0) return;
++        if (w.gqa and w.pg == null) return promptGqa(g.gqa_fn, s, q, kc, vc, out, p0, n, w);
+         const hpc: usize = if (grp % 8 == 0) 8 else 4;
+         var a: launch_.Args = .{};
+         for ([_]u64{ q, kc, vc, out }) |v| a.add(v);
+@@ -288,6 +297,21 @@ pub const WindowAttention = struct {
+         try launch_.launch((if (w.pg != null) g.prompt_pg_fns else g.prompt_fns)[if (hpc == 8) 1 else 0], cfg, s, &a);
+     }
+ 
++    /// Head dim 128 prompt rows on tf_wattn_gqa_128 (or the contract's control `f`): a block 16 rows of 4 heads.
++    pub fn promptGqa(f: Function, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, n: usize, w: Window) !void {
++        const grp = w.h / w.hk;
++        if (w.d != 128 or w.pg != null or grp % gqa_heads != 0) return error.WindowShape;
++        if (n == 0) return;
++        var a: launch_.Args = .{};
++        for ([_]u64{ q, kc, vc, out }) |v| a.add(v);
++        for ([_]usize{ p0, n, w.h, w.hk, grp }) |v| a.add(@as(i32, @intCast(v)));
++        a.add(w.scale);
++        a.add(@as(i32, @intCast(w.win)));
++        a.add(@as(i32, @intCast(w.ring)));
++        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((n + gqa_rows - 1) / gqa_rows), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem };
++        try launch_.launch(f, cfg, s, &a);
++    }
++
+     /// Wide prompt rows, G up to 16; row i's last key hi[i] (int32, in [p0 + i, p0 + n)) or its position (null).
+     pub fn promptRows(g: *const WindowAttention, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, n: usize, w: Window, hi: ?u64) !void {
+         if (!wide(w.d)) return error.WindowShape;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index ef926e5d97..e46ac83ae0 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -86,6 +86,7 @@ const Pass = struct {
+             .win = c.sliding_window,
+             .ring = ring,
+             .scale = kern.scale,
++            .gqa = true, // prompt rows on tf_wattn_gqa_128
+         };
+         if (p.prompt) {
+             const off = p.chains[0].slot * ring * m.w.kv_width * 2;
+@@ -296,11 +297,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+     var full_at: usize = 0;
+     var sliding_at: usize = 0;
+     for (w.layers, 0..) |l, li| {
+-        // Pre-attention centered RMSNorm (plus previous layer post-FFN residual add on layers > 0)
++        // Pre-attention centered RMSNorm (on layers > 0, the previous layer's post-FFN norm and residual add ran it)
+         if (li == 0) {
+             try k.norms.rms(s, x.h, .bf16, l.input_norm, x.x, .bf16, rows, c.hidden, cfg.rms_norm_eps);
+         } else {
+-            try k.norms.addRmsH(s, x.r, x.h, l.input_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+             if (m.n_taps > 0) {
+                 if (graphed) {
+                     if (std.mem.indexOfScalar(u32, m.taps[0..m.n_taps], @intCast(li - 1))) |ti| {
+@@ -379,12 +379,15 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
+         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+         try p.attnProject(l.o, false, x.y, x.o, rows);
+-        try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
+         // TF_MG_MLP4=two: the pre-FFN norm hands gate|up its two-term rows directly (addRmsQuant2, the same bytes)
+         const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+         if (two != null) {
++            try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
+             try k.w4a4.?.addRmsQuant2(s, x.r, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+-        } else try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++        } else {
++            // (rms(o) -> r, then addRmsH(r, h) -> h, x, in one launch with the same bits)
++            try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
++        }
+ 
+         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+         const w4a4 = if (mlp4) mlpW4a4(l) else null;
+@@ -403,14 +406,14 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+                 if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
+             }
+         } else try p.mlpW4a16(l, mg, mu, rows);
+-        try k.norms.rms(s, x.o, .bf16, l.post_ffn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
++        // Post-FFN norm, residual add, then the next layer's input norm (or the final norm) in one launch
++        const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
++        try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+     }
+ 
+-    // Final residual add + standard RMSNorm (pre-scaled by output_multiplier)
++    // Final residual add + standard RMSNorm (pre-scaled by output_multiplier): the last layer's fused norm ran it
+     if (w.layers.len == 0) {
+         try k.norms.rms(s, x.h, .bf16, w.final_norm_scaled, x.x, .bf16, rows, c.hidden, cfg.rms_norm_eps);
+-    } else {
+-        try k.norms.addRmsH(s, x.r, x.h, w.final_norm_scaled, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+     }
+ 
+     if (heads == 0) return;
+diff --git a/zig/tests/cuda/contract_norms_tail.zig b/zig/tests/cuda/contract_norms_tail.zig
+index 639ac24039..3184b6461e 100644
+--- a/zig/tests/cuda/contract_norms_tail.zig
++++ b/zig/tests/cuda/contract_norms_tail.zig
+@@ -11,8 +11,8 @@ const rows = core.contract.rows;
+ const ref = core.norms_ref;
+ const bfr = core.bf16_round;
+ 
+-/// Kernels by output (y, residual h; add_: add_rms_h; moe_: on 8 bf16 or fp32 expert slots), controls drop a rounding.
+-pub const Which = enum { round_y, round_h, once_y, once_h, add_y, add_h, moe_bf16_y, moe_bf16_h, moe_f32_y, moe_f32_h, parts_once_y, parts_round_y, drop_branch_row, drop_branch_out, drop_sum, drop_row, moe_keep_f32 };
++/// Kernels by output (y, h; add_: add_rms_h; moe_: 8 expert slots; fused_: rms, add_rms_h); controls drop a rounding.
++pub const Which = enum { round_y, round_h, once_y, once_h, add_y, add_h, moe_bf16_y, moe_bf16_h, moe_f32_y, moe_f32_h, parts_once_y, parts_round_y, fused_y, fused_h, drop_branch_row, drop_branch_out, drop_sum, drop_row, moe_keep_f32 };
+ 
+ /// Nemotron's expert slots a row: top 6 routed, then 2 shared of weight 1.
+ pub const moe_slots = 8;
+@@ -55,6 +55,8 @@ pub fn spec(which: Which) c.Spec {
+             .moe_f32_h => "cuda norm tf_moe_add_rms_rows_bf16h (h = x + bf16 combine of 8 fp32 slots), residual h",
+             .parts_once_y => "cuda norm parts tf_rms_rows_bf16h_parts (strided rows, rounded once, two parts a row), output y",
+             .parts_round_y => "cuda norm parts tf_rms_rows_bf16h_parts_round (strided rows, MLX's, two parts a row), output y",
++            .fused_y => "cuda norm tf_rms_add_rms_rows_bf16h_f32w (h += bf16 rms(x) wb, fp32 weights), output y",
++            .fused_h => "cuda norm tf_rms_add_rms_rows_bf16h_f32w (h += bf16 rms(x) wb, fp32 weights), residual h",
+             .drop_branch_row => "control: MLX tail without the branch's normalized-row rounding",
+             .drop_branch_out => "control: MLX tail without the branch output's rounding",
+             .drop_sum => "control: MLX tail without the sum's rounding before the scalar",
+@@ -71,11 +73,13 @@ pub fn spec(which: Which) c.Spec {
+         .ops = 8,
+         .mids = 4, // a rounding point decided the other way by the fp32 inverse: two output half-ulps a point
+         .out = .bf16,
++        .replaces = if (fused(which)) "tf_rms_rows_bf16 then tf_add_rms_rows_bf16h_f32w" else null,
+         .tiles = .{ .{}, .{}, .{ .size = 2048, .step = 64, .min = 64 } },
+         .served = switch (which) {
+             .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .moe_keep_f32 => &.{ .{ .rows = 16, .n = 2688, .k = 2688 }, .{ .rows = 300, .n = 2688, .k = 2688 } }, // Nemotron's residual
+             .parts_once_y => &.{ .{ .rows = 32, .n = 2688, .k = 2688 }, .{ .rows = 2, .n = 2688, .k = 2688 } }, // its MTP halves
+             .parts_round_y => &.{ .{ .rows = 128, .n = 512, .k = 512 }, .{ .rows = 2400, .n = 512, .k = 512 } }, // its Mamba groups
++            .fused_y, .fused_h => &.{ .{ .rows = 16, .n = 6656, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 6656 } }, // Muse Glimmer's residual
+             else => &.{ .{ .rows = 17, .n = 3840, .k = 3840 }, .{ .rows = 3, .n = 5376, .k = 5376 }, .{ .rows = 16, .n = 1152, .k = 1152 } }, // Gemma 4 12B, 31B; Hy4-flash ViT PatchMerger
+         },
+         .sums = .{ .f16 = 40, .bf16 = 0, .why = if (hView(which) and moe(which)) why_slots else why },
+@@ -84,7 +88,7 @@ pub fn spec(which: Which) c.Spec {
+ 
+ pub fn control(which: Which) ?g.Gate {
+     return switch (which) {
+-        .round_y, .round_h, .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .parts_once_y, .parts_round_y => null,
++        .round_y, .round_h, .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .parts_once_y, .parts_round_y, .fused_y, .fused_h => null,
+         else => .shapes,
+     };
+ }
+@@ -98,14 +102,14 @@ pub fn symbol(which: Which) [:0]const u8 {
+ 
+ fn round(which: Which) bool {
+     return switch (which) {
+-        .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .moe_keep_f32, .parts_once_y => false,
++        .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .moe_keep_f32, .parts_once_y, .fused_y, .fused_h => false,
+         else => true,
+     };
+ }
+ 
+ fn hView(which: Which) bool {
+     return switch (which) {
+-        .round_h, .once_h, .add_h, .moe_bf16_h, .moe_f32_h, .moe_keep_f32 => true,
++        .round_h, .once_h, .add_h, .moe_bf16_h, .moe_f32_h, .moe_keep_f32, .fused_h => true,
+         else => false,
+     };
+ }
+@@ -119,6 +123,11 @@ fn branch(which: Which) bool {
+     return residual(which) and which != .add_y and which != .add_h and !moe(which);
+ }
+ 
++/// The branch norm and the add in one launch, fp32 weights, no scalar: Muse Glimmer's two norms around a residual add.
++fn fused(which: Which) bool {
++    return which == .fused_y or which == .fused_h;
++}
++
+ fn moe(which: Which) bool {
+     return switch (which) {
+         .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .moe_keep_f32 => true,
+@@ -159,6 +168,9 @@ pub const Tail = struct {
+     ys: u64 = 0, // moe_'s expert slots [rows, slots, width] and their weights [rows, slots]
+     wt: u64 = 0,
+     out: [3]u64 = undefined, // h, y, xs
++    w32: [2]u64 = undefined, // fused_: wb and w as fp32
++    base: [4]u64 = undefined, // fused_: the replaced launches' branch, h, y, xs
++    r: []const u16 = &.{}, // fused_: the residual h starts as, uploaded into out[0] before each launch
+     msg: [200]u8 = undefined,
+ 
+     pub fn deinit(self: *Tail) void {
+@@ -256,7 +268,7 @@ pub const Tail = struct {
+             }
+         }
+         const br = branch(self.which);
+-        self.k = .{ .rows = shape.rows, .width = width, .round = round(self.which), .x = x, .w = w, .r = if (residual(self.which) and !mo) r else null, .wb = if (br) wb else null, .sc = if (br) sc else null, .moe = if (mo) .{ .slots = moe_slots, .ys = ys, .wt = wt } else null, .chain_sums = mo or !residual(self.which) };
++        self.k = .{ .rows = shape.rows, .width = width, .round = round(self.which), .x = x, .w = w, .r = if (residual(self.which) and !mo) r else null, .wb = if (br) wb else null, .sc = if (br and !fused(self.which)) sc else null, .moe = if (mo) .{ .slots = moe_slots, .ys = ys, .wt = wt } else null, .chain_sums = mo or !residual(self.which) };
+         for ([_][]const u8{ std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(r), std.mem.sliceAsBytes(wb), std.mem.asBytes(&sc), std.mem.sliceAsBytes(w) }, &self.dev) |bytes, *d| d.* = try self.rig.input(bytes);
+         if (hView(self.which)) {
+             self.out[0] = try self.rig.output(n * 2);
+@@ -266,6 +278,15 @@ pub const Tail = struct {
+             self.out[0] = try self.rig.output(n * 2);
+         }
+         self.out[2] = try self.rig.output(n / 64 * 4);
++        if (fused(self.which)) {
++            for ([_][]const u16{ wb, w }, &self.w32) |bf, *d| {
++                const f = try a.alloc(f32, width);
++                for (f, bf) |*v, b| v.* = @floatCast(bfr.value(b));
++                d.* = try self.rig.input(std.mem.sliceAsBytes(f));
++            }
++            for ([_]usize{ n * 2, n * 2, n * 2, n / 64 * 4 }, &self.base) |len, *d| d.* = try self.rig.scratch(len);
++            self.r = r;
++        }
+         if (mo) {
+             const bytes = try a.alloc(u8, ys.len * @as(usize, if (slotKind(self.which) == .f32) 4 else 2));
+             for (ys, 0..) |y, i| {
+@@ -298,6 +319,9 @@ pub const Tail = struct {
+             args.add(@as(c_int, @intCast(k.width)));
+             args.add(@as(f32, 1e-6));
+             try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(k.rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &args);
++        } else if (fused(self.which)) {
++            try self.upload(self.out[0]);
++            try self.norms.rmsAddRmsH(s, self.dev[0], self.w32[0], 1e-6, self.out[0], self.w32[1], self.out[1], self.out[2], k.rows, k.width, 1e-6);
+         } else if (!residual(self.which)) {
+             const p = partsOf(k.rows); // contract row i is part i % p of row i / p, so the rows stay contiguous
+             try self.norms.rmsParts(s, self.dev[0], p * k.width, @intCast(k.width), self.dev[4], 0, self.out[1], p * k.width, k.width, self.out[2], k.rows / p, p, k.width, 1e-6, k.round);
+@@ -307,6 +331,30 @@ pub const Tail = struct {
+         try s.synchronize();
+     }
+ 
++    /// The residual's starting rows into h: fused_ adds the branch into h in place.
++    fn upload(self: *Tail, h: u64) !void {
++        try self.rig.s.synchronize();
++        const b: cuda.DeviceBuffer = .{ .d = self.rig.gpu.d, .ptr = h, .len = self.r.len * 2 };
++        try b.upload(0, std.mem.sliceAsBytes(self.r));
++    }
++
++    /// fused_'s baseline: tf_rms_rows_bf16 then tf_add_rms_rows_bf16h_f32w, bytes in output order (h first for h).
++    pub fn replaced(self: *Tail) ![]const u8 {
++        const s = self.rig.s;
++        const k = self.k;
++        const n = k.rows * k.width;
++        try self.upload(self.base[1]);
++        try self.norms.rms(s, self.dev[0], .bf16, self.w32[0], self.base[0], .bf16, k.rows, k.width, 1e-6);
++        try self.norms.addRmsH(s, self.base[0], self.base[1], self.w32[1], .f32, self.base[1], self.base[2], self.base[3], k.rows, k.width, 1e-6);
++        const a = self.arena.?.allocator();
++        const out = try a.alloc(u8, 2 * n * 2 + n / 64 * 4);
++        const first: usize, const second: usize = if (hView(self.which)) .{ 1, 2 } else .{ 2, 1 };
++        @memcpy(out[0 .. n * 2], try self.rig.bytes(self.base[first], n * 2));
++        @memcpy(out[n * 2 .. 2 * n * 2], try self.rig.bytes(self.base[second], n * 2));
++        @memcpy(out[2 * n * 2 ..], try self.rig.bytes(self.base[3], n / 64 * 4));
++        return out;
++    }
++
+     pub fn count(self: *Tail) usize {
+         return self.k.rows * self.k.width;
+     }
+diff --git a/zig/tests/cuda/contract_tests.zig b/zig/tests/cuda/contract_tests.zig
+index b0cf81fa1b..a32ea95df1 100644
+--- a/zig/tests/cuda/contract_tests.zig
++++ b/zig/tests/cuda/contract_tests.zig
+@@ -447,7 +447,7 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
+     var window_fns = try window_k.load(gpu.d);
+     defer window_fns.unload();
+     var windows: [window_k.cfgs.len]window_k.Window = undefined;
+-    for (window_k.cfgs, &windows) |f, *x| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .g = &window_fns };
++    for (window_k.cfgs, &windows) |f, *x| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .g = &window_fns, .ctl_fn = try window_k.control(mods[5], f) };
+     defer for (&windows) |*x| x.deinit();
+     for (&windows) |*x| try kernels.append(a, x.kernel());
+     var moe_fns = try cuda.moe_glue.MoeGlue.load(gpu.d);
+diff --git a/zig/tests/cuda/contract_window.zig b/zig/tests/cuda/contract_window.zig
+index 765f4a40c5..d4a149cb8f 100644
+--- a/zig/tests/cuda/contract_window.zig
++++ b/zig/tests/cuda/contract_window.zig
+@@ -13,8 +13,11 @@ const wa = cuda.window_attention;
+ /// Why the split decode (fp32 weights) runs attention_ref's bound: a score's rounding reaches its weight through exp.
+ const split_why = "a score's absolute rounding error is its weight's relative error: gates 1 and 3 hold outputs to attention_ref's bound";
+ 
+-/// A call's fixed heads, window and ring, and its kernels; `pages`: prompt keys in shuffled pages (_pg kernels).
+-pub const Cfg = struct { name: []const u8, h: usize, hk: usize, d: usize, win: usize, ring: usize, streams: usize = 1, prompt: bool = false, pages: usize = 0, stale: bool = false, served: []const c.Shape };
++/// A call's heads, window, ring; pages: shuffled prompt pages; gqa: tf_wattn_gqa_128 (gate 3); ctl: its planted twin.
++pub const Cfg = struct { name: []const u8, h: usize, hk: usize, d: usize, win: usize, ring: usize, streams: usize = 1, prompt: bool = false, pages: usize = 0, stale: bool = false, gqa: bool = false, ctl: ?[:0]const u8 = null, served: []const c.Shape };
++
++/// Muse Glimmer's sliding layers: 32 query heads over 2, window 2048, a 6144-row ring (4096-row passes).
++const muse_served = [_]c.Shape{ .{ .rows = 256, .n = 32, .k = 0 }, .{ .rows = 64, .n = 32, .k = 3000 }, .{ .rows = 100, .n = 32, .k = 6100 }, .{ .rows = 33, .n = 32, .k = 2040 } };
+ 
+ pub const cfgs = [_]Cfg{
+     // Kolibri's sliding layers (48 heads over 4, window 513): decode on tensor cores, prompt rows 4 heads a block
+@@ -27,6 +30,8 @@ pub const cfgs = [_]Cfg{
+     .{ .name = "cuda window prompt tf_window_prompt_h4_pg, 48/4 heads, no window, pages of 512", .h = 48, .hk = 4, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 512, .served = &.{ .{ .rows = 128, .n = 48, .k = 0 }, .{ .rows = 96, .n = 48, .k = 1500 } } },
+     .{ .name = "cuda window prompt tf_window_prompt_h4_pg, 48/4 heads, no window, pages of 37", .h = 48, .hk = 4, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 37, .served = &.{ .{ .rows = 128, .n = 48, .k = 0 }, .{ .rows = 96, .n = 48, .k = 700 } } },
+     .{ .name = "cuda window prompt tf_window_prompt_h8_pg, 16/2 heads, no window, pages of 64", .h = 16, .hk = 2, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 64, .served = &.{ .{ .rows = 64, .n = 16, .k = 100 }, .{ .rows = 48, .n = 16, .k = 0 } } },
++    .{ .name = "cuda window prompt tf_wattn_gqa_128, 32/2 heads, window 2048, ring 6144", .h = 32, .hk = 2, .d = 128, .win = 2048, .ring = 6144, .prompt = true, .gqa = true, .served = &muse_served },
++    .{ .name = "control: tf_wattn_gqa_128 reading its values from the neighbouring 8 dims", .h = 32, .hk = 2, .d = 128, .win = 2048, .ring = 6144, .prompt = true, .gqa = true, .ctl = "tf_ctl_wattn_gqa_128", .served = &muse_served },
+     .{ .name = "control: paged prompt rows whose first page id is a spare page's (all NaN)", .h = 48, .hk = 4, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 37, .stale = true, .served = &.{ .{ .rows = 128, .n = 48, .k = 0 }, .{ .rows = 96, .n = 48, .k = 700 } } },
+ };
+ 
+@@ -38,9 +43,11 @@ fn keyChain(s: c.Shape) usize {
+ /// Decode: rows, query heads (n) and the positions' bound (k); prompt: chunk rows, query heads and the chunk's start.
+ pub fn spec(f: Cfg) c.Spec {
+     const key_tile: usize = if (f.prompt or f.d != 128) 64 else 32;
+-    const row_tile: usize = if (f.prompt) 16 * (8 / (if ((f.h / f.hk) % 8 == 0) @as(usize, 8) else 4)) else 0;
++    const row_tile: usize = if (f.gqa) wa.gqa_rows else if (f.prompt) 16 * (8 / (if ((f.h / f.hk) % 8 == 0) @as(usize, 8) else 4)) else 0;
+     const k_tile: c.Tile = if (f.prompt) .{ .size = 64, .min = 0 } else .{ .size = key_tile };
+-    return .{ .name = f.name, .accum = .f32, .depth = keyChain, .ops = 1, .out = .bf16, .tiles = .{ .{ .size = row_tile }, .{}, k_tile }, .served = f.served, .sums = .{ .why = if (f.d == 128) attn.why else split_why } };
++    var s: c.Spec = .{ .name = f.name, .accum = .f32, .depth = keyChain, .ops = 1, .out = .bf16, .tiles = .{ .{ .size = row_tile }, .{}, k_tile }, .served = f.served, .sums = .{ .why = if (f.d == 128) attn.why else split_why } };
++    if (f.gqa and f.ctl == null) s.replaces = "wattn_kernel<128, 8, 8, 8>";
++    return s;
+ }
+ 
+ /// The runner's window kernels: window_attention.cu and window_rows.cu, with window_pages.cu for the paged rows.
+@@ -51,10 +58,18 @@ pub fn load(d: *const cuda.Driver) !wa.WindowAttention {
+     return w;
+ }
+ 
++/// Cfg.ctl's kernel from the controls image, its shared memory allowed, or null.
++pub fn control(ctl: cuda.Module, f: Cfg) !?cuda.Function {
++    const fun = try ctl.function(f.ctl orelse return null);
++    try fun.allowDynamicShared(wa.gqa_smem);
++    return fun;
++}
++
+ pub const Window = struct {
+     rig: rig_.Rig,
+     f: Cfg,
+     g: *const wa.WindowAttention,
++    ctl_fn: ?cuda.Function = null, // Cfg.ctl's kernel from the controls image
+     r: ?attn.Ref = null,
+     shape: c.Shape = .{ .rows = 0, .n = 0, .k = 0 },
+     pos: std.ArrayList(i32) = .empty,
+@@ -66,6 +81,7 @@ pub const Window = struct {
+     table: u64 = 0, // paged: the stream's row of page ids
+     scratch: u64 = 0,
+     out: u64 = 0,
++    base: u64 = 0, // gqa: wattn_kernel<128, 8, 8, 8>'s output on the same inputs
+ 
+     pub fn deinit(self: *Window) void {
+         const a = self.rig.gpu.gpa;
+@@ -75,7 +91,7 @@ pub const Window = struct {
+     }
+ 
+     pub fn kernel(self: *Window) g.Kernel {
+-        return .{ .spec = spec(self.f), .ctx = self, .vt = &vt, .control = if (self.f.stale) .shapes else null };
++        return .{ .spec = spec(self.f), .ctx = self, .vt = &vt, .control = if (self.f.stale or self.f.ctl != null) .shapes else null };
+     }
+ 
+     const vt = g.hooks(Window);
+@@ -83,7 +99,7 @@ pub const Window = struct {
+     fn win(self: *const Window) wa.Window {
+         const f = self.f;
+         const pg: ?wa.Pages = if (f.pages > 0) .{ .table = self.table, .page_elems = 2 * f.pages * f.hk * f.d, .tokens = f.pages } else null;
+-        return .{ .h = f.h, .hk = f.hk, .d = f.d, .win = f.win, .ring = f.ring, .scale = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(f.d)))), .pg = pg };
++        return .{ .h = f.h, .hk = f.hk, .d = f.d, .win = f.win, .ring = f.ring, .scale = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(f.d)))), .pg = pg, .gqa = f.gqa };
+     }
+ 
+     /// A row's position and its cache's first row (stream slot * ring; a prompt's cache holds one stream).
+@@ -142,6 +158,7 @@ pub const Window = struct {
+         if (f.pages > 0) try self.paged(rng, crow);
+         self.scratch = if (f.prompt) 0 else try self.rig.scratch(wa.WindowAttention.scratchBytes(self.win(), n));
+         self.out = try self.rig.output(n * f.h * f.d * 2);
++        if (f.gqa) self.base = try self.rig.scratch(n * f.h * f.d * 2);
+         return true;
+     }
+ 
+@@ -258,12 +275,23 @@ pub const Window = struct {
+ 
+     pub fn run(self: *Window) !void {
+         const n = self.shape.rows;
+-        if (self.f.prompt) {
++        if (self.ctl_fn) |f| {
++            try wa.WindowAttention.promptGqa(f, self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.out, self.shape.k, n, self.win());
++        } else if (self.f.prompt) {
+             try self.g.prompt(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.out, self.shape.k, n, self.win());
+         } else try self.g.decode(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.out, self.dev[3], self.dev[4], self.win(), self.scratch, n);
+         try self.rig.s.synchronize();
+     }
+ 
++    /// gqa: wattn_kernel<128, 8, 8, 8>'s bytes on the prepared inputs (gate 3's baseline for the replacement).
++    pub fn replaced(self: *Window) ![]const u8 {
++        var w = self.win();
++        w.gqa = false;
++        try self.g.prompt(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.base, self.shape.k, self.shape.rows, w);
++        try self.rig.s.synchronize();
++        return self.rig.bytes(self.base, self.shape.rows * self.f.h * self.f.d * 2);
++    }
++
+     pub fn count(self: *Window) usize {
+         return self.shape.rows * self.f.h * self.f.d;
+     }

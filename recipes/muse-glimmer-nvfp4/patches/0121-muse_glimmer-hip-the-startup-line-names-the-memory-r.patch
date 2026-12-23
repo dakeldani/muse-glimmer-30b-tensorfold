@@ -1,0 +1,76 @@
+From 2924bc51da4bdedb0bd09bae392c8a51b98762de Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:40:42 +0700
+Subject: [PATCH 121/146] muse_glimmer hip: the startup line names the memory
+ reserve the page pool leaves
+
+The global pages grow until 1 GiB of the card is free. The startup line now says
+so in the other engines' words ("of N GiB left after a M GiB reserve"), so a
+soak can tell a full pool from a leak.
+---
+ zig/src/families/muse_glimmer/hip/engine.zig | 8 ++++++++
+ zig/src/families/muse_glimmer/hip/native.zig | 4 +++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index 318d4f390b..fa5de3bad2 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -78,6 +78,11 @@ pub const Engine = struct {
+     /// The prompt cache's device bytes and the states it keeps at most (0: any number).
+     cache_bytes: usize = 0,
+     cache_slots: usize = 0,
++    /// What the global pages were sized in, for the startup line.
++    budget: Budget = .{},
++
++    /// Device bytes the global pages could take, and the bytes held back from them.
++    pub const Budget = struct { room: usize = 0, reserve: usize = 0 };
+ 
+     /// `cache_gib`: --prompt-cache-gib (null: at most 1 GiB past the rings); `spare`, `stream_spare`: drafter bytes.
+     pub const Options = struct { window: usize, streams: usize, chunk: usize = default_chunk, fixed: bool = false, narrow: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0, spare: usize = 0, stream_spare: usize = 0 };
+@@ -101,6 +106,7 @@ pub const Engine = struct {
+         e.sized = false;
+         e.cache_bytes = 0;
+         e.cache_slots = 0;
++        e.budget = .{};
+         e.taps = null;
+         e.graphs = Graphs.init(a);
+         errdefer e.graphs.deinit();
+@@ -148,6 +154,7 @@ pub const Engine = struct {
+         const left = room - plan.fixedBytes(o.window, fit, chunk, o.stream_spare);
+         const cache = try cacheAsked(o.cache_gib) orelse default_cache;
+         const pages = @min(left / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
++        e.budget = .{ .room = left, .reserve = reserve };
+         e.chunk = chunk;
+         e.window = o.window;
+         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
+@@ -168,6 +175,7 @@ pub const Engine = struct {
+         const most = @min(fit * kv.pagesFor(e.window), plan.max_pages);
+         const extra = (free -| reserve -| floor -| keep) / kv.fullPageBytes();
+         const pages = @min(e.kv.plan.pages + extra, most);
++        e.budget = .{ .room = e.kv.plan.poolBytes() + (free -| reserve -| floor -| keep), .reserve = reserve + floor };
+         if (pages <= e.kv.plan.pages) return 0;
+         const had = e.kv.plan.pages;
+         try e.stream.synchronize();
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index 5fc9676c9e..21ca721753 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -117,7 +117,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+         h.tower = t;
+     }
+     const plan = e.kv.plan;
+-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}; KV pool {d} pages of 64 positions ({d} positions, {d:.2} GiB, {s}) shared by every stream, sliding rings {d:.2} GiB each; prompt chunks of {d} rows; prompt cache {d:.2} GiB of pinned host memory{s}{s}", .{
++    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}; KV pool {d} pages of 64 positions ({d} positions, {d:.2} GiB, {s}) shared by every stream, of {d:.2} GiB left after a {d:.2} GiB reserve, sliding rings {d:.2} GiB each; prompt chunks of {d} rows; prompt cache {d:.2} GiB of pinned host memory{s}{s}", .{
+         hip.kernels.arch,
+         dev.index,
+         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
+@@ -127,6 +127,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+         @as(usize, plan.pages) * 64,
+         @as(f64, @floatFromInt(plan.poolBytes())) / (1 << 30),
+         @tagName(eng.kv.full_cache),
++        @as(f64, @floatFromInt(e.budget.room)) / (1 << 30),
++        @as(f64, @floatFromInt(e.budget.reserve)) / (1 << 30),
+         @as(f64, @floatFromInt(plan.streamBytes())) / (1 << 30),
+         e.chunk,
+         @as(f64, @floatFromInt(e.cache_bytes)) / (1 << 30),

@@ -1,0 +1,298 @@
+From 54c0cbdbf81a695f4f514070465ec9bb53a205d1 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:09:42 +0700
+Subject: [PATCH 060/146] muse_glimmer: HIP image chat, the tower's rows
+ spliced into prompt chunks under --vision
+
+---
+ zig/build/hip.zig                            |  5 +-
+ zig/build/lighton_hip.zig                    |  8 +++
+ zig/build/muse_glimmer_hip.zig               |  1 +
+ zig/src/families/muse_glimmer/hip/lanes.zig  | 71 ++++++++++++++++++--
+ zig/src/families/muse_glimmer/hip/native.zig | 57 +++++++++++++++-
+ 5 files changed, 131 insertions(+), 11 deletions(-)
+
+diff --git a/zig/build/hip.zig b/zig/build/hip.zig
+index 9f6294116d..ef4ac66bca 100644
+--- a/zig/build/hip.zig
++++ b/zig/build/hip.zig
+@@ -321,11 +321,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+         .imports = &.{ .{ .name = "hip", .module = gpu.hip }, .{ .name = "core", .module = gpu.hip.import_table.get("core").? }, .{ .name = "lighton_ocr", .module = gpu.lighton } },
+     }) });
+     b.step("tf-lighton-hip-capture", "Capture native HIP LightOnOCR stages against a local reference fixture").dependOn(&b.addInstallArtifact(lighton_capture, .{}).step);
+-    const qwen_capture_host = @import("lighton_hip.zig").captureQwen(b, b.graph.host, host);
+-    b.step("check-qwen-hip-capture-host", "Compile the Qwen HIP fixture capture without device execution").dependOn(&qwen_capture_host.step);
++    @import("lighton_hip.zig").captureSteps(b, target, host, gpu);
+     @import("muse_glimmer_vision_hip.zig").steps(b, target, optimize, host.hip, gpu.hip, test_step);
+-    const qwen_capture_gpu = @import("lighton_hip.zig").captureQwen(b, target, gpu);
+-    b.step("tf-qwen-hip-capture", "Capture native Qwen HIP stages against local reference fixtures").dependOn(&b.addInstallArtifact(qwen_capture_gpu, .{}).step);
+     for ([_][]const u8{ "lighton", "qwen" }) |family_name| {
+         const exact_host = @import("lighton_hip.zig").exactTool(b, b.graph.host, host, family_name);
+         b.step(b.fmt("check-{s}-hip-exact-host", .{family_name}), "Compile native HIP image consistency checks without execution").dependOn(&exact_host.step);
+diff --git a/zig/build/lighton_hip.zig b/zig/build/lighton_hip.zig
+index 3e6846d0df..e891d99748 100644
+--- a/zig/build/lighton_hip.zig
++++ b/zig/build/lighton_hip.zig
+@@ -16,6 +16,14 @@ pub fn host(b: *std.Build, m: *std.Build.Module, step: *std.Build.Step) void {
+     step.dependOn(&run.step);
+ }
+ 
++/// check-qwen-hip-capture-host and tf-qwen-hip-capture.
++pub fn captureSteps(b: *std.Build, target: std.Build.ResolvedTarget, host_engine: Engine, gpu: Engine) void {
++    const qwen_capture_host = captureQwen(b, b.graph.host, host_engine);
++    b.step("check-qwen-hip-capture-host", "Compile the Qwen HIP fixture capture without device execution").dependOn(&qwen_capture_host.step);
++    const qwen_capture_gpu = captureQwen(b, target, gpu);
++    b.step("tf-qwen-hip-capture", "Capture native Qwen HIP stages against local reference fixtures").dependOn(&b.addInstallArtifact(qwen_capture_gpu, .{}).step);
++}
++
+ pub fn captureQwen(b: *std.Build, target: std.Build.ResolvedTarget, e: Engine) *std.Build.Step.Compile {
+     return b.addExecutable(.{ .name = "tf-qwen-hip-capture", .root_module = b.createModule(.{
+         .root_source_file = b.path("zig/tests/lighton_hip/qwen_capture.zig"),
+diff --git a/zig/build/muse_glimmer_hip.zig b/zig/build/muse_glimmer_hip.zig
+index 8fed7a0f1c..4750204bf9 100644
+--- a/zig/build/muse_glimmer_hip.zig
++++ b/zig/build/muse_glimmer_hip.zig
+@@ -20,6 +20,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
+             .{ .name = "hip_serve", .module = serve },
+             .{ .name = "muse_glimmer_kernels", .module = kernels },
+             .{ .name = "muse_glimmer_config", .module = config },
++            .{ .name = "muse_glimmer_hip_vision", .module = @import("muse_glimmer_vision_hip.zig").module(b, target, optimize, hip) },
+         },
+     });
+ }
+diff --git a/zig/src/families/muse_glimmer/hip/lanes.zig b/zig/src/families/muse_glimmer/hip/lanes.zig
+index c5f58a0ff4..4537b2af21 100644
+--- a/zig/src/families/muse_glimmer/hip/lanes.zig
++++ b/zig/src/families/muse_glimmer/hip/lanes.zig
+@@ -3,6 +3,8 @@ const std = @import("std");
+ const lanes = @import("lanes");
+ const serve = @import("hip_serve");
+ const eng = @import("engine.zig");
++const vision = @import("muse_glimmer_hip_vision");
++const hip = @import("hip");
+ 
+ const Engine = eng.Engine;
+ const glue = serve.backend;
+@@ -17,8 +19,14 @@ pub const Lane = struct {
+     first_row: ?[]u16 = null,
+     held: [0]u32 = .{},
+     held_n: usize = 0,
++    /// The prompt's image rows from the tower [*, hidden] bf16 and each image's span; freed once prefilled.
++    vis: ?hip.DeviceBuffer = null,
++    spans: []vision.splice.Span = &.{},
+ };
+ 
++/// The images a request may carry (the chunk copies' bound); the offer caps --vision's max_images to it.
++pub const max_images = 8;
++
+ pub const Hip = struct {
+     gpa: std.mem.Allocator,
+     e: *Engine,
+@@ -27,6 +35,8 @@ pub const Hip = struct {
+     /// Which cache slots a stream holds.
+     taken: []bool,
+     max_shared: usize = 0,
++    /// The image tower when served with --vision; a request with images is refused without it.
++    tower: ?*vision.Tower = null,
+     const Shared = glue.Backend(Hip);
+     pub const backend = Shared.backend;
+ 
+@@ -57,6 +67,7 @@ pub const Hip = struct {
+     }
+ 
+     pub fn release(h: *Hip, lane: *Lane) void {
++        h.clearImages(lane);
+         h.taken[lane.slot] = false;
+         if (lane.first_row) |row| h.gpa.free(row);
+         h.gpa.destroy(lane);
+@@ -65,7 +76,7 @@ pub const Hip = struct {
+     pub fn begin(h: *Hip, s: *lanes.Stream) !*Lane {
+         const ids = s.prompt();
+         if (ids.len == 0 or ids.len > h.e.window or s.max_new > h.e.window - ids.len) return error.PromptTooLong;
+-        if (s.images.len > 0) return error.ImagesUnsupported;
++        if (s.images.len > 0 and h.tower == null) return error.MuseGlimmerTextOnly;
+         const slot = std.mem.indexOfScalar(bool, h.taken, false) orelse return error.NoFreeLane;
+         const lane = try h.gpa.create(Lane);
+         errdefer h.gpa.destroy(lane);
+@@ -75,9 +86,58 @@ pub const Hip = struct {
+         errdefer _ = h.streams.ids.remove(s);
+         try h.streams.map.put(h.gpa, s, lane);
+         h.taken[slot] = true;
++        h.encodeImages(s, lane) catch |err| {
++            _ = h.streams.map.remove(s);
++            h.taken[slot] = false;
++            h.clearImages(lane);
++            return err;
++        };
+         return lane;
+     }
+ 
++    /// The prompt's images through the tower into the lane's rows, on the engine's stream.
++    fn encodeImages(h: *Hip, s: *lanes.Stream, lane: *Lane) !void {
++        if (s.images.len == 0) return;
++        const t = h.tower orelse return error.MuseGlimmerTextOnly;
++        if (s.images.len > max_images) return error.TooManyImages;
++        const placed = try h.gpa.alloc(vision.splice.Placed, s.images.len);
++        defer h.gpa.free(placed);
++        for (s.images, placed) |im, *pl| pl.* = .{ .at = im.at, .tokens = im.tokens };
++        const spans = try h.gpa.alloc(vision.splice.Span, s.images.len);
++        lane.spans = spans;
++        _ = try vision.splice.plan(spans, placed, s.prompt(), t.c.image_token_id, std.math.maxInt(u32));
++        const last = spans[spans.len - 1];
++        const row_bytes: u64 = @as(u64, t.c.text_hidden_size) * 2;
++        lane.vis = try hip.DeviceBuffer.alloc(&h.e.driver, (@as(u64, last.src_row) + last.count) * row_bytes);
++        for (s.images, spans) |im, sp| {
++            if (t.tokensOf(im.gh, im.gw) != sp.count) return error.ImageRowsMismatch;
++            const got = try t.encode(im.pixels, im.gh, im.gw, lane.vis.?.base() + sp.src_row * row_bytes);
++            if (got != sp.count) return error.ImageRowsMismatch;
++        }
++    }
++
++    /// The lane's image rows go once the stream has drained the copies that read them.
++    fn clearImages(h: *Hip, lane: *Lane) void {
++        if (lane.vis) |*b| {
++            h.e.stream.synchronize() catch {};
++            b.free();
++        }
++        lane.vis = null;
++        h.gpa.free(lane.spans);
++        lane.spans = &.{};
++    }
++
++    /// The segment of prompt rows [from, to), with the copies of the image rows it holds.
++    fn segment(_: *Hip, lane: *Lane, prompt: []const u32, from: usize, to: usize, buf: []eng.Splice.Span) eng.Segment {
++        var seg: eng.Segment = .{ .slot = lane.slot, .tokens = prompt[from..to], .p0 = from };
++        const b = lane.vis orelse return seg;
++        var copies: [max_images]vision.splice.Copy = undefined;
++        const got = vision.splice.chunkCopies(&copies, lane.spans, @intCast(from), @intCast(to - from));
++        for (got, buf[0..got.len]) |cp, *span| span.* = .{ .at = cp.dst_row, .from = cp.src_row, .n = cp.count };
++        seg.splice = .{ .rows = b.base(), .spans = buf[0..got.len] };
++        return seg;
++    }
++
+     /// A chunk reaches at most the engine's chunk rows past `at`.
+     pub fn reach(h: *Hip, _: *Lane, at: usize, limit: usize) !usize {
+         return @min(limit, at + h.e.chunk);
+@@ -91,7 +151,8 @@ pub const Hip = struct {
+     pub fn advance(h: *Hip, lane: *Lane, prompt: []const u32, from: usize, to: usize, cancel: *lanes.Stream) !void {
+         if (cancel.isCancelled()) return error.Cancelled;
+         if (from != lane.len or to <= from) return error.UnplannedPromptCut;
+-        _ = try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[from..to], .p0 = from }}, true, 0);
++        var spans: [max_images]eng.Splice.Span = undefined;
++        _ = try h.e.forward(&.{h.segment(lane, prompt, from, to, &spans)}, true, 0);
+         lane.len = to;
+     }
+ 
+@@ -104,11 +165,13 @@ pub const Hip = struct {
+         if (cancel.isCancelled()) return error.Cancelled;
+         if (from != lane.len or from >= prompt.len) return error.UnplannedPromptCut;
+         var at = from;
++        var spans: [max_images]eng.Splice.Span = undefined;
+         while (prompt.len - at > h.e.chunk) : (at += h.e.chunk) {
+-            _ = try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[at .. at + h.e.chunk], .p0 = at }}, true, 0);
++            _ = try h.e.forward(&.{h.segment(lane, prompt, at, at + h.e.chunk, &spans)}, true, 0);
+         }
+-        const logits = (try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[at..], .p0 = at }}, true, 1)).?;
++        const logits = (try h.e.forward(&.{h.segment(lane, prompt, at, prompt.len, &spans)}, true, 1)).?;
+         lane.len = prompt.len;
++        h.clearImages(lane);
+         var token: [1]u32 = undefined;
+         h.e.arena.reset();
+         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, &.{request}, &token, false);
+diff --git a/zig/src/families/muse_glimmer/hip/native.zig b/zig/src/families/muse_glimmer/hip/native.zig
+index a24c42b79b..97f186e5a5 100644
+--- a/zig/src/families/muse_glimmer/hip/native.zig
++++ b/zig/src/families/muse_glimmer/hip/native.zig
+@@ -6,6 +6,8 @@ const lanes = @import("lanes");
+ const serve = @import("hip_serve");
+ const eng = @import("engine.zig");
+ const Hip = @import("lanes.zig").Hip;
++const max_images = @import("lanes.zig").max_images;
++const vision = @import("muse_glimmer_hip_vision");
+ 
+ pub const model_type = "muse_glimmer";
+ pub const also_model_types: []const []const u8 = &.{"muse_glimmer_text"};
+@@ -30,6 +32,8 @@ const Owned = struct {
+     e: *eng.Engine,
+     h: *Hip,
+     startup: []const u8,
++    tower: ?*vision.Tower = null,
++    offer: vision.Offer = undefined,
+ };
+ 
+ pub const Loaded = struct {
+@@ -52,6 +56,7 @@ fn release(ptr: *anyopaque) void {
+     const own: *Owned = @ptrCast(@alignCast(ptr));
+     own.e.ctx.makeCurrent() catch {};
+     own.h.deinit();
++    if (own.tower) |t| t.deinit();
+     own.e.deinit();
+     own.gpa.free(own.startup);
+     own.gpa.destroy(own);
+@@ -68,7 +73,17 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+     errdefer h.deinit();
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows", .{
++    own.* = .{ .gpa = gpa, .e = e, .h = h, .startup = "" };
++    if (o.vision) |vo| {
++        if (vo.max_images == 0 or vo.max_images > max_images or vo.image_tokens == 0)
++            return refuse(a, problem, "--vision: Muse Glimmer on HIP takes 1 to {d} images a request and a positive token budget", .{max_images});
++        const t = vision.Tower.open(gpa, io, &e.driver, e.stream, dir, .@"packed") catch |err| return refuse(a, problem, "--vision: cannot load Muse Glimmer's image tower on HIP: {s}", .{explainVision(err) orelse @errorName(err)});
++        own.tower = t;
++        own.offer = vision.Offer.init(t, io, .{ .image_tokens = vo.image_tokens, .max_images = vo.max_images });
++        h.tower = t;
++    }
++    errdefer if (own.tower) |t| t.deinit();
++    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows{s}", .{
+         hip.kernels.arch,
+         dev.index,
+         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
+@@ -76,9 +91,45 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
+         e.window,
+         @as(f64, @floatFromInt(e.layout.bytes)) / (1 << 30),
+         chunk,
++        if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
+     });
+-    own.* = .{ .gpa = gpa, .e = e, .h = h, .startup = startup };
+-    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.caches.len, .startup = startup, .offer = .{} };
++    own.startup = startup;
++    const offered: ?api.Vision = if (own.tower != null) visionOf(&own.offer, o.vision.?) else null;
++    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.caches.len, .startup = startup, .offer = .{ .vision = offered } };
++}
++
++/// The server's view of the tower: the image token run wrapped in <|image_start|> and <|image_end|>, as on CUDA.
++fn visionOf(offer: *vision.Offer, vo: api.VisionOpen) api.Vision {
++    const prepare = struct {
++        fn f(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++            const x: *vision.Offer = @ptrCast(@alignCast(ctx));
++            const p = try x.prepare(a, bytes, max_tokens);
++            return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
++        }
++    }.f;
++    return .{
++        .ctx = offer,
++        .prepare = prepare,
++        .image_token = offer.marks.image,
++        .markers = &offer.mark_ids,
++        .wrap = .{ offer.marks.open, offer.marks.close },
++        .part_type = vision.Offer.part_type,
++        .image_tokens = offer.limits.image_tokens,
++        .max_images = offer.limits.max_images,
++        .image_share = vo.image_share,
++        .explain = explainVision,
++    };
++}
++
++pub fn explainVision(err: anyerror) ?[]const u8 {
++    return switch (err) {
++        error.MuseGlimmerTextOnly => "this request contains images: serve Muse Glimmer 1.5 with --vision to load its image tower",
++        error.TooManyImages => "Muse Glimmer 1.5 on HIP takes at most 8 images a request",
++        error.VisionNotInCheckpoint => "this muse_glimmer checkpoint has no vision_config",
++        error.UnsupportedVisionWeight, error.UnsupportedVisionConfig => "this checkpoint's vision tower layout is not Muse Glimmer 1.5's (bf16, MXFP8 or W4A16 NVFP4 projections, head dim 96)",
++        error.InvalidVisionGrid, error.InvalidVisionPixels => "an image's patch grid does not fit Muse Glimmer 1.5's 2x2 merge",
++        else => vision.Offer.explain(err),
++    };
+ }
+ 
+ pub fn follow(a: std.mem.Allocator, _: std.mem.Allocator, _: std.Io, _: hip.Device, _: []const u8, _: serve.Options, problem: *[]const u8) !void {

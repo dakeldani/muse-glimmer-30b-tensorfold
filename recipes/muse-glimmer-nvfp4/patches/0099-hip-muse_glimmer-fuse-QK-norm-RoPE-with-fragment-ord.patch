@@ -1,0 +1,464 @@
+From ecef7d89bba4f16691eb8e37eb2b806f2a52745d Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:39:33 +0700
+Subject: [PATCH 099/146] hip(muse_glimmer): fuse QK-norm/RoPE with
+ fragment-order KV page write
+
+Add tf_mg_qk_kv writing normed K and V straight into bf16 KV pages in attention.hpp fragment order (k_at / v_at), dropping 52 kv_write launches and global K round-trips per forward (non-bf16 KV caches keep qk + kv_write).
+Adds sliding (RoPE ring pages), global (NoPE pages), and row-short planted control cases to contract_muse_glimmer_qk.zig (gathering K and verifying V via hip.mg_attention.kAt / vAt), plus RDNA (gfx1030/1100/1151/1201) and gfx942 resource records.
+---
+ zig/hip_gfx942_records_host.zig               |  4 +-
+ zig/kernels/hip/muse_glimmer/text.hip         | 63 ++++++++++++
+ zig/src/core/contract/hip_gfx942_records.zig  |  6 ++
+ .../contract/hip_records_muse_glimmer.zig     |  6 ++
+ zig/src/families/muse_glimmer/hip/engine.zig  | 33 ++++++-
+ zig/src/families/muse_glimmer/hip/ops.zig     | 31 ++++++
+ zig/tests/hip/contract_muse_glimmer.zig       | 15 ++-
+ zig/tests/hip/contract_muse_glimmer_qk.zig    | 96 ++++++++++++++++++-
+ 8 files changed, 245 insertions(+), 9 deletions(-)
+
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index 01c3c32d38..17538cc55e 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 520), records.records.len);
++    try t.expectEqual(@as(usize, 521), records.records.len);
+     try t.expectEqual(@as(usize, 899), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+@@ -13,7 +13,7 @@ test "gfx942 resources: every receiving main launch is measured and supported re
+         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
+         if (cdna.isUnserved(row.symbol)) unavailable += 1;
+     }
+-    try t.expectEqual(@as(usize, 38), unavailable);
++    try t.expectEqual(@as(usize, 43), unavailable);
+     var unmeasured = records.records[0];
+     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
+     unmeasured.launch.symbols = null;
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+index f2c3b0ddac..fe4de4c00c 100644
+--- a/zig/kernels/hip/muse_glimmer/text.hip
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -164,6 +164,69 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk(const B* q, cons
+     (is_q ? q_out : k_out)[at] = B(out);
+ }
+ 
++// Fragment-order page indexing, matching attention.hpp's mg_attn::k_at / v_at (64 keys x 128 dims).
++__device__ __forceinline__ int kv_k_at(int key, int d) {
++    return (((key >> 4) * 8 + (d >> 4)) * 32 + ((d >> 3) & 1) * 16 + (key & 15)) * 8 + (d & 7);
++}
++__device__ __forceinline__ int kv_v_at(int key, int d) {
++    return (((d >> 4) * 4 + (key >> 4)) * 32 + ((key >> 3) & 1) * 16 + (d & 15)) * 8 + (key & 7);
++}
++
++// tf_mg_qk, then normed K and V into the bf16 pages in attention.hpp's fragment order; grid (rows, 34).
++struct QkKvArgs {
++    const B* q;
++    const B* k;
++    const B* v;
++    const int2* meta;  // (pos, seq) a row
++    const float* inv;
++    B* q_out;
++    const unsigned* tables;
++    B* kpool;
++    B* vpool;
++    float qk_scale, eps;
++    int table_ld, wrap;
++    unsigned count;
++    int pad;
++};
++
++extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv(QkKvArgs a) {
++    __shared__ float red[4];
++    __shared__ float y[kHeadDim];
++    const int row = blockIdx.x, head = blockIdx.y, t = threadIdx.x;
++    const bool is_q = head < 32;
++    const int kvh = head - 32;
++    const long long at = is_q ? static_cast<long long>(row) * 32 * kHeadDim + head * kHeadDim + t
++                              : static_cast<long long>(row) * kKvHeads * kHeadDim + kvh * kHeadDim + t;
++    const int2 mt = a.meta[row];
++    const float x = is_q ? float(a.q[at]) : float(a.k[at]);
++    float sq = x * x;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
++    if ((t & 31) == 0) red[t >> 5] = sq;
++    __syncthreads();
++    const float total = red[0] + red[1] + red[2] + red[3];
++    const float scaled = x * rsqrtf(total / kHeadDim + a.eps) * (is_q ? a.qk_scale : 1.f);
++    float out = scaled;
++    if (a.inv) {
++        y[t] = scaled;
++        __syncthreads();
++        const float f = static_cast<float>(mt.x) * a.inv[t & 63];
++        const float c = cosf(f), s = sinf(f);
++        out = t < 64 ? scaled * c - y[t + 64] * s : scaled * c + y[t - 64] * s;
++    }
++    if (is_q) {
++        a.q_out[at] = B(out);
++        return;
++    }
++    int page = mt.x >> 6;
++    if (a.wrap > 0) page %= a.wrap;
++    const unsigned pg = a.tables[static_cast<long long>(mt.y) * a.table_ld + page];
++    const long long base = (static_cast<long long>(kvh) * a.count + pg) * (64 * kHeadDim);
++    const int slot = mt.x & 63;
++    a.kpool[base + kv_k_at(slot, t)] = B(out);
++    a.vpool[base + kv_v_at(slot, t)] = a.v[at];
++}
++
+ // The head's tanh softcap in place: cap * tanh(x / cap).
+ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_softcap(B* x, long long n, float cap) {
+     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index 081cd6f661..ef33c9e55c 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -80,12 +80,18 @@ const nv4_rows = [_]Row{
+     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+ };
+ 
++// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way.
++const mg_text_rows = [_]Row{
++    .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
++};
++
+ pub fn find(symbol: []const u8) ?*const Row {
+     for (&rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&affine_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&nv4_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&mg_prefill_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
++    for (&mg_text_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     return null;
+ }
+ 
+diff --git a/zig/src/core/contract/hip_records_muse_glimmer.zig b/zig/src/core/contract/hip_records_muse_glimmer.zig
+index 382d255c7b..d8245fb5ec 100644
+--- a/zig/src/core/contract/hip_records_muse_glimmer.zig
++++ b/zig/src/core/contract/hip_records_muse_glimmer.zig
+@@ -31,4 +31,10 @@ pub const records = [_]Record{
+         .{ .vgprs = 8, .sgprs = 10, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+         .{ .vgprs = 8, .sgprs = 10, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+     } },
++    .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv", .symbol = "tf_mg_qk_kv", .image = "muse_glimmer", .threads = 128 }, .usage = .{
++        .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
++        .{ .vgprs = 28, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
++        .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
++        .{ .vgprs = 20, .sgprs = 32, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
++    } },
+ };
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index 7ea0154d61..21bcfeac93 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -271,7 +271,31 @@ pub const Engine = struct {
+         }
+     }
+ 
+-    /// K/V into the pages, then prefill (a prompt chunk) or decode/verify and merge, times sigmoid(gate) into `att`.
++    /// QK norms and RoPE: q into `qn`, k and v into layer `li`'s bf16 pages in attention's fragment order.
++    fn qkKv(e: *Engine, li: usize, inv: u64, rows: usize) !void {
++        const d = e.scratch;
++        const kind = kv.kindOf(li);
++        const pool = e.kv.pool(li);
++        const cfg = &e.w.config;
++        try e.ops.qkKv(e.stream, .{
++            .q = d.q,
++            .k = d.k,
++            .v = d.v,
++            .meta = d.meta,
++            .inv = inv,
++            .q_out = d.qn,
++            .tables = e.kv.table(kind),
++            .kpool = pool.k,
++            .vpool = pool.v,
++            .qk_scale = cfg.qk_scale_factor,
++            .eps = cfg.rms_norm_eps,
++            .table_ld = @intCast(e.kv.plan.ld(kind)),
++            .wrap = @intCast(pool.wrap),
++            .count = pool.count,
++        }, rows);
++    }
++
++    /// Prefill or decode/verify and merge over the pages (writing K/V first only for non-bf16 caches).
+     fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool) !void {
+         const d = e.scratch;
+         const s = e.stream.handle;
+@@ -281,7 +305,7 @@ pub const Engine = struct {
+         const ld = e.kv.plan.ld(kind);
+         const window = kv.windowOf(kind);
+         const rows32: u32 = @intCast(rows);
+-        try attn.kvWrite(&e.launcher, pool, .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32 }, s);
++        if (pool.cache != .bf16) try attn.kvWrite(&e.launcher, pool, .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32 }, s);
+         if (prompt) {
+             const seg = segments[0];
+             const row = table + seg.slot * ld * 4;
+@@ -332,7 +356,10 @@ pub const Engine = struct {
+         try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
+         for (e.w.layers, 0..) |l, li| {
+             try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
+-            try e.ops.qk(s, d.q, d.k, d.pos, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
++            const inv = if (l.sliding) e.w.inv else 0;
++            if (e.kv.pool(li).cache == .bf16) {
++                try e.qkKv(li, inv, rows);
++            } else try e.ops.qk(s, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
+             try e.attend(li, segments, rows, prompt);
+             try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16, prompt);
+             try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
+diff --git a/zig/src/families/muse_glimmer/hip/ops.zig b/zig/src/families/muse_glimmer/hip/ops.zig
+index 304ea56a73..b006473abd 100644
+--- a/zig/src/families/muse_glimmer/hip/ops.zig
++++ b/zig/src/families/muse_glimmer/hip/ops.zig
+@@ -26,12 +26,36 @@ pub const Proj = struct {
+ /// The embedding as stored, for the row gather: codes (vocab, k / 2), E4M3 scales (vocab, k / 16), the global scale.
+ pub const Table = struct { codes: u64, scales: u64, global: f32, k: usize };
+ 
++/// tf_mg_qk_kv's launch argument (text.hip QkKvArgs).
++pub const QkKvArgs = extern struct {
++    q: u64,
++    k: u64,
++    v: u64,
++    meta: u64,
++    inv: u64,
++    q_out: u64,
++    tables: u64,
++    kpool: u64,
++    vpool: u64,
++    qk_scale: f32,
++    eps: f32,
++    table_ld: c_int,
++    wrap: c_int,
++    count: u32,
++    pad: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(QkKvArgs) == 96);
++}
++
+ pub const Ops = struct {
+     module: hip.Module,
+     embed_norm: Function,
+     rms_fn: Function,
+     post_add: Function,
+     qk_fn: Function,
++    qk_kv_fn: Function,
+     softcap_fn: Function,
+ 
+     pub fn load(r: *hip.Runtime, device: c_int) !Ops {
+@@ -46,6 +70,7 @@ pub const Ops = struct {
+             .rms_fn = try module.function("tf_mg_rms"),
+             .post_add = try module.function("tf_mg_post_add_rms"),
+             .qk_fn = try module.function("tf_mg_qk"),
++            .qk_kv_fn = try module.function("tf_mg_qk_kv"),
+             .softcap_fn = try module.function("tf_mg_softcap"),
+         };
+     }
+@@ -87,6 +112,12 @@ pub const Ops = struct {
+         try go(o.qk_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{ q, k, pos, inv, qk_scale, eps, q_out, k_out });
+     }
+ 
++    /// `qk` with the normed k rows and the v rows written into the bf16 KV pages (tf_mg_kv_write_bf16's layout).
++    pub fn qkKv(o: *const Ops, s: Stream, a: QkKvArgs, rows: usize) !void {
++        if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0) return error.Invalid;
++        try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
++    }
++
+     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {
+         try go(o.softcap_fn, s, .{ .x = try count(n) }, threads, .{ x, @as(i64, @intCast(n)), cap });
+     }
+diff --git a/zig/tests/hip/contract_muse_glimmer.zig b/zig/tests/hip/contract_muse_glimmer.zig
+index 0d1dc7d81e..dac1778171 100644
+--- a/zig/tests/hip/contract_muse_glimmer.zig
++++ b/zig/tests/hip/contract_muse_glimmer.zig
+@@ -14,33 +14,46 @@ const g = core.contract.gates;
+ const Set = struct {
+     norms: [std.enums.values(norm.Which).len]norm.Norm = undefined,
+     qks: [2]qk.Qk = undefined,
++    qk_kvs: [2]qk.Qk = undefined,
+     short: qk.Qk = undefined,
++    short_kv: qk.Qk = undefined,
+     softcap: point.Softcap = undefined,
+ 
+     fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, profile: Profile) void {
+         for (&t.norms, std.enums.values(norm.Which)) |*x, w| x.* = .init(a, r, s, ops, w, profile);
+         for (&t.qks, [_]bool{ true, false }) |*x, rope| x.* = .init(a, r, s, ops, rope, profile);
++        for (&t.qk_kvs, [_]bool{ true, false }) |*x, rope| {
++            x.* = .init(a, r, s, ops, rope, profile);
++            x.kv = true;
++        }
+         t.short = .init(a, r, s, ops, true, profile);
+         t.short.short = true;
++        t.short_kv = .init(a, r, s, ops, true, profile);
++        t.short_kv.short = true;
++        t.short_kv.kv = true;
+         t.softcap = .init(a, r, s, ops, profile);
+     }
+ 
+     fn deinit(t: *Set) void {
+         for (&t.norms) |*x| x.deinit();
+         for (&t.qks) |*x| x.deinit();
++        for (&t.qk_kvs) |*x| x.deinit();
+         t.short.deinit();
++        t.short_kv.deinit();
+         t.softcap.deinit();
+     }
+ 
+     fn list(t: *Set, a: std.mem.Allocator, out: *std.ArrayList(g.Kernel)) !void {
+         for (&t.norms) |*x| try out.append(a, x.kernel());
+         for (&t.qks) |*x| try out.append(a, x.kernel());
++        for (&t.qk_kvs) |*x| try out.append(a, x.kernel());
+         try out.append(a, t.softcap.kernel());
+         try out.append(a, t.short.kernel());
++        try out.append(a, t.short_kv.kernel());
+     }
+ };
+ 
+-/// Every Muse Glimmer text kernel at the served shapes (smoke: the decode ones), then the planted control.
++/// Every Muse Glimmer text kernel at the served shapes (smoke: the decode ones), then the planted controls.
+ pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
+     var r = try hip.Runtime.open();
+     defer r.close();
+diff --git a/zig/tests/hip/contract_muse_glimmer_qk.zig b/zig/tests/hip/contract_muse_glimmer_qk.zig
+index 96a1edaae2..7d000b0990 100644
+--- a/zig/tests/hip/contract_muse_glimmer_qk.zig
++++ b/zig/tests/hip/contract_muse_glimmer_qk.zig
+@@ -14,6 +14,9 @@ const rows = core.contract.rows;
+ /// The global layers' positions in this test end near this one.
+ const nope_top: usize = 8192;
+ const heads = m.q_heads + m.kv_heads;
++/// A sliding layer's ring of pages in the qk_kv test, and a page's elements (64 positions x 128).
++const kv_wrap = 48;
++const page_elems = hip.mg_attention.page_elems;
+ const why = "a head's 128 squares: the bf16 output hides bf16 sums; fp16 overflowing on 255-sized integers is shown";
+ 
+ /// One square, five shuffles and the four waves' partials.
+@@ -31,6 +34,13 @@ pub const Qk = struct {
+     rope: bool,
+     /// A planted control: the launch told one row fewer than the outputs hold.
+     short: bool = false,
++    /// tf_mg_qk_kv: K/V into fragment-order pages (48-page ring with RoPE), K gathered for gates, V checked.
++    kv: bool = false,
++    /// Per row: its physical page, the table width and the pages in the pool.
++    page: []u32 = &.{},
++    table_ld: usize = 0,
++    pages: u32 = 0,
++    vbits: []u16 = &.{},
+     profile: Profile,
+     arena: std.heap.ArenaAllocator,
+     shape: c.Shape = undefined,
+@@ -42,7 +52,7 @@ pub const Qk = struct {
+     /// Each output's working scale: |y_t c| + |y_partner s| (y alone without RoPE), and |y_t| + |y_partner|.
+     work: []f64 = &.{},
+     span: []f64 = &.{},
+-    dev: struct { q: u64 = 0, k: u64 = 0, pos: u64 = 0, inv: u64 = 0, q_out: u64 = 0, k_out: u64 = 0 } = .{},
++    dev: struct { q: u64 = 0, k: u64 = 0, pos: u64 = 0, inv: u64 = 0, q_out: u64 = 0, k_out: u64 = 0, v: u64 = 0, meta: u64 = 0, tables: u64 = 0, kpool: u64 = 0, vpool: u64 = 0 } = .{},
+ 
+     pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const mg.Ops, rope: bool, profile: Profile) Qk {
+         return .{ .rig = .{ .a = a, .r = r, .s = s }, .ops = ops, .rope = rope, .profile = profile, .arena = .init(a), .inv = m.inverse() };
+@@ -55,7 +65,7 @@ pub const Qk = struct {
+ 
+     fn spec(p: *const Qk) c.Spec {
+         return .{
+-            .name = if (p.short) "hip Muse Glimmer control: qk launched a row short" else if (p.rope) "hip Muse Glimmer qk sliding (RoPE)" else "hip Muse Glimmer qk global (NoPE)",
++            .name = if (p.kv) (if (p.short) "hip Muse Glimmer control: qk_kv launched a row short" else if (p.rope) "hip Muse Glimmer qk_kv sliding (RoPE, ring pages)" else "hip Muse Glimmer qk_kv global (NoPE, pages)") else if (p.short) "hip Muse Glimmer control: qk launched a row short" else if (p.rope) "hip Muse Glimmer qk sliding (RoPE)" else "hip Muse Glimmer qk global (NoPE)",
+             .accum = .f32,
+             .depth = depth,
+             .ops = 12,
+@@ -113,11 +123,91 @@ pub const Qk = struct {
+         p.dev.inv = if (p.rope) try p.rig.input(std.mem.sliceAsBytes(&p.inv)) else 0;
+         p.dev.q_out = try p.rig.output(qb.len * 2);
+         p.dev.k_out = try p.rig.output(kb.len * 2);
++        if (p.kv) try p.pages_(a, rng, streams, kb.len);
+         return true;
+     }
+ 
++    /// The paged pool: each (stream, page index) a distinct physical page, tables over every index the rows reach.
++    fn pages_(p: *Qk, a: std.mem.Allocator, rng: std.Random, streams: usize, vlen: usize) !void {
++        const wrap: u32 = if (p.rope) kv_wrap else 0;
++        var top: usize = 0;
++        for (p.pos) |pos| top = @max(top, @as(usize, @intCast(pos)) >> 6);
++        p.table_ld = if (wrap > 0) wrap else top + 1;
++        const tables = try a.alloc(u32, streams * p.table_ld);
++        @memset(tables, std.math.maxInt(u32));
++        const meta = try a.alloc(i32, 2 * p.pos.len);
++        p.page = try a.alloc(u32, p.pos.len);
++        p.pages = 0;
++        for (p.pos, 0..) |pos, r| {
++            const st = r % streams;
++            var idx: usize = @as(usize, @intCast(pos)) >> 6;
++            if (wrap > 0) idx %= wrap;
++            const at = st * p.table_ld + idx;
++            if (tables[at] == std.math.maxInt(u32)) {
++                tables[at] = p.pages;
++                p.pages += 1;
++            }
++            p.page[r] = tables[at];
++            meta[2 * r] = pos;
++            meta[2 * r + 1] = @intCast(st);
++        }
++        for (tables) |*t| if (t.* == std.math.maxInt(u32)) {
++            t.* = 0;
++        };
++        p.vbits = try a.alloc(u16, vlen);
++        m.randomBf16(rng, p.vbits, 2);
++        const pool = @as(usize, m.kv_heads) * p.pages * page_elems * 2;
++        p.dev.v = try p.rig.input(std.mem.sliceAsBytes(p.vbits));
++        p.dev.meta = try p.rig.input(std.mem.sliceAsBytes(meta));
++        p.dev.tables = try p.rig.input(std.mem.sliceAsBytes(tables));
++        p.dev.kpool = try p.rig.scratch(pool);
++        p.dev.vpool = try p.rig.scratch(pool);
++    }
++
++    /// K rows gathered out of fragment-order pages into k_out's layout; every V element compared with input bits.
++    fn gatherKv(p: *Qk) !void {
++        const R = p.shape.rows;
++        const pool = @as(usize, m.kv_heads) * p.pages * page_elems;
++        const kgot = std.mem.bytesAsSlice(u16, try p.rig.bytes(p.dev.kpool, pool * 2));
++        const kbuf = try p.rig.a.alloc(u16, R * m.kv_heads * m.head);
++        defer p.rig.a.free(kbuf);
++        for (0..R) |r| for (0..m.kv_heads) |h| {
++            const base = (h * p.pages + p.page[r]) * page_elems;
++            const slot: usize = @as(usize, @intCast(p.pos[r])) & 63;
++            for (0..m.head) |d| kbuf[(r * m.kv_heads + h) * m.head + d] = kgot[base + hip.mg_attention.kAt(slot, d)];
++        };
++        try p.rig.put(p.dev.k_out, std.mem.sliceAsBytes(kbuf));
++        const vgot = std.mem.bytesAsSlice(u16, try p.rig.bytes(p.dev.vpool, pool * 2));
++        for (0..R) |r| for (0..m.kv_heads) |h| {
++            const base = (h * p.pages + p.page[r]) * page_elems;
++            const slot: usize = @as(usize, @intCast(p.pos[r])) & 63;
++            for (0..m.head) |d| if (vgot[base + hip.mg_attention.vAt(slot, d)] != p.vbits[(r * m.kv_heads + h) * m.head + d]) return error.QkKvValueMismatch;
++        };
++    }
++
+     pub fn run(p: *Qk) !void {
+-        try p.ops.qk(p.rig.s, p.dev.q, p.dev.k, p.dev.pos, p.dev.inv, m.qk_scale, m.rms_eps, p.dev.q_out, p.dev.k_out, p.shape.rows - @intFromBool(p.short and p.shape.rows > 1));
++        const launched = p.shape.rows - @intFromBool(p.short and p.shape.rows > 1);
++        if (p.kv) {
++            try p.ops.qkKv(p.rig.s, .{
++                .q = p.dev.q,
++                .k = p.dev.k,
++                .v = p.dev.v,
++                .meta = p.dev.meta,
++                .inv = p.dev.inv,
++                .q_out = p.dev.q_out,
++                .tables = p.dev.tables,
++                .kpool = p.dev.kpool,
++                .vpool = p.dev.vpool,
++                .qk_scale = m.qk_scale,
++                .eps = m.rms_eps,
++                .table_ld = @intCast(p.table_ld),
++                .wrap = if (p.rope) kv_wrap else 0,
++                .count = p.pages,
++            }, launched);
++            if (!p.short) try p.gatherKv();
++            return p.rig.s.synchronize();
++        }
++        try p.ops.qk(p.rig.s, p.dev.q, p.dev.k, p.dev.pos, p.dev.inv, m.qk_scale, m.rms_eps, p.dev.q_out, p.dev.k_out, launched);
+         try p.rig.s.synchronize();
+     }
+ 

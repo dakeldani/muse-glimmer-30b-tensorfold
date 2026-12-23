@@ -1,0 +1,126 @@
+From 1843b39faacaeb322610b783896e1d5eb5fca998 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:00:13 +0700
+Subject: [PATCH 133/146] muse_glimmer cuda: add TF_MG_ATTN4=qgo (qg + o on
+ two-term W4A4) as default with MLP4=two
+
+Adds qgo mode to Attn4 (split q|gate + o on two-term W4A4 rows, k|v on W4A16) and makes it the default when TF_MG_MLP4=two (keeping W4A16 under --precision). Also adds qgo and fp8_wht parse cases to environment_muse_glimmer_valid.zig.
+---
+ .../families/muse_glimmer/cuda_q/forward.zig  | 10 ++++----
+ .../families/muse_glimmer/cuda_q/kernels.zig  | 25 ++++++++++---------
+ .../environment_muse_glimmer_rules.zig        |  2 +-
+ .../environment_muse_glimmer_valid.zig        |  2 ++
+ 4 files changed, 21 insertions(+), 18 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index 903c0a3eee..b5b9cbc4a3 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -419,8 +419,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+             }
+         }
+ 
+-        // [q | gate] two-term W4A4 + [k | v] W4A16 when TF_MG_ATTN4=qg, else one [q | gate | k | v] prompt GEMM.
+-        const use_qg = k.attn4 == .qg and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
++        // [q|gate] two-term W4A4 + [k|v] W4A16 when TF_MG_ATTN4 splits (qg/qgo), else one [q|gate|k|v] prompt GEMM.
++        const use_qg = k.attn4.splits() and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
+         const one = if (prompt and !use_qg) l.qkvg else null;
+         var ld: [4]usize = .{ qw, kvw, kvw, qw };
+         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
+@@ -493,8 +493,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+             }
+         }
+ 
+-        // Elementwise sigmoid attention gate + o_proj (per-head 128-col two-term W4A4 on layers > 0; L0 stays W4A16)
+-        const use_o_head2 = li > 0 and k.attn4 == .qg and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
++        // Sigmoid gate + o_proj: per-head two-term W4A4 on layers > 0 (qg all rows, qgo decode); qgo prompt uses Pair2.
++        const use_o_head2 = li > 0 and (k.attn4 == .qg or (!prompt and k.attn4 == .qgo)) and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
+         if (use_o_head2) {
+             const o_in = if (ag == null) x.att else x.y;
+             const o_gate: u64 = if (ag == null) at[3] else 0;
+@@ -536,7 +536,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+         } else try p.mlpW4a16(l, mg, mu, rows);
+         // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
+         const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
+-        const next_qg = if (li + 1 < w.layers.len and k.attn4 == .qg and k.w4a4 != null) blk: {
++        const next_qg = if (li + 1 < w.layers.len and k.attn4.splits() and k.w4a4 != null) blk: {
+             const nl = w.layers[li + 1];
+             break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
+         } else false;
+diff --git a/zig/src/families/muse_glimmer/cuda_q/kernels.zig b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+index 1cb9c653ce..38e3ef3ca0 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/kernels.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/kernels.zig
+@@ -254,32 +254,33 @@ pub const W4a4 = w4a4_mod.W4a4;
+ 
+ /// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
+ pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
+-/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qg`.
++/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qgo`.
+ pub fn promptAttn(precision: ?Precision, mlp4: Mlp4, attn4_env: ?u32) Attn4 {
+     if (precision != null) return .off;
+     if (attn4_env) |v| return @fromBackingInt(v);
+-    return if (mlp4 == .two) .qg else .off;
++    return if (mlp4 == .two) .qgo else .off;
+ }
+ 
+-test "prompt attention: qg follows two-term MLP, --precision keeps W4A16" {
+-    try std.testing.expectEqual(Attn4.qg, promptAttn(null, .two, null));
++test "prompt attention: qgo follows two-term MLP, --precision keeps W4A16" {
++    try std.testing.expectEqual(Attn4.qgo, promptAttn(null, .two, null));
+     try std.testing.expectEqual(Attn4.off, promptAttn(null, .prompt, null));
+-    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qg)));
++    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qgo)));
+     try std.testing.expectEqual(Attn4.off, promptAttn(.checkpoint, .two, null));
+     try std.testing.expectEqual(Attn4.off, promptAttn(null, .two, @backingInt(Attn4.off)));
++    try std.testing.expect(Attn4.qgo.splits() and Attn4.qg.splits() and !Attn4.two.splits());
++    try std.testing.expect(Attn4.qgo.takes(false) and !Attn4.qgo.takes(true));
+ }
+ 
+-/// TF_MG_ATTN4: prompt attention on W4A16, both qkvg and o two-term, qkvg only, o only, or q|gate two-term + k|v W4A16.
++/// TF_MG_ATTN4: prompt attention on W4A16, two (qkvg+o), qkvg, o, qg (q|gate W4A4 + k|v W4A16), or qgo (qg + o).
+ pub const Attn4 = enum(u32) {
+-    off,
+-    two,
+-    qkvg,
+-    o,
+-    qg,
++    off, two, qkvg, o, qg, qgo,
++
++    /// Whether the prompt's q|gate projection takes two-term rows and k|v W4A16.
++    pub fn splits(a: Attn4) bool { return a == .qg or a == .qgo; }
+ 
+     /// Whether the qkvg (else the o) projection takes two-term rows.
+     pub fn takes(a: Attn4, qkvg_proj: bool) bool {
+-        return a == .two or a == (if (qkvg_proj) Attn4.qkvg else Attn4.o);
++        return a == .two or a == (if (qkvg_proj) Attn4.qkvg else Attn4.o) or (a == .qgo and !qkvg_proj);
+     }
+ };
+ 
+diff --git a/zig/src/platform/environment_muse_glimmer_rules.zig b/zig/src/platform/environment_muse_glimmer_rules.zig
+index 105a9385a9..9669eba08e 100644
+--- a/zig/src/platform/environment_muse_glimmer_rules.zig
++++ b/zig/src/platform/environment_muse_glimmer_rules.zig
+@@ -5,6 +5,6 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_MG_HIP_KV", .scope = .hip, .kind = .word, .words = &.{ "bf16", "fp8", "i8_wht" }, .forms = "bf16, fp8 (e4m3, per-key scales) or i8_wht (WHT-128 INT8, per-key scales; the default): the HIP global KV cache" },
+     .{ .name = "TF_MG_DOWN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "one", "two" }, .forms = "off (prompt MLP down on W4A16; the default unless TF_MG_MLP4 is two), one (one-term per-token W4A4 rows) or two (two-term hi + lo W4A4 rows; the default with TF_MG_MLP4 two)" },
+     .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off", "two" }, .forms = "prompt (one-term W4A4 gate|up on prompt rows), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down), off (W4A16) or two (two-term W4A4 gate|up on prompt rows, the default)" },
+-    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two", "qkvg", "o", "qg" }, .forms = "off (prompt attention projections on W4A16), two (qkvg and o on two-term W4A4 rows), qkvg, o, or qg (q and gate on two-term W4A4 rows, k and v on W4A16; the default with TF_MG_MLP4 two)" },
++    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two", "qkvg", "o", "qg", "qgo" }, .forms = "off (prompt attention projections on W4A16), two (qkvg and o on two-term W4A4 rows), qkvg, o, qg (q and gate on two-term W4A4 rows, k and v on W4A16), or qgo (qg and o; the default with TF_MG_MLP4 two)" },
+     .{ .name = "TF_MG_CUDA_KV", .scope = .cuda, .kind = .word, .words = &.{ "bf16", "i8_wht", "fp8_wht" }, .forms = "bf16, i8_wht (WHT-128 INT8, per-key scales) or fp8_wht (WHT-128 FP8 E4M3, unscaled; default on sm_89+): the CUDA global KV cache" },
+ };
+diff --git a/zig/src/platform/environment_muse_glimmer_valid.zig b/zig/src/platform/environment_muse_glimmer_valid.zig
+index a4111a1304..e8b56ed47f 100644
+--- a/zig/src/platform/environment_muse_glimmer_valid.zig
++++ b/zig/src/platform/environment_muse_glimmer_valid.zig
+@@ -21,8 +21,10 @@ fn Cases(comptime Case: type) type {
+             .{ .name = "TF_MG_ATTN4", .raw = "qkvg", .n = 2 },
+             .{ .name = "TF_MG_ATTN4", .raw = "o", .n = 3 },
+             .{ .name = "TF_MG_ATTN4", .raw = "qg", .n = 4 },
++            .{ .name = "TF_MG_ATTN4", .raw = "qgo", .n = 5 },
+             .{ .name = "TF_MG_CUDA_KV", .raw = "bf16", .n = 0 },
+             .{ .name = "TF_MG_CUDA_KV", .raw = "i8_wht", .n = 1 },
++            .{ .name = "TF_MG_CUDA_KV", .raw = "fp8_wht", .n = 2 },
+         };
+     };
+ }

@@ -1,0 +1,1297 @@
+From 4ebcea0a3a630223ed659172dae2efbeb53da4d5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:18:54 +0700
+Subject: [PATCH 073/146] hip(muse_glimmer): register the NVFP4 prompt GEMMs
+ (build group, launches, contract)
+
+The kernels of muse_glimmer/nvfp4_prefill.hip join the HIP build as group
+mg_prefill (gfx12 bodies, empty elsewhere), with a Zig launch binding and the
+kernel contract.
+
+- hip/launches/mg_prefill.zig: Seg/Args mirrored (48/240 bytes), Kernels.load,
+  gemm/swiglu (exact arm) and opt-in lossy gemmFp8/swigluFp8/quantRows; grid
+  (n/128, ceil(m/256)), block 512; named refusals (rows, column and segment
+  tiles, K steps, records K % 256, segment count and layout, SwiGLU shape and
+  bf16 out, activation stride, FP8 scales, gfx12 only).
+- Contract entry `image mg_prefill`: the exact arm in the checkpoint layout and
+  the decode lane's records, fp32 and bf16 out, 1-4 segments, against float64;
+  SwiGLU against float64 within a bound from its rounding points and bit-equal
+  to gemm_bf16 then tf_silu_mul; the FP8 arm against float64 of its own e4m3
+  operands. Seven controls in contract_controls.hip, from Fault fields added to
+  the header's Exact policy (served tile unchanged).
+- Gate 5 records for gfx1201 (other chips unserved) and gfx942 empty bodies.
+
+SUMMARY mg_prefill HIP full: 10 kernels: 10 pass gates 1-4, 0 fail, 0 known
+findings; 7 controls: 7 red as planted, 0 missed; 0 limit problems.
+---
+ docs/kernel-contract.md                       |  15 +
+ zig/build/hip_contract.zig                    |   8 +
+ zig/build/muse_glimmer_hip.zig                |   4 +-
+ zig/hip_gfx942_records_host.zig               |   2 +-
+ zig/kernels/hip/contract_controls.hip         |  41 +++
+ .../hip/muse_glimmer/nvfp4_prefill.hpp        |  18 +-
+ zig/src/core/contract/hip_gfx942_records.zig  |  15 +
+ zig/src/core/contract/hip_records.zig         |   2 +-
+ .../core/contract/hip_records_families.zig    |   1 +
+ .../core/contract/hip_records_mg_prefill.zig  |  22 ++
+ .../core/contract/hip_records_table_test.zig  |  25 +-
+ zig/src/hip/kernels.zig                       |   1 +
+ zig/src/hip/launches/mg_prefill.zig           | 249 +++++++++++++
+ zig/src/hip/root.zig                          |   2 +
+ zig/tests/hip/contract_families.zig           |   1 +
+ zig/tests/hip/contract_mg_prefill.zig         | 250 +++++++++++++
+ zig/tests/hip/contract_mg_prefill_ref.zig     | 332 ++++++++++++++++++
+ 17 files changed, 975 insertions(+), 13 deletions(-)
+ create mode 100644 zig/src/core/contract/hip_records_mg_prefill.zig
+ create mode 100644 zig/src/hip/launches/mg_prefill.zig
+ create mode 100644 zig/tests/hip/contract_mg_prefill.zig
+ create mode 100644 zig/tests/hip/contract_mg_prefill_ref.zig
+
+diff --git a/docs/kernel-contract.md b/docs/kernel-contract.md
+index 4a3aa75f39..a881db3291 100644
+--- a/docs/kernel-contract.md
++++ b/docs/kernel-contract.md
+@@ -617,6 +617,21 @@ same GPU buffers for both split and single globals; `block` is checked against f
+ `16 + K/16 + 1`, a two-stage exact-FP32 stress witness across sequential/pairwise/strided orders, and one planted
+ control per kernel swapping the gate/up global scales (`shapes`).
+ 
++HIP also checks Muse Glimmer's NVFP4 prompt products on gfx12 (`muse_glimmer/nvfp4_prefill.hip`, launches in
++`hip/launches/mg_prefill.zig`, `contract_mg_prefill*.zig`, records in `hip_records_mg_prefill.zig`;
++`tf-hip-kernel-contract image mg_prefill`). The exact arm (`tf_mg_pre_gemm_bf16`) runs in the checkpoint's layout and
++in the decode lane's 2304-byte records, fp32 and bf16 out, at 1 to 4 projections a launch (q|k|v|gate's 16:1:1:16
++split cut to 512/128/128/512), o's and down's K (6656, 19968), rows past a 256-row block and a band of four, and
++M = 8192, each against float64 with depth K. `tf_mg_pre_swiglu_bf16` is held to float64 within a bound derived from
++its rounding points (bf16 g and u, fp32 silu, bf16 silu, the bf16 product), and separately bit-equal to
++`tf_mg_pre_gemm_bf16` then `tf_silu_mul`. The opt-in FP8 arm (`tf_mg_pre_quant_rows` with `tf_mg_pre_gemm_fp8` and
++`tf_mg_pre_swiglu_fp8`) is lossy, so its gates hold it to float64 of its own e4m3 operands (the row scale and the
++weights' power-of-two fold replayed on the host), not to the exact arm; its fidelity is the KL gate's. Stress sums
++mirror K in reverse with one residual term, and SwiGLU's gate falls first, so a bf16 replay overshoots where silu
++cannot hide it. Seven controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
++bf16 sums between K steps (`sums`), NaN stored as 0 (`nonfinite`), and silu on the unrounded gate (against the
++unfused bytes). Gate 5 holds the five symbols on gfx1201; the other chips keep empty bodies.
++
+ HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
+ (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4
+ and 8 waves, each against float64 at deepseek_v41's indexer wk and Engram wkv (and its head at 8 bits) and the plan's
+diff --git a/zig/build/hip_contract.zig b/zig/build/hip_contract.zig
+index cb9fb51a47..18cc865236 100644
+--- a/zig/build/hip_contract.zig
++++ b/zig/build/hip_contract.zig
+@@ -58,6 +58,14 @@ pub fn steps(b: *std.Build, o: Options) void {
+     }), .filters = &.{"index select oracle:"} }));
+     o.test_step.dependOn(&index_host.step);
+     b.step("test-flashnext-index-contract-hip-host", "The index select contract's oracle on tie and order fixtures without a GPU").dependOn(&index_host.step);
++    const mg_prefill_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
++        .root_source_file = b.path("zig/tests/hip/contract_mg_prefill_ref.zig"),
++        .target = b.graph.host,
++        .optimize = .Debug,
++        .imports = &.{.{ .name = "core", .module = o.host.import_table.get("core").? }},
++    }) }));
++    o.test_step.dependOn(&mg_prefill_host.step);
++    b.step("test-mg-prefill-contract-host", "Muse Glimmer prompt products' records, plan and stress inputs without a GPU").dependOn(&mg_prefill_host.step);
+     const lighton_ref = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+         .root_source_file = b.path("zig/tests/hip/contract_lighton_ref_test.zig"),
+         .target = b.graph.host,
+diff --git a/zig/build/muse_glimmer_hip.zig b/zig/build/muse_glimmer_hip.zig
+index 5a48b0b194..b7aebead24 100644
+--- a/zig/build/muse_glimmer_hip.zig
++++ b/zig/build/muse_glimmer_hip.zig
+@@ -17,8 +17,8 @@ pub fn ops(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
+     });
+ }
+ 
+-const kernel_paths = [_][]const u8{ "muse_glimmer/text.hip", "muse_glimmer/vision.hip", "muse_glimmer/attention.hip" };
+-const kernel_strict = [_]bool{ true, true, false };
++const kernel_paths = [_][]const u8{ "muse_glimmer/text.hip", "muse_glimmer/vision.hip", "muse_glimmer/attention.hip", "muse_glimmer/nvfp4_prefill.hip" };
++const kernel_strict = [_]bool{ true, true, false, false };
+ 
+ /// The family's kernel groups after the shared ones, in zig/src/hip/kernels.zig's Group order.
+ pub fn groups(comptime Source: type) [kernel_paths.len]Source {
+diff --git a/zig/hip_gfx942_records_host.zig b/zig/hip_gfx942_records_host.zig
+index cd3f870d70..a76d982795 100644
+--- a/zig/hip_gfx942_records_host.zig
++++ b/zig/hip_gfx942_records_host.zig
+@@ -5,7 +5,7 @@ const records = core.contract.hip_records;
+ const cdna = records.gfx942;
+ const t = std.testing;
+ test "gfx942 resources: every receiving main launch is measured and supported resources fit" {
+-    try t.expectEqual(@as(usize, 508), records.records.len);
++    try t.expectEqual(@as(usize, 513), records.records.len);
+     try t.expectEqual(@as(usize, 894), cdna.rows.len);
+     try t.expectEqual(@as(usize, 0), try cdna.check(t.allocator, &records.records, false));
+     var unavailable: usize = 0;
+diff --git a/zig/kernels/hip/contract_controls.hip b/zig/kernels/hip/contract_controls.hip
+index 53f2f74474..c56cfa68a0 100644
+--- a/zig/kernels/hip/contract_controls.hip
++++ b/zig/kernels/hip/contract_controls.hip
+@@ -15,6 +15,7 @@
+ #include "quant/mlx_decoder.hpp"
+ #include "quant/tfq6_moe_impl.hpp"
+ #include "tiles/wmma12_affine.hpp"
++#include "muse_glimmer/nvfp4_prefill.hpp"
+ 
+ __device__ __forceinline__ float tf_ctl_x(const uint16_t* x, int64_t i) {
+     return __uint_as_float(static_cast<uint32_t>(x[i]) << 16);
+@@ -469,3 +470,43 @@ extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_merge_drop_last(mg_a
+ extern "C" __global__ __launch_bounds__(256) void tf_ctl_mg_kv_write_plain_v(mg_attn::KvWriteArgs a) {
+     mg_attn::kv_write<TfCtlMgPlainV>(a);
+ }
++
++// Muse Glimmer's NVFP4 prompt products (muse_glimmer/nvfp4_prefill.hpp), each with one fault of the served tile.
++namespace mg_pre_ctl {
++struct Unordered : mg_pre::Exact {
++    static constexpr bool ordered = false;
++};
++struct ShortTail : mg_pre::Exact {
++    static constexpr bool full_tail = false;
++};
++struct Bf16Sums : mg_pre::Exact {
++    static constexpr bool fp32_sums = false;
++};
++struct DropNan : mg_pre::Exact {
++    static constexpr bool keep_nan = false;
++};
++struct Unrounded : mg_pre::Exact {
++    static constexpr bool round_gu = false;
++};
++}  // namespace mg_pre_ctl
++
++#if TF_DEVICE_WMMA_GFX12
++#define TF_CTL_MG_PRE(name, PAIR, F8, Fault) \
++    extern "C" __global__ __launch_bounds__(mg_pre::THREADS) void name(mg_pre::Args a) { mg_pre::gemm<PAIR, F8, Fault>(a); }
++#else
++#define TF_CTL_MG_PRE(name, PAIR, F8, Fault) \
++    extern "C" __global__ __launch_bounds__(mg_pre::THREADS) void name(mg_pre::Args) {}
++#endif
++
++// Gate 3: the K loop without its LDS barriers, so a wave reads a step another wave has not staged.
++TF_CTL_MG_PRE(tf_ctl_mg_pre_unordered, false, false, mg_pre_ctl::Unordered)
++// Gate 3: the last K step left out; the exact SwiGLU and the FP8 product alike.
++TF_CTL_MG_PRE(tf_ctl_mg_pre_short_tail, false, false, mg_pre_ctl::ShortTail)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_short_tail, true, false, mg_pre_ctl::ShortTail)
++TF_CTL_MG_PRE(tf_ctl_mg_pre_fp8_short_tail, false, true, mg_pre_ctl::ShortTail)
++// Gate 4: the accumulators rounded to bf16 after every K step.
++TF_CTL_MG_PRE(tf_ctl_mg_pre_bf16_sums, false, false, mg_pre_ctl::Bf16Sums)
++// Gate 1: a NaN product stored as 0.
++TF_CTL_MG_PRE(tf_ctl_mg_pre_drop_nan, false, false, mg_pre_ctl::DropNan)
++// Gate 3 against gemm_bf16 then tf_silu_mul: silu on the unrounded gate product.
++TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_unrounded, true, false, mg_pre_ctl::Unrounded)
+diff --git a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+index 0898be9b87..335fd8f358 100644
+--- a/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
++++ b/zig/kernels/hip/muse_glimmer/nvfp4_prefill.hpp
+@@ -96,6 +96,9 @@ __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+ struct Exact {
+     static constexpr bool ordered = true;    // the K loop's barriers order LDS
+     static constexpr bool full_tail = true;  // the last K step is summed
++    static constexpr bool fp32_sums = true;  // the accumulators stay fp32 between K steps
++    static constexpr bool keep_nan = true;   // a NaN product is stored as NaN
++    static constexpr bool round_gu = true;   // SwiGLU's gate and up products are rounded to bf16 first
+ };
+ 
+ template <class Fault>
+@@ -264,6 +267,14 @@ __device__ __forceinline__ void gemm(const Args& a) {
+                         for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av[i], bv[j], acc[i][j]);
+                 }
+             }
++            if constexpr (!Fault::fp32_sums) {
++#pragma unroll
++                for (int i = 0; i < TM; ++i)
++#pragma unroll
++                    for (int j = 0; j < TN; ++j)
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) acc[i][j][e] = bf2f(f2bf(acc[i][j][e]));
++            }
+             if (s + 1 < steps) stash(buf ^ 1, (d + 1) % PGR);
+             lds_sync<Fault>();
+         }
+@@ -282,8 +293,8 @@ __device__ __forceinline__ void gemm(const Args& a) {
+                     const int row = rbase + 16 * i + e;
+                     if (row >= a.m) continue;
+                     const float xr = F8 ? a.xsc[row] : 1.0f;
+-                    const float g = bf2f(f2bf(acc[i][j][e] * fg * xr));
+-                    const float u = bf2f(f2bf(acc[i][j + TN / 2][e] * fu * xr));
++                    float g = acc[i][j][e] * fg * xr, u = acc[i][j + TN / 2][e] * fu * xr;
++                    if constexpr (Fault::round_gu) g = bf2f(f2bf(g)), u = bf2f(f2bf(u));
+                     y[static_cast<long long>(row) * a.seg[0].ldy + f] = f2bf(bf2f(f2bf(silu(g))) * u);
+                 }
+         }
+@@ -298,7 +309,8 @@ __device__ __forceinline__ void gemm(const Args& a) {
+                 for (int e = 0; e < 8; ++e) {
+                     const int row = rbase + 16 * i + e;
+                     if (row >= a.m) continue;
+-                    const float v = acc[i][j][e] * fc * (F8 ? a.xsc[row] : 1.0f);
++                    float v = acc[i][j][e] * fc * (F8 ? a.xsc[row] : 1.0f);
++                    if constexpr (!Fault::keep_nan) v = v == v ? v : 0.0f;
+                     const long long at = static_cast<long long>(row) * sg.ldy + col;
+                     if (a.y_f32) static_cast<float*>(sg.y)[at] = v;
+                     else static_cast<uint16_t*>(sg.y)[at] = f2bf(v);
+diff --git a/zig/src/core/contract/hip_gfx942_records.zig b/zig/src/core/contract/hip_gfx942_records.zig
+index 3c191ca646..9f2bbe0b62 100644
+--- a/zig/src/core/contract/hip_gfx942_records.zig
++++ b/zig/src/core/contract/hip_gfx942_records.zig
+@@ -34,6 +34,15 @@ const affine_traps = [_]Row{
+     affineTrap("_ZN2tf4rocm16affine_wmma_pairILi8EEEvNS0_6AffineE", 256),
+ };
+ 
++// Group 29 (muse_glimmer/nvfp4_prefill.hip) keeps empty bodies off gfx12, with the same wave64 resources.
++const mg_prefill_traps = [_]Row{
++    affineTrap("tf_mg_pre_gemm_bf16", 512),
++    affineTrap("tf_mg_pre_swiglu_bf16", 512),
++    affineTrap("tf_mg_pre_gemm_fp8", 512),
++    affineTrap("tf_mg_pre_swiglu_fp8", 512),
++    affineTrap("tf_mg_pre_quant_rows", 256),
++};
++
+ fn affineTrap(symbol: []const u8, bound: u32) Row {
+     return .{
+         .symbol = symbol,
+@@ -74,6 +83,7 @@ pub fn find(symbol: []const u8) ?*const Row {
+     for (&affine_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     for (&nv4_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
++    for (&mg_prefill_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+     return null;
+ }
+ 
+@@ -105,6 +115,11 @@ pub fn validate() !void {
+ pub const unserved = [_][]const u8{
+     affine_traps[0].symbol,
+     affine_traps[1].symbol,
++    mg_prefill_traps[0].symbol,
++    mg_prefill_traps[1].symbol,
++    mg_prefill_traps[2].symbol,
++    mg_prefill_traps[3].symbol,
++    mg_prefill_traps[4].symbol,
+     "tf_tfq6_moe_prep_gu_a8",
+     "tf_tfq6_moe_gu_a8_wmma_fused",
+     "tf_tfq6_moe_down_a8_wmma_fused",
+diff --git a/zig/src/core/contract/hip_records.zig b/zig/src/core/contract/hip_records.zig
+index a245907b84..4d84bc75c9 100644
+--- a/zig/src/core/contract/hip_records.zig
++++ b/zig/src/core/contract/hip_records.zig
+@@ -499,7 +499,7 @@ pub const base_records = own_records ++ @import("hip_records_pair.zig").records
+     @import("hip_records_stream.zig").records ++ @import("hip_records_router.zig").records ++
+     @import("hip_records_item.zig").records ++ @import("hip_records_qwen3.zig").records ++ @import("hip_records_columns.zig").records ++
+     @import("hip_records_vision.zig").records ++ @import("hip_records_dense_text.zig").records ++ @import("hip_records_families.zig").all ++ @import("hip_records_skew.zig").records ++ @import("hip_records_gdn.zig").records ++ @import("hip_records_nvfp4.zig").records ++ @import("hip_records_flashnext_index.zig").records;
+-pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records ++ @import("hip_records_muse_glimmer.zig").records ++ @import("hip_records_mg_attention.zig").records ++ @import("hip_records_nvfp4.zig").wmma_records;
++pub const records = base_records ++ @import("hip_records_exl3.zig").routed_records ++ @import("hip_records_flashnext_decode.zig").records ++ @import("hip_records_muse_glimmer_vision.zig").records ++ @import("hip_records_muse_glimmer.zig").records ++ @import("hip_records_mg_attention.zig").records ++ @import("hip_records_mg_prefill.zig").records ++ @import("hip_records_nvfp4.zig").wmma_records;
+ /// Gate 5's planted HIP controls: a launch past its __launch_bounds__, and 72 KiB of LDS where a workgroup has 64.
+ pub const controls = [_]Record{
+     .{
+diff --git a/zig/src/core/contract/hip_records_families.zig b/zig/src/core/contract/hip_records_families.zig
+index 490f29b73b..f744a535c0 100644
+--- a/zig/src/core/contract/hip_records_families.zig
++++ b/zig/src/core/contract/hip_records_families.zig
+@@ -53,6 +53,7 @@ test "HIP record counts stay pinned in their owning files" {
+         @import("hip_records_lighton_ocr.zig").records.len,
+         @import("hip_records_muse_glimmer_vision.zig").records.len,
+         @import("hip_records_muse_glimmer.zig").records.len,
++        @import("hip_records_mg_prefill.zig").records.len,
+         @import("hip_records_pair.zig").records.len,
+         @import("hip_records_prompt.zig").records.len,
+         @import("hip_records_qwen3.zig").records.len,
+diff --git a/zig/src/core/contract/hip_records_mg_prefill.zig b/zig/src/core/contract/hip_records_mg_prefill.zig
+new file mode 100644
+index 0000000000..251b3ed82c
+--- /dev/null
++++ b/zig/src/core/contract/hip_records_mg_prefill.zig
+@@ -0,0 +1,22 @@
++//! Gate 5's records of Muse Glimmer's NVFP4 prompt products (muse_glimmer/nvfp4_prefill.hip), served on gfx12 only.
++const limits = @import("limits.zig");
++const Record = @import("hip_records.zig").Record;
++
++const U = limits.HipUsage;
++const off: U = .{ .vgprs = 0, .served = false };
++
++/// A launch and its gfx1201 (VGPRs, SGPRs, static LDS bytes, bound); the other chips keep empty bodies.
++fn launch(comptime symbol: []const u8, threads: u32, u: [4]u32) Record {
++    const l: limits.HipLaunch = .{ .name = "mg_prefill " ++ symbol, .symbol = symbol, .image = "mg_prefill", .threads = threads };
++    return .{ .launch = l, .usage = .{ off, off, off, .{ .vgprs = u[0], .sgprs = u[1], .lds = u[2], .bound = u[3] } } };
++}
++
++pub const records = [_]Record{
++    // 256 x 128 outputs a 512-thread block, two LDS buffers of 256 + 128 rows of 80 bytes
++    launch("tf_mg_pre_gemm_bf16", 512, .{ 154, 44, 61440, 512 }),
++    launch("tf_mg_pre_swiglu_bf16", 512, .{ 154, 26, 61440, 512 }),
++    launch("tf_mg_pre_gemm_fp8", 512, .{ 159, 49, 61440, 512 }),
++    launch("tf_mg_pre_swiglu_fp8", 512, .{ 159, 40, 61440, 512 }),
++    // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
++    launch("tf_mg_pre_quant_rows", 256, .{ 10, 16, 32, 256 }),
++};
+diff --git a/zig/src/core/contract/hip_records_table_test.zig b/zig/src/core/contract/hip_records_table_test.zig
+index 5853e954e5..b56080eb57 100644
+--- a/zig/src/core/contract/hip_records_table_test.zig
++++ b/zig/src/core/contract/hip_records_table_test.zig
+@@ -2,12 +2,13 @@ const std = @import("std");
+ const hip = @import("hip_records.zig");
+ const mgv = @import("hip_records_muse_glimmer_vision.zig").records;
+ const mgt = @import("hip_records_muse_glimmer.zig").records;
++const mgp = @import("hip_records_mg_prefill.zig").records;
+ const mg = @import("hip_records_mg_attention.zig").records;
+ 
+ test "table rows: HIP base records retain all original values and order" {
+     try std.testing.expectEqual(@as(usize, 41), hip.own_count);
+     try std.testing.expectEqual(@as(usize, 446), hip.base_records.len);
+-    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + mgt.len + mg.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
++    try std.testing.expectEqual(@as(usize, 454 + @import("hip_records_flashnext_decode.zig").records.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len), hip.records.len);
+     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, hip.records[0..hip.base_records.len], .{});
+     defer std.testing.allocator.free(bytes);
+     var digest: [32]u8 = undefined;
+@@ -24,7 +25,7 @@ test "table rows: EXL3 extensions follow the frozen base exactly once in symbol
+     };
+     try std.testing.expectEqual(symbols.len, extensions.len);
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+-    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + mgt.len + mg.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
++    try std.testing.expectEqual(hip.base_records.len + extensions.len + fnd.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (symbols, extensions, hip.records[hip.base_records.len..][0..extensions.len]) |symbol, expected, actual| {
+         try std.testing.expectEqualStrings(symbol, actual.launch.symbol);
+         try std.testing.expect(std.meta.eql(expected, actual));
+@@ -40,7 +41,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+     const routed = @import("hip_records_exl3.zig").routed_records;
+     const fnd = @import("hip_records_flashnext_decode.zig").records;
+     const start = hip.base_records.len + routed.len;
+-    try std.testing.expectEqual(start + fnd.len + mgv.len + mgt.len + mg.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
++    try std.testing.expectEqual(start + fnd.len + mgv.len + mgt.len + mg.len + mgp.len + @import("hip_records_nvfp4.zig").wmma_records.len, hip.records.len);
+     for (fnd, hip.records[start..][0..fnd.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -52,7 +53,7 @@ test "table rows: flashnext decode fusion extensions follow EXL3 routed records
+ }
+ 
+ test "table rows: Muse Glimmer vision records follow the flashnext decode records uniquely" {
+-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mg.len - mgt.len - mgv.len;
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len - mgt.len - mgv.len;
+     for (mgv, hip.records[start..][0..mgv.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -64,7 +65,7 @@ test "table rows: Muse Glimmer vision records follow the flashnext decode record
+ }
+ 
+ test "table rows: Muse Glimmer text records follow its vision records uniquely" {
+-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mg.len - mgt.len;
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len - mgt.len;
+     for (mgt, hip.records[start..][0..mgt.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -76,7 +77,7 @@ test "table rows: Muse Glimmer text records follow its vision records uniquely"
+ }
+ 
+ test "table rows: Muse Glimmer attention records follow its text records uniquely" {
+-    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mg.len;
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len - mg.len;
+     for (mg, hip.records[start..][0..mg.len]) |expected, actual| {
+         try std.testing.expect(std.meta.eql(expected, actual));
+         var count: usize = 0;
+@@ -87,6 +88,18 @@ test "table rows: Muse Glimmer attention records follow its text records uniquel
+     }
+ }
+ 
++test "table rows: Muse Glimmer prompt products follow its attention records uniquely" {
++    const start = hip.records.len - @import("hip_records_nvfp4.zig").wmma_records.len - mgp.len;
++    for (mgp, hip.records[start..][0..mgp.len]) |expected, actual| {
++        try std.testing.expect(std.meta.eql(expected, actual));
++        var count: usize = 0;
++        for (hip.records) |r| if (std.mem.eql(u8, r.launch.symbol, expected.launch.symbol)) {
++            count += 1;
++        };
++        try std.testing.expectEqual(@as(usize, 1), count);
++    }
++}
++
+ test "table rows: gfx12 NVFP4 WMMA records close the table uniquely" {
+     const wmma = @import("hip_records_nvfp4.zig").wmma_records;
+     const start = hip.records.len - wmma.len;
+diff --git a/zig/src/hip/kernels.zig b/zig/src/hip/kernels.zig
+index 20d3c44dfc..490c40f397 100644
+--- a/zig/src/hip/kernels.zig
++++ b/zig/src/hip/kernels.zig
+@@ -35,6 +35,7 @@ pub const Group = enum {
+     muse_glimmer,
+     muse_glimmer_vision,
+     mg_attention,
++    mg_prefill,
+ };
+ pub const group_count = @typeInfo(Group).@"enum".field_names.len;
+ 
+diff --git a/zig/src/hip/launches/mg_prefill.zig b/zig/src/hip/launches/mg_prefill.zig
+new file mode 100644
+index 0000000000..4b11afb615
+--- /dev/null
++++ b/zig/src/hip/launches/mg_prefill.zig
+@@ -0,0 +1,249 @@
++//! Muse Glimmer's NVFP4 prompt GEMMs on gfx12 (muse_glimmer/nvfp4_prefill.hip); FP8 arm opt-in, lossy, needs KL.
++
++const std = @import("std");
++const abi = @import("../abi.zig");
++const runtime = @import("../runtime.zig");
++const hl = @import("../launch.zig");
++const caps = @import("../caps.zig");
++const Module = @import("../module.zig").Module;
++const Function = @import("../module.zig").Function;
++const util = @import("util.zig");
++
++pub const Error = runtime.Error;
++
++/// nvfp4_prefill.hpp's Seg: one projection, columns [n0, n0 + n) of the launch's.
++pub const Seg = extern struct {
++    /// Codes (n, k/2), or the projection's records.
++    w: u64,
++    /// Group scales (n, k/16) e4m3; unused with records.
++    s: u64 = 0,
++    /// FP8 arm: (n) fp32 power-of-two column folds; unused by the exact arm.
++    c: u64 = 0,
++    /// (m, ldy) bf16, or fp32 when `Args.y_f32`.
++    y: u64,
++    s2: f32,
++    ldy: c_int,
++    n0: c_int,
++    n: c_int,
++};
++
++/// nvfp4_prefill.hpp's Args.
++pub const Args = extern struct {
++    /// (m, ldx) bf16; FP8 arm: (m, k) e4m3 from `quantRows`.
++    x: u64,
++    /// FP8 arm: (m) row scales from `quantRows`.
++    xsc: u64 = 0,
++    seg: [4]Seg,
++    ldx: c_int,
++    m: c_int,
++    n: c_int,
++    k: c_int,
++    nseg: c_int,
++    y_f32: c_int = 0,
++    rec: c_int = 0,
++    pad: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Seg) == 48);
++    std.debug.assert(@sizeOf(Args) == 240);
++}
++
++/// Output columns and rows a block, and its threads.
++pub const block_n: c_int = 128;
++pub const block_m: c_int = 256;
++pub const threads: c_int = 512;
++/// Threads a row of `quantRows`.
++pub const quant_threads: c_int = 256;
++/// K a staged step: 32 BF16 (exact) or 64 FP8; the decode lane's records hold 256 K a column tile.
++pub const k_step: c_int = 32;
++pub const k_step_fp8: c_int = 64;
++pub const k_record: c_int = 256;
++
++/// Which arm and epilogue a launch runs.
++pub const Mode = struct { pair: bool = false, fp8: bool = false };
++
++/// Why a launch is refused, by name.
++pub const Refusal = error{
++    NotGfx12,
++    RowsBelowOne,
++    ColumnsNotTiles,
++    KNotSteps,
++    RecordsKNot256,
++    SegmentCount,
++    SegmentNotTiles,
++    SegmentsNotContiguous,
++    SegmentOutput,
++    PairNotGateAndUp,
++    PairOutputNotBf16,
++    ActivationStride,
++    Fp8Scales,
++    Fp8RowsOdd,
++};
++
++/// Every rule of the kernel's shapes, before a launch.
++pub fn validate(a: Args, mode: Mode) Refusal!void {
++    if (a.m < 1) return error.RowsBelowOne;
++    if (a.n < block_n or @rem(a.n, block_n) != 0) return error.ColumnsNotTiles;
++    const step = if (mode.fp8) k_step_fp8 else k_step;
++    if (a.k < step or @rem(a.k, step) != 0) return error.KNotSteps;
++    if (a.rec != 0 and @rem(a.k, k_record) != 0) return error.RecordsKNot256;
++    if (a.nseg < 1 or a.nseg > 4) return error.SegmentCount;
++    const unit: c_int = if (mode.fp8) 16 else 8; // 16-byte activation loads
++    if (a.ldx < a.k or @rem(a.ldx, unit) != 0) return error.ActivationStride;
++    if (mode.fp8 and a.xsc == 0) return error.Fp8Scales;
++    if (mode.pair) {
++        const half = @divTrunc(a.n, 2);
++        const gate = a.seg[0];
++        const up = a.seg[1];
++        if (a.nseg != 2 or gate.n != half or up.n != half or gate.n0 != 0 or up.n0 != 0) return error.PairNotGateAndUp;
++        if (gate.y == 0 or gate.ldy < half) return error.SegmentOutput;
++        if (a.y_f32 != 0) return error.PairOutputNotBf16;
++        if (mode.fp8 and (gate.c == 0 or up.c == 0)) return error.Fp8Scales;
++        return;
++    }
++    var n0: c_int = 0;
++    for (a.seg[0..@intCast(a.nseg)]) |s| {
++        if (s.n < block_n or @rem(s.n, block_n) != 0) return error.SegmentNotTiles;
++        if (s.n0 != n0) return error.SegmentsNotContiguous;
++        if (s.y == 0 or s.ldy < s.n) return error.SegmentOutput;
++        if (mode.fp8 and s.c == 0) return error.Fp8Scales;
++        n0 += s.n;
++    }
++    if (n0 != a.n) return error.SegmentsNotContiguous;
++}
++
++/// The launch's grid: a block a 128 columns (64 features of SwiGLU) by 256 rows.
++pub fn grid(a: Args) hl.Dim3 {
++    return .{ .x = @intCast(@divTrunc(a.n, block_n)), .y = @intCast(@divTrunc(a.m + block_m - 1, block_m)) };
++}
++
++pub const Kernels = struct {
++    gemm_bf16: Function,
++    swiglu_bf16: Function,
++    gemm_fp8: Function,
++    swiglu_fp8: Function,
++    quant_rows: Function,
++    /// Built for a gfx12 chip; elsewhere every symbol has an empty body and each launch is refused.
++    gfx12: bool,
++
++    /// `mod` is the mg_prefill group's module, built for `arch`.
++    pub fn load(mod: Module, arch: []const u8) Error!Kernels {
++        const chip = caps.Caps.of(arch) orelse return error.Invalid;
++        return .{
++            .gemm_bf16 = try mod.function("tf_mg_pre_gemm_bf16"),
++            .swiglu_bf16 = try mod.function("tf_mg_pre_swiglu_bf16"),
++            .gemm_fp8 = try mod.function("tf_mg_pre_gemm_fp8"),
++            .swiglu_fp8 = try mod.function("tf_mg_pre_swiglu_fp8"),
++            .quant_rows = try mod.function("tf_mg_pre_quant_rows"),
++            .gfx12 = chip.matrix == .wmma12,
++        };
++    }
++
++    /// Exact arm: up to four projections of the rows, each into its own `Seg.y`.
++    pub fn gemm(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
++        return k.with(r, k.gemm_bf16, a, .{}, s);
++    }
++
++    /// Exact arm: SwiGLU of seg[0] (gate) and seg[1] (up), `n` their columns together, bf16 out into seg[0].y.
++    pub fn swiglu(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
++        return k.with(r, k.swiglu_bf16, a, .{ .pair = true }, s);
++    }
++
++    /// Opt-in, lossy: `gemm` on `quantRows`' e4m3 rows (`x`, `xsc`, ldx = k) and e4m3-folded weights (`Seg.c`).
++    pub fn gemmFp8(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
++        return k.with(r, k.gemm_fp8, a, .{ .fp8 = true }, s);
++    }
++
++    /// Opt-in, lossy: `swiglu` on the FP8 arm's operands.
++    pub fn swigluFp8(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
++        return k.with(r, k.swiglu_fp8, a, .{ .pair = true, .fp8 = true }, s);
++    }
++
++    /// Opt-in, lossy: rows of bf16 `x` (m, ldx) to e4m3 `q` (m, kdim) and fp32 `sc` (m), sc = amax / 448.
++    pub fn quantRows(k: *const Kernels, r: *const runtime.Runtime, x: u64, ldx: c_int, m: c_int, kdim: c_int, q: u64, sc: u64, s: abi.Stream) (Refusal || Error)!void {
++        if (!k.gfx12) return error.NotGfx12;
++        if (m < 1) return error.RowsBelowOne;
++        if (kdim < 2 or @rem(kdim, 2) != 0) return error.Fp8RowsOdd;
++        if (ldx < kdim) return error.ActivationStride;
++        var args: hl.Args = .{};
++        try args.add(x);
++        try args.add(ldx);
++        try args.add(kdim);
++        try args.add(q);
++        try args.add(sc);
++        try go(r, k.quant_rows, .{ .x = @intCast(m) }, .{ .x = @intCast(quant_threads) }, s, &args);
++    }
++
++    /// `f` (a served symbol, or a contract control built on the same tile) at the launch's geometry, after its rules.
++    pub fn with(k: *const Kernels, r: *const runtime.Runtime, f: Function, a: Args, mode: Mode, s: abi.Stream) (Refusal || Error)!void {
++        if (!k.gfx12) return error.NotGfx12;
++        try validate(a, mode);
++        var args: hl.Args = .{};
++        try args.add(a);
++        try go(r, f, grid(a), .{ .x = @intCast(threads) }, s, &args);
++    }
++
++    /// Launches on `s`; the counting stream runs nothing.
++    fn go(r: *const runtime.Runtime, f: Function, g: hl.Dim3, b: hl.Dim3, s: abi.Stream, args: *hl.Args) Error!void {
++        if (s == util.counting) return;
++        try hl.launch(f, .{ .grid = g, .block = b }, .{ .r = r, .handle = s }, args);
++    }
++};
++
++fn testArgs(n: []const c_int, m: c_int, k: c_int) Args {
++    var a: Args = .{ .x = 1, .seg = undefined, .ldx = k, .m = m, .n = 0, .k = k, .nseg = @intCast(n.len) };
++    for (&a.seg, 0..) |*s, i| {
++        const w = if (i < n.len) n[i] else 0;
++        s.* = .{ .w = 1, .y = 1, .s2 = 1, .ldy = w, .n0 = if (i < n.len) a.n else 0, .n = w };
++        a.n += w;
++    }
++    return a;
++}
++
++test "mg_prefill refuses each invalid shape by name" {
++    const v = validate;
++    try v(testArgs(&.{ 4096, 256, 256, 4096 }, 8192, 6656), .{});
++    try v(testArgs(&.{19968}, 1, 19968), .{});
++    var a = testArgs(&.{ 128, 256 }, 300, 480);
++    a.rec = 1;
++    try std.testing.expectError(error.RecordsKNot256, v(a, .{}));
++    a.k = 768;
++    a.ldx = 768;
++    try v(a, .{});
++    try std.testing.expectError(error.RowsBelowOne, v(testArgs(&.{128}, 0, 256), .{}));
++    try std.testing.expectError(error.KNotSteps, v(testArgs(&.{128}, 1, 48), .{}));
++    try std.testing.expectError(error.KNotSteps, v(testArgs(&.{128}, 1, 96), .{ .fp8 = true }));
++    try std.testing.expectError(error.SegmentNotTiles, v(testArgs(&.{ 64, 192 }, 1, 256), .{}));
++    var bad = testArgs(&.{128}, 1, 256);
++    bad.nseg = 5;
++    try std.testing.expectError(error.SegmentCount, v(bad, .{}));
++    bad = testArgs(&.{ 128, 128 }, 1, 256);
++    bad.seg[1].n0 = 0;
++    try std.testing.expectError(error.SegmentsNotContiguous, v(bad, .{}));
++    bad = testArgs(&.{ 128, 128 }, 1, 256);
++    bad.n = 384;
++    try std.testing.expectError(error.ColumnsNotTiles, v(testArgs(&.{}, 1, 256), .{}));
++    try std.testing.expectError(error.SegmentsNotContiguous, v(bad, .{}));
++    bad = testArgs(&.{128}, 1, 256);
++    bad.ldx = 260;
++    try std.testing.expectError(error.ActivationStride, v(bad, .{}));
++    try std.testing.expectError(error.Fp8Scales, v(testArgs(&.{128}, 1, 256), .{ .fp8 = true }));
++}
++
++test "mg_prefill's SwiGLU takes gate and up of equal width, bf16 out" {
++    var a = testArgs(&.{ 19968, 19968 }, 8192, 6656);
++    for (&a.seg) |*s| s.n0 = 0;
++    try validate(a, .{ .pair = true });
++    try std.testing.expectEqual(hl.Dim3{ .x = 312, .y = 32 }, grid(a));
++    a.y_f32 = 1;
++    try std.testing.expectError(error.PairOutputNotBf16, validate(a, .{ .pair = true }));
++    a.y_f32 = 0;
++    a.seg[1].n = 128;
++    try std.testing.expectError(error.PairNotGateAndUp, validate(a, .{ .pair = true }));
++}
++
++test "mg_prefill's grid is a block a 128 columns by 256 rows" {
++    const a = testArgs(&.{ 4096, 256, 256, 4096 }, 8191, 6656);
++    try std.testing.expectEqual(hl.Dim3{ .x = 68, .y = 32 }, grid(a));
++}
+diff --git a/zig/src/hip/root.zig b/zig/src/hip/root.zig
+index 5fde2bf647..a65b64525b 100644
+--- a/zig/src/hip/root.zig
++++ b/zig/src/hip/root.zig
+@@ -49,6 +49,7 @@ pub const Upload = @import("upload.zig").Upload;
+ pub const quant = @import("core").quant;
+ pub const nvfp4 = @import("launches/nvfp4.zig");
+ pub const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
++pub const mg_prefill = @import("launches/mg_prefill.zig");
+ pub const fp8 = @import("launches/fp8.zig");
+ pub const tfq6 = @import("launches/tfq6.zig");
+ pub const mg_attention = @import("launches/mg_attention.zig");
+@@ -90,6 +91,7 @@ test {
+     _ = @import("ops/exl3.zig");
+     _ = moe_nemotron;
+     _ = reduce;
++    _ = mg_prefill;
+     _ = @import("comm/rccl.zig");
+     _ = @import("comm/link.zig");
+     _ = @import("comm/link_test.zig");
+diff --git a/zig/tests/hip/contract_families.zig b/zig/tests/hip/contract_families.zig
+index 1ed4530e2a..97a46296fb 100644
+--- a/zig/tests/hip/contract_families.zig
++++ b/zig/tests/hip/contract_families.zig
+@@ -15,6 +15,7 @@ pub const entries = [_]Entry{
+     .{ .group = .lighton_ocr, .run = @import("contract_lighton.zig").run },
+     .{ .group = .muse_glimmer, .run = @import("contract_muse_glimmer.zig").run },
+     .{ .group = .muse_glimmer_vision, .run = @import("contract_muse_glimmer_vision.zig").run },
++    .{ .group = .mg_prefill, .run = @import("contract_mg_prefill.zig").run },
+     .{ .group = .qwen_vision, .run = @import("contract_qwen_vision.zig").run },
+     .{ .group = .tfq6, .run = @import("contract_tfq6.zig").run },
+     .{ .group = .mg_attention, .run = @import("contract_mg_attn.zig").run },
+diff --git a/zig/tests/hip/contract_mg_prefill.zig b/zig/tests/hip/contract_mg_prefill.zig
+new file mode 100644
+index 0000000000..590483c935
+--- /dev/null
++++ b/zig/tests/hip/contract_mg_prefill.zig
+@@ -0,0 +1,250 @@
++//! Muse Glimmer's NVFP4 prompt GEMMs under the contract: exact arm vs float64, SwiGLU, opt-in FP8 and controls.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const controls = @import("hip_controls");
++const Rig = @import("contract_rig.zig").Rig;
++const Profile = @import("contract_entry.zig").Profile;
++const ref = @import("contract_mg_prefill_ref.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const mg = hip.mg_prefill;
++
++pub const Layout = enum { native, records };
++
++/// A registration: arm, epilogue, layout, output, bytes vs gemm_bf16 + tf_silu_mul, and a control's symbol and gate.
++pub const Reg = struct {
++    name: []const u8,
++    arm: ref.Arm = .exact,
++    pair: bool = false,
++    layout: Layout = .native,
++    f32_out: bool = false,
++    bytes: bool = false,
++    control: ?struct { symbol: [:0]const u8, gate: g.Gate } = null,
++};
++
++const base = "hip mg_prefill ";
++pub const registrations = [_]Reg{
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (checkpoint layout, fp32 out)", .f32_out = true },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (checkpoint layout, bf16 out)" },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (records, fp32 out)", .layout = .records, .f32_out = true },
++    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (records, bf16 out)", .layout = .records },
++    .{ .name = base ++ "tf_mg_pre_swiglu_bf16 (checkpoint layout)", .pair = true },
++    .{ .name = base ++ "tf_mg_pre_swiglu_bf16 (records)", .pair = true, .layout = .records },
++    .{ .name = base ++ "tf_mg_pre_swiglu_bf16 == gemm_bf16 then tf_silu_mul", .pair = true, .bytes = true },
++    .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (checkpoint layout, fp32 out)", .arm = .fp8, .f32_out = true },
++    .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (records, bf16 out)", .arm = .fp8, .layout = .records },
++    .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_swiglu_fp8", .arm = .fp8, .pair = true },
++    .{ .name = "control: mg_prefill gemm without its LDS barriers", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_unordered", .gate = .shapes } },
++    .{ .name = "control: mg_prefill gemm without its last K step", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
++    .{ .name = "control: mg_prefill gemm summed in bf16", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .sums } },
++    .{ .name = "control: mg_prefill gemm storing NaN as 0", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_drop_nan", .gate = .nonfinite } },
++    .{ .name = "control: mg_prefill swiglu without its last K step", .pair = true, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_short_tail", .gate = .shapes } },
++    .{ .name = "control: mg_prefill swiglu on the unrounded gate product", .pair = true, .bytes = true, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_unrounded", .gate = .shapes } },
++    .{ .name = "control: mg_prefill FP8 gemm without its last K step", .arm = .fp8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_fp8_short_tail", .gate = .shapes } },
++};
++
++/// The `mg_prefill` contract entry (contract_families.zig): every registration, then the controls.
++pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
++    var r = try hip.Runtime.open();
++    defer r.close();
++    var ctx = try hip.Context.init(&r, 0);
++    defer ctx.deinit();
++    var s = try hip.Stream.init(&r);
++    defer s.deinit();
++    var mod = try hip.Module.load(&r, hip.kernels.images[@backingInt(hip.kernels.Group.mg_prefill)]);
++    defer mod.unload();
++    const fns = try mg.Kernels.load(mod, hip.kernels.arch);
++    if (!fns.gfx12) {
++        std.debug.print("N/A  hip mg_prefill: not served off gfx12\n", .{});
++        return .{};
++    }
++    var ops = try hip.Module.load(&r, hip.kernels.images[@backingInt(hip.kernels.Group.ops)]);
++    defer ops.unload();
++    var ctl = try hip.Module.load(&r, &controls.bytes);
++    defer ctl.unload();
++    var cases: [registrations.len]Case = undefined;
++    for (&cases, registrations) |*x, reg| x.* = .{ .rig = .{ .a = a, .r = &r, .s = s }, .fns = &fns, .reg = reg, .profile = profile, .arena = .init(a), .silu_mul = try ops.function("tf_silu_mul") };
++    defer for (&cases) |*x| x.deinit();
++    var list: [registrations.len]g.Kernel = undefined;
++    for (&cases, &list) |*x, *k| {
++        if (x.reg.control) |ct| x.planted = try ctl.function(ct.symbol);
++        k.* = x.kernel();
++    }
++    var t: g.Tally = .{};
++    try g.runAll(a, &list, 0x6d67, &t);
++    return t;
++}
++
++fn depth(s: c.Shape) usize {
++    return s.k;
++}
++
++// Served shapes cut for the float64 reference: q|k|v|gate as 512/128/128/512, o/down K, 256-row and band tails.
++const plain_served = [_]c.Shape{
++    .{ .rows = 40, .n = 256, .k = 256 },   .{ .rows = 300, .n = 1280, .k = 256 }, .{ .rows = 1300, .n = 512, .k = 256 },
++    .{ .rows = 77, .n = 384, .k = 512 },   .{ .rows = 64, .n = 256, .k = 6656 },  .{ .rows = 33, .n = 128, .k = 19968 },
++    .{ .rows = 8192, .n = 128, .k = 256 },
++};
++const pair_served = [_]c.Shape{
++    .{ .rows = 40, .n = 256, .k = 256 },  .{ .rows = 300, .n = 512, .k = 256 },  .{ .rows = 1300, .n = 256, .k = 256 },
++    .{ .rows = 64, .n = 256, .k = 6656 }, .{ .rows = 33, .n = 128, .k = 19968 }, .{ .rows = 8192, .n = 128, .k = 256 },
++};
++const bytes_served = [_]c.Shape{
++    .{ .rows = 40, .n = 256, .k = 256 },  .{ .rows = 300, .n = 512, .k = 256 },  .{ .rows = 1300, .n = 256, .k = 256 },
++    .{ .rows = 64, .n = 256, .k = 6656 }, .{ .rows = 33, .n = 256, .k = 19968 }, .{ .rows = 8192, .n = 256, .k = 256 },
++};
++
++fn served(reg: Reg, profile: Profile) []const c.Shape {
++    const all: []const c.Shape = if (reg.bytes) &bytes_served else if (reg.pair) &pair_served else &plain_served;
++    return if (profile == .smoke or reg.control != null) all[0..2] else all;
++}
++
++fn spec(reg: Reg, profile: Profile) c.Spec {
++    const k_tile: c.Tile = switch (reg.layout) {
++        .records => .{ .size = 512, .step = 256, .min = 256 },
++        .native => if (reg.arm == .fp8) .{ .size = 128, .step = 64, .min = 64 } else .{ .size = 64, .step = 32, .min = 32 },
++    };
++    const n_unit: usize = if (reg.bytes) 256 else 128;
++    return .{
++        .name = reg.name,
++        .accum = .f32,
++        .depth = depth,
++        // the global scale, and on the FP8 arm the row's scale
++        .ops = if (reg.arm == .fp8) 2 else 1,
++        .out = if (reg.f32_out) .f32 else .bf16,
++        .replaces = if (reg.bytes) "tf_mg_pre_gemm_bf16 (gate, up) then tf_silu_mul (bf16)" else null,
++        .served = served(reg, profile),
++        .tiles = .{ .{ .size = 256 }, .{ .size = n_unit, .step = n_unit, .min = n_unit }, k_tile },
++    };
++}
++
++/// One registration's buffers and host side on one stream.
++pub const Case = struct {
++    rig: Rig,
++    fns: *const mg.Kernels,
++    reg: Reg,
++    profile: Profile,
++    arena: std.heap.ArenaAllocator,
++    silu_mul: hip.Function,
++    planted: ?hip.Function = null,
++    host: ?ref.Host = null,
++    args: mg.Args = undefined,
++    x: u64 = 0,
++    q: u64 = 0,
++    sc: u64 = 0,
++
++    pub fn deinit(t: *Case) void {
++        t.arena.deinit();
++        t.rig.deinit();
++    }
++
++    const vt = g.hooks(Case);
++
++    pub fn kernel(t: *Case) g.Kernel {
++        return .{ .spec = spec(t.reg, t.profile), .ctx = t, .vt = &vt, .control = if (t.reg.control) |ct| ct.gate else null };
++    }
++
++    fn mode(t: *const Case) mg.Mode {
++        return .{ .pair = t.reg.pair, .fp8 = t.reg.arm == .fp8 };
++    }
++
++    pub fn prepare(t: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        const step: usize = if (t.reg.layout == .records) 256 else if (t.reg.arm == .fp8) 64 else 32;
++        const unit: usize = if (t.reg.bytes) 256 else 128;
++        if (shape.rows == 0 or shape.n == 0 or shape.n % unit != 0 or shape.k == 0 or shape.k % step != 0) return false;
++        t.rig.reset();
++        _ = t.arena.reset(.retain_capacity);
++        const a = t.arena.allocator();
++        t.host = try ref.build(a, shape, t.reg.arm, t.reg.pair, fill, seed);
++        const h = &t.host.?;
++        const rows, const k = .{ shape.rows, shape.k };
++        t.x = try t.rig.input(std.mem.sliceAsBytes(h.x));
++        var args: mg.Args = .{ .x = t.x, .seg = undefined, .ldx = @intCast(k), .m = @intCast(rows), .n = @intCast(shape.n), .k = @intCast(k), .nseg = @intCast(h.w.len), .y_f32 = @intFromBool(t.reg.f32_out), .rec = @intFromBool(t.reg.layout == .records) };
++        @memset(&args.seg, .{ .w = 0, .y = 0, .s2 = 0, .ldy = 0, .n0 = 0, .n = 0 });
++        var n0: usize = 0;
++        for (h.w, args.seg[0..h.w.len]) |w, *sg| {
++            const codes = if (t.reg.layout == .records) try ref.records(a, w, k) else w.codes;
++            sg.* = .{ .w = try t.rig.input(codes), .s2 = w.s2, .y = 0, .ldy = @intCast(w.n), .n0 = if (t.reg.pair) 0 else @intCast(n0), .n = @intCast(w.n) };
++            if (t.reg.layout == .native) sg.s = try t.rig.input(w.scales);
++            if (t.reg.arm == .fp8) sg.c = try t.rig.input(std.mem.sliceAsBytes(w.fold));
++            n0 += w.n;
++        }
++        const elem: usize = if (t.reg.f32_out) 4 else 2;
++        if (t.reg.pair) {
++            args.seg[0].y = try t.rig.output(rows * h.w[0].n * 2);
++        } else for (h.w, args.seg[0..h.w.len]) |w, *sg| {
++            sg.y = try t.rig.output(rows * w.n * elem);
++        }
++        if (t.reg.arm == .fp8) {
++            t.q = try t.rig.scratch(rows * k);
++            t.sc = try t.rig.scratch(rows * 4);
++            args.x = t.q;
++            args.xsc = t.sc;
++        }
++        t.args = args;
++        return true;
++    }
++
++    pub fn run(t: *Case) !void {
++        const h = t.rig.s.handle;
++        const fns = t.fns;
++        const a = t.args;
++        if (t.reg.arm == .fp8) try fns.quantRows(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
++        const served_f = if (t.reg.pair)
++            (if (t.reg.arm == .fp8) fns.swiglu_fp8 else fns.swiglu_bf16)
++        else
++            (if (t.reg.arm == .fp8) fns.gemm_fp8 else fns.gemm_bf16);
++        try fns.with(t.rig.r, t.planted orelse served_f, a, t.mode(), h);
++        try t.rig.s.synchronize();
++    }
++
++    pub fn count(t: *Case) usize {
++        return t.host.?.count();
++    }
++
++    pub fn reference(t: *Case, want: []f64, mag: []f64) !void {
++        try ref.outputs(&t.host.?, t.arena.allocator(), want, mag, null);
++    }
++
++    pub fn simulate(t: *Case, acc: c.Accum, order: g.Order, out: []f64) !void {
++        _ = order; // each output sums one chain in k order
++        try ref.outputs(&t.host.?, t.arena.allocator(), out, null, acc);
++    }
++
++    /// SwiGLU's allowance from its rounding points (contract_mg_prefill_ref.pairAllow); the plain products' the spec's.
++    pub fn bounds(t: *Case, want: []const f64, mag: []const f64, allow: []f64) !void {
++        const h = &t.host.?;
++        const sp = spec(t.reg, t.profile);
++        for (allow, want, mag, 0..) |*l, w, m, o| l.* = if (h.pair) ref.pairAllow(h, o, w) else if (h.fill == .stress) c.boundExact(sp, w) else c.bound(sp, h.shape, w, m);
++    }
++
++    /// gemm_bf16 on gate and up, then tf_silu_mul; a control's once the served kernel gives those bytes too.
++    pub fn replaced(t: *Case) ![]const u8 {
++        const h = t.rig.s.handle;
++        const f = t.host.?.w[0].n;
++        const rows: usize = @intCast(t.args.m);
++        var a = t.args;
++        a.seg[1].n0 = @intCast(f);
++        a.seg[0].y = try t.rig.scratch(rows * f * 2);
++        a.seg[1].y = try t.rig.scratch(rows * f * 2);
++        try t.fns.gemm(t.rig.r, a, h);
++        const out = try t.rig.scratch(rows * f * 2);
++        var args: hip.launch.Args = .{};
++        try args.add(a.seg[0].y);
++        try args.add(a.seg[1].y);
++        try args.add(out);
++        try args.add(@as(c_int, 2));
++        try args.add(@as(c_longlong, @intCast(rows * f)));
++        const blocks: u32 = @intCast((rows * f + 255) / 256);
++        try hip.launch.launch(t.silu_mul, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, t.rig.s, &args);
++        const want = try t.arena.allocator().dupe(u8, try t.rig.bytes(out, rows * f * 2));
++        if (t.planted == null) return want;
++        var plain = t.args;
++        plain.seg[0].y = try t.rig.scratch(want.len);
++        try t.fns.swiglu(t.rig.r, plain, h);
++        if (!std.mem.eql(u8, want, try t.rig.bytes(plain.seg[0].y, want.len))) return error.ServedDiffersFromBaseline;
++        return want;
++    }
++};
+diff --git a/zig/tests/hip/contract_mg_prefill_ref.zig b/zig/tests/hip/contract_mg_prefill_ref.zig
+new file mode 100644
+index 0000000000..c68a240892
+--- /dev/null
++++ b/zig/tests/hip/contract_mg_prefill_ref.zig
+@@ -0,0 +1,332 @@
++//! Host side of the Muse Glimmer NVFP4 prompt GEMMs' contract: inputs, records, the float64 formula and bounds.
++const std = @import("std");
++const core = @import("core");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const quant = core.quant;
++
++pub const Arm = enum { exact, fp8 };
++
++/// One projection: codes (n, k/2), e4m3 group scales (n, k/16), its global scale and the FP8 arm's column folds.
++pub const Weight = struct { n: usize, codes: []u8, scales: []u8, s2: f32, fold: []f32, value: []f64 };
++
++/// A prepared call's host side; `x` bf16 (rows, k).
++pub const Host = struct {
++    arm: Arm,
++    pair: bool,
++    fill: g.Fill,
++    shape: c.Shape,
++    x: []u16,
++    /// The activations as the products read them: bf16 values, or e4m3 values with each row's scale.
++    xv: []f64,
++    sc: []f64,
++    w: []Weight,
++    /// SwiGLU: each output's scaled gate and up products and their sums' magnitudes, for `bounds`.
++    gate: []f64 = &.{},
++    up: []f64 = &.{},
++    gate_mag: []f64 = &.{},
++    up_mag: []f64 = &.{},
++
++    /// Outputs of the call: rows by the launch's columns, or by its features for SwiGLU.
++    pub fn count(h: *const Host) usize {
++        return h.shape.rows * if (h.pair) h.shape.n / 2 else h.shape.n;
++    }
++};
++
++/// A launch's projection widths: SwiGLU's gate and up, else 1 to 4 tiles of 128 (q|k|v|gate's 16:1:1:16 shape).
++pub fn plan(n: usize, pair: bool, out: *[4]usize) []const usize {
++    if (pair) {
++        out[0], out[1] = .{ n / 2, n / 2 };
++        return out[0..2];
++    }
++    if (n >= 1280 and n % 256 == 0) {
++        out.* = .{ (n - 256) / 2, 128, 128, (n - 256) / 2 };
++        return out[0..4];
++    }
++    if (n >= 384 and n % 256 != 0) {
++        out[0], out[1], out[2] = .{ 128, 128, n - 256 };
++        return out[0..3];
++    }
++    if (n >= 256) {
++        out[0], out[1] = .{ n / 2, n / 2 };
++        return out[0..2];
++    }
++    out[0] = n;
++    return out[0..1];
++}
++
++const random_s2 = [4]f32{ 0.3, 0.7, 1.1, 0.05 };
++
++/// e4m3 rounding as the GPU converts (nearest, ties to even), NaN kept; values stay within 448 by construction.
++fn toE4m3(v: f64) f64 {
++    return if (std.math.isNan(v)) v else quant.fp8.toE4m3(v);
++}
++
++/// The FP8 arm's power-of-two fold of a column: its largest |e2m1 x e4m3| lands at most 448.
++fn foldOf(codes: []const u8, scales: []const u8) f32 {
++    var most: f64 = 0;
++    for (codes, 0..) |b, i| for ([2]u8{ b & 0xf, b >> 4 }) |code| {
++        most = @max(most, @abs(quant.nvfp4.e2m1(code) * quant.fp8.e4m3(scales[i / 8])));
++    };
++    if (most == 0) return 1;
++    return @floatCast(std.math.pow(f64, 2, @ceil(std.math.log2(most / 448))));
++}
++
++/// Inputs for a gate's fill; stress: integer terms below 2^24, k's second half the first negated in reverse.
++pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g.Fill, seed: u64) !Host {
++    var prng = std.Random.DefaultPrng.init(seed);
++    const rng = prng.random();
++    const rows, const n, const k = .{ shape.rows, shape.n, shape.k };
++    var widths: [4]usize = undefined;
++    const segs = plan(n, pair, &widths);
++    var h: Host = .{ .arm = arm, .pair = pair, .fill = fill, .shape = shape, .x = try a.alloc(u16, rows * k), .xv = try a.alloc(f64, rows * k), .sc = try a.alloc(f64, rows), .w = try a.alloc(Weight, segs.len) };
++    const stress = fill == .stress;
++    for (0..rows) |r| for (0..k) |j| {
++        const v: f32 = if (!stress) rng.float(f32) * 2 - 1 else if (arm == .exact)
++            @floatFromInt(1 + rng.uintLessThan(u8, 15))
++        else
++            @floatFromInt(1 + rng.uintLessThan(u8, 3));
++        h.x[r * k + j] = c.toBf16(v);
++    };
++    if (stress) for (0..rows) |r| {
++        const row = h.x[r * k ..][0..k];
++        if (arm == .fp8) row[0] = c.toBf16(7); // the row's maximum: its scale is 7 / 448 = 2^-6
++        for (row[k / 2 ..], 0..) |*v, i| v.* = row[k / 2 - 1 - i];
++        row[k / 2] = c.toBf16(c.fromBf16(row[k / 2]) + 1);
++    };
++    if (fill == .nonfinite) {
++        h.x[1 * k + 3] = c.toBf16(std.math.nan(f32));
++        h.x[3 * k + 5] = c.toBf16(std.math.inf(f32));
++        h.x[4 * k + k / 2] = c.toBf16(std.math.inf(f32));
++        h.x[4 * k + k / 2 + 1] = c.toBf16(-std.math.inf(f32));
++    }
++    for (h.w, segs, 0..) |*w, cols, si| {
++        w.* = .{ .n = cols, .codes = try a.alloc(u8, cols * k / 2), .scales = try a.alloc(u8, cols * k / 16), .s2 = random_s2[si], .fold = try a.alloc(f32, cols), .value = try a.alloc(f64, cols * k) };
++        for (w.codes, 0..) |*b, i| {
++            const lo: u8 = @intCast(1 + rng.uintLessThan(u8, if (arm == .exact) 7 else 3));
++            const hi: u8 = @intCast(1 + rng.uintLessThan(u8, if (arm == .exact) 7 else 3));
++            b.* = if (stress) lo | hi << 4 else rng.int(u8);
++            // the reversed second half: element k/2 + i is element k/2 - 1 - i, so each byte's nibbles swap
++            const at = i % (k / 2);
++            if (stress and at >= k / 4) b.* = std.math.rotl(u8, w.codes[i - at + k / 2 - 1 - at], 4) | 0x88;
++        }
++        // SwiGLU's gate falls first: a stalled bf16 sum then overshoots positive, where silu does not hide it
++        if (stress and pair and si == 0) for (w.codes) |*b| {
++            b.* ^= 0x88;
++        };
++        for (w.scales) |*b| b.* = if (!stress) rng.uintLessThan(u8, 0x7f) else if (arm == .exact) 0x58 else 0x38;
++        if (stress) w.s2 = if (pair) 0x1p-14 else 0.5;
++        for (w.fold, 0..) |*f, col| f.* = if (arm == .exact or stress) 1 else foldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]);
++        for (0..cols) |col| for (0..k) |j| {
++            const byte = w.codes[col * k / 2 + j / 2];
++            const code = quant.nvfp4.e2m1(if (j % 2 == 0) byte & 0xf else byte >> 4);
++            const scale: f32 = @floatCast(quant.fp8.e4m3(w.scales[col * k / 16 + j / 16]));
++            w.value[col * k + j] = switch (arm) {
++                .exact => code * scale,
++                .fp8 => toE4m3(code * @as(f64, scale * (1 / w.fold[col]))),
++            };
++        };
++    }
++    for (0..rows) |r| {
++        const row = h.x[r * k ..][0..k];
++        if (arm == .exact) {
++            for (row, h.xv[r * k ..][0..k]) |b, *v| v.* = c.fromBf16(b);
++            h.sc[r] = 1;
++            continue;
++        }
++        var most: f32 = 0;
++        for (row) |b| {
++            const v: f32 = @abs(@as(f32, @floatCast(c.fromBf16(b))));
++            if (v > most) most = v; // fmaxf: a NaN drops out of the maximum
++        }
++        const s: f32 = if (most > 0) most / 448 else 1;
++        const inv: f32 = 1 / s;
++        for (row, h.xv[r * k ..][0..k]) |b, *v| v.* = toE4m3(@as(f32, @floatCast(c.fromBf16(b))) * inv);
++        h.sc[r] = s;
++    }
++    return h;
++}
++
++/// Decode-lane records: (t, b) at (t * k/256 + b) * 2304, four 512-byte code pieces then 256 bytes of scales.
++pub fn records(a: std.mem.Allocator, w: Weight, k: usize) ![]u8 {
++    const out = try a.alloc(u8, w.n / 16 * k / 256 * 2304);
++    for (0..w.n / 16) |t| for (0..k / 256) |b| {
++        const rec = out[(t * (k / 256) + b) * 2304 ..][0..2304];
++        for (0..32) |l| {
++            const col = 16 * t + l % 16;
++            for (0..4) |q| {
++                const k0 = 256 * b + 128 * (l / 16) + 32 * q;
++                @memcpy(rec[512 * q + 16 * l ..][0..16], w.codes[col * k / 2 + k0 / 2 ..][0..16]);
++            }
++            const g0 = 16 * b + 8 * (l / 16);
++            @memcpy(rec[2048 + 8 * l ..][0..8], w.scales[col * k / 16 + g0 ..][0..8]);
++        }
++    };
++    return out;
++}
++
++/// x . W^T of one projection's column `col` for row `r`, in float64, and its terms' magnitude.
++fn dot(h: *const Host, w: Weight, r: usize, col: usize) [2]f64 {
++    const k = h.shape.k;
++    var acc: f64 = 0;
++    var abs: f64 = 0;
++    for (h.xv[r * k ..][0..k], w.value[col * k ..][0..k]) |x, v| {
++        acc += x * v;
++        abs += @abs(x * v);
++    }
++    return .{ acc, abs };
++}
++
++/// The same sums in an accumulator (gate 4): the kernel's k-long chain in k order.
++fn chain(h: *const Host, w: Weight, r: usize, col: usize, acc: c.Accum) f64 {
++    const k = h.shape.k;
++    var exact: f64 = 0;
++    var s: f32 = 0;
++    for (h.xv[r * k ..][0..k], w.value[col * k ..][0..k]) |x, v| switch (acc) {
++        .f32 => exact += x * v,
++        .bf16 => s = @floatCast(core.bf16_round.bf16(@as(f64, s) + x * v)),
++        .f16 => s = @floatCast(@as(f16, @floatCast(@as(f64, s) + x * v))),
++        .none => unreachable,
++    };
++    return if (acc == .f32) exact else s;
++}
++
++/// What multiplies a sum before the store: the global scale, and on the FP8 arm the fold and the row's scale.
++fn factor(h: *const Host, w: Weight, r: usize, col: usize) f64 {
++    return @as(f64, w.s2) * w.fold[col] * h.sc[r];
++}
++
++/// silu(g) as the kernel and tf_silu_mul write it, g / (1 + e^-g).
++pub fn silu(v: f64) f64 {
++    return v / (1 + @exp(-v));
++}
++
++/// Float64 outputs: each projection's scaled sums, or SwiGLU of the gate and up sums; with `acc`, gate 4's replay.
++pub fn outputs(h: *Host, a: std.mem.Allocator, want: []f64, mag: ?[]f64, acc: ?c.Accum) !void {
++    const rows = h.shape.rows;
++    if (h.pair) {
++        const f = h.w[0].n;
++        if (h.gate.len != rows * f) {
++            h.gate = try a.alloc(f64, rows * f);
++            h.up = try a.alloc(f64, rows * f);
++            h.gate_mag = try a.alloc(f64, rows * f);
++            h.up_mag = try a.alloc(f64, rows * f);
++        }
++        for (0..rows) |r| for (0..f) |col| {
++            const o = r * f + col;
++            const fg = factor(h, h.w[0], r, col);
++            const fu = factor(h, h.w[1], r, col);
++            const gs = if (acc) |x| [2]f64{ chain(h, h.w[0], r, col, x), 0 } else dot(h, h.w[0], r, col);
++            const us = if (acc) |x| [2]f64{ chain(h, h.w[1], r, col, x), 0 } else dot(h, h.w[1], r, col);
++            const gv = gs[0] * fg;
++            const uv = us[0] * fu;
++            want[o] = silu(gv) * uv;
++            const m = mag orelse continue;
++            h.gate[o], h.up[o] = .{ gv, uv };
++            h.gate_mag[o], h.up_mag[o] = .{ gs[1] * @abs(fg), us[1] * @abs(fu) };
++            const sig = 1 / (1 + @exp(-gv));
++            m[o] = @abs(sig * (1 + gv * (1 - sig)) * uv) * h.gate_mag[o] + @abs(silu(gv)) * h.up_mag[o];
++        };
++        return;
++    }
++    var at: usize = 0;
++    for (h.w) |w| {
++        for (0..rows) |r| for (0..w.n) |col| {
++            const o = at + r * w.n + col;
++            const fc = factor(h, w, r, col);
++            if (acc) |x| {
++                want[o] = chain(h, w, r, col, x) * fc;
++                continue;
++            }
++            const s = dot(h, w, r, col);
++            want[o] = s[0] * fc;
++            if (mag) |m| m[o] = s[1] * @abs(fc);
++        };
++        at += rows * w.n;
++    }
++}
++
++/// [lo, hi] widened by a relative error `rel` and an absolute floor.
++fn widen(x: [2]f64, rel: f64, floor: f64) [2]f64 {
++    return .{ x[0] - rel * @abs(x[0]) - floor, x[1] + rel * @abs(x[1]) + floor };
++}
++
++/// silu over [lo, hi]: falling to its minimum at -1.2784645..., rising after, so the ends hold its maximum.
++fn siluRange(x: [2]f64) [2]f64 {
++    const turn = -1.2784645427610738;
++    const ends = [2]f64{ silu(x[0]), silu(x[1]) };
++    const low = if (x[0] <= turn and turn <= x[1]) silu(turn) else @min(ends[0], ends[1]);
++    return .{ low, @max(ends[0], ends[1]) };
++}
++
++/// SwiGLU's allowance from its rounding points: fp32 sums and scales, bf16 g and u, silu, bf16 silu, product, out.
++pub fn pairAllow(h: *const Host, o: usize, want: f64) f64 {
++    const half = 0x1p-8;
++    const ulp = 0x1p-24;
++    const tiny = 0x1p-126;
++    const sums = if (h.fill == .stress) 0 else c.gamma(@floatFromInt(h.shape.k + 2), ulp);
++    const scale_ops: f64 = if (h.arm == .fp8) 3 else 2;
++    var gi = widen(.{ h.gate[o], h.gate[o] }, scale_ops * ulp, sums * h.gate_mag[o]);
++    var ui = widen(.{ h.up[o], h.up[o] }, scale_ops * ulp, sums * h.up_mag[o]);
++    gi = widen(gi, half, tiny);
++    ui = widen(ui, half, tiny);
++    // fp32 silu is -0 once e^-g overflows (g < -88.7), where |silu| < 2^-120
++    const s = widen(widen(siluRange(gi), 8 * ulp, 0x1p-118), half, tiny);
++    const ends = [4]f64{ s[0] * ui[0], s[0] * ui[1], s[1] * ui[0], s[1] * ui[1] };
++    var p = [2]f64{ @min(@min(ends[0], ends[1]), @min(ends[2], ends[3])), @max(@max(ends[0], ends[1]), @max(ends[2], ends[3])) };
++    p = widen(widen(p, ulp, tiny), half, 0x1p-133);
++    return @max(p[1] - want, want - p[0]);
++}
++
++test "records hold each lane's 16 code bytes and 8 scale bytes where the kernel reads them" {
++    const a = std.testing.allocator;
++    const k = 512;
++    var w: Weight = .{ .n = 32, .codes = try a.alloc(u8, 32 * k / 2), .scales = try a.alloc(u8, 32 * k / 16), .s2 = 1, .fold = &.{}, .value = &.{} };
++    defer a.free(w.codes);
++    defer a.free(w.scales);
++    for (w.codes, 0..) |*b, i| b.* = @truncate(i * 7 + i / 256);
++    for (w.scales, 0..) |*b, i| b.* = @truncate(i * 13);
++    const rec = try records(a, w, k);
++    defer a.free(rec);
++    try std.testing.expectEqual(@as(usize, 2 * 2 * 2304), rec.len);
++    // column 21, k 384..415: tile 1, block 1, lane 16 + 5, piece 0
++    const at = (1 * 2 + 1) * 2304 + 16 * 21;
++    try std.testing.expectEqualSlices(u8, w.codes[21 * k / 2 + 384 / 2 ..][0..16], rec[at..][0..16]);
++    // its scales: groups 16 + 8 on
++    try std.testing.expectEqualSlices(u8, w.scales[21 * k / 16 + 24 ..][0..8], rec[(1 * 2 + 1) * 2304 + 2048 + 8 * 21 ..][0..8]);
++}
++
++test "plan splits a launch into 128-column projections, q|k|v|gate where wide enough" {
++    var out: [4]usize = undefined;
++    try std.testing.expectEqualSlices(usize, &.{ 512, 128, 128, 512 }, plan(1280, false, &out));
++    try std.testing.expectEqualSlices(usize, &.{ 4224, 128, 128, 4224 }, plan(8704, false, &out));
++    try std.testing.expectEqualSlices(usize, &.{ 128, 128, 128 }, plan(384, false, &out));
++    try std.testing.expectEqualSlices(usize, &.{ 256, 256 }, plan(512, false, &out));
++    try std.testing.expectEqualSlices(usize, &.{128}, plan(128, false, &out));
++    try std.testing.expectEqualSlices(usize, &.{ 64, 64 }, plan(128, true, &out));
++}
++
++test "stress inputs keep every fp32 partial sum an integer below 2^24 and make bf16 sums miss" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    for ([_]Arm{ .exact, .fp8 }) |arm| {
++        var h = try build(a, .{ .rows = 2, .n = 128, .k = 19968 }, arm, false, .stress, 7);
++        const want = try a.alloc(f64, h.count());
++        const lossy = try a.alloc(f64, h.count());
++        try outputs(&h, a, want, null, .f32);
++        try outputs(&h, a, lossy, null, .bf16);
++        for (0..2) |r| for (0..128) |col| {
++            var s: f64 = 0;
++            for (0..19968) |j| {
++                s += h.xv[r * 19968 + j] * h.w[0].value[col * 19968 + j];
++                try std.testing.expect(@abs(s) < 0x1p24 and s == @round(s));
++            }
++        };
++        var worst: f64 = 0;
++        for (want, lossy) |x, y| worst = @max(worst, @abs(x - y));
++        try std.testing.expect(worst > 1);
++        for (want) |x| try std.testing.expect(x != 0);
++    }
++}

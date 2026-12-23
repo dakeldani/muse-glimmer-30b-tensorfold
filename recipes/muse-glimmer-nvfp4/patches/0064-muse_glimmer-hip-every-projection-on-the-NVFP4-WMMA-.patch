@@ -1,0 +1,534 @@
+From b13d4bdf20cae7c4c7f712ff66140a0eba0c712e Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:18:52 +0700
+Subject: [PATCH 064/146] muse_glimmer hip: every projection on the NVFP4 WMMA
+ records
+
+Projections are repacked once at load into the WMMA kernel's 2304 B records, one projection's stored
+copy alive at a time, and every forward runs them through nvfp4_wmma.go: q|k|v|gate in one launch,
+gate|up with the SwiGLU epilogue, o, down and the head. Rows never change a row's bits, so prompt,
+decode and verify rows agree by construction. The scalar product, the dequant and rocBLAS path and
+the SwiGLU kernel go; the embedding keeps its stored layout for the row gather. gfx12 only.
+---
+ zig/kernels/hip/muse_glimmer/text.hip         | 93 +------------------
+ zig/src/families/muse_glimmer/hip/engine.zig  | 51 ++++------
+ zig/src/families/muse_glimmer/hip/ops.zig     | 48 ++--------
+ zig/src/families/muse_glimmer/hip/weights.zig | 46 +++++++--
+ zig/src/hip/blas.zig                          | 18 ++--
+ zig/tests/hip/muse_glimmer_parity_test.zig    |  2 +-
+ 6 files changed, 74 insertions(+), 184 deletions(-)
+
+diff --git a/zig/kernels/hip/muse_glimmer/text.hip b/zig/kernels/hip/muse_glimmer/text.hip
+index c9b1f22a3f..745ac0693e 100644
+--- a/zig/kernels/hip/muse_glimmer/text.hip
++++ b/zig/kernels/hip/muse_glimmer/text.hip
+@@ -1,4 +1,4 @@
+-// Muse Glimmer 1.5's text decoder on HIP: ModelOpt NVFP4 products, sandwich norms, QK norms, ring/linear KV attention.
++// Muse Glimmer 1.5's text decoder on HIP: NVFP4 embedding gather, sandwich norms, QK norms, ring/linear KV attention.
+ 
+ #include <hip/hip_bfloat16.h>
+ #include <hip/hip_fp16.h>
+@@ -104,89 +104,6 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const
+     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
+ }
+ 
+-// W4A16 NVFP4 product of R rows: a wave a column, lanes over 16-code groups, scale on each group, folded by shuffle.
+-template <int R>
+-__device__ __forceinline__ void nvfp4_rows(const B* x, const uint8_t* codes, const uint8_t* scales, float global,
+-                                           B* out, int n, int k, int ldo) {
+-    const int lane = threadIdx.x & 31;
+-    const int col = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+-    if (col >= n) return;
+-    const int groups = k >> 4;
+-    const uint2* w = reinterpret_cast<const uint2*>(codes + static_cast<long long>(col) * (k >> 1));
+-    const uint8_t* s = scales + static_cast<long long>(col) * groups;
+-    float acc[R];
+-#pragma unroll
+-    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+-#pragma unroll 2
+-    for (int g = lane; g < groups; g += 32) {
+-        const uint2 cw = w[g];
+-        const float sc = e4m3(s[g]);
+-        float lv[16];
+-#pragma unroll
+-        for (int j = 0; j < 8; ++j) {
+-            lv[j] = e2m1(cw.x >> (4 * j));
+-            lv[8 + j] = e2m1(cw.y >> (4 * j));
+-        }
+-#pragma unroll
+-        for (int r = 0; r < R; ++r) {
+-            const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<long long>(r) * k + g * 16);
+-            const uint4 a = xp[0], b = xp[1];
+-            const uint32_t xw[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+-            float q = 0.f;
+-#pragma unroll
+-            for (int j = 0; j < 8; ++j) {
+-                q = fmaf(lv[2 * j], bf(xw[j] & 0xffffu), q);
+-                q = fmaf(lv[2 * j + 1], bf(xw[j] >> 16), q);
+-            }
+-            acc[r] = fmaf(q, sc, acc[r]);
+-        }
+-    }
+-#pragma unroll
+-    for (int r = 0; r < R; ++r) {
+-        float v = acc[r];
+-#pragma unroll
+-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+-        if (lane == 0) out[static_cast<long long>(r) * ldo + col] = B(v * global);
+-    }
+-}
+-
+-#define TF_MG_ROWS(R)                                                                                           \
+-    extern "C" __global__ void __launch_bounds__(kThreads)                                                      \
+-        tf_mg_nvfp4_rows##R(const B* x, const uint8_t* codes, const uint8_t* scales, float global, B* out, int n, \
+-                            int k, int ldo) {                                                                   \
+-        nvfp4_rows<R>(x, codes, scales, global, out, n, k, ldo);                                                \
+-    }
+-TF_MG_ROWS(1)
+-TF_MG_ROWS(2)
+-TF_MG_ROWS(3)
+-TF_MG_ROWS(4)
+-TF_MG_ROWS(5)
+-TF_MG_ROWS(6)
+-TF_MG_ROWS(7)
+-TF_MG_ROWS(8)
+-#undef TF_MG_ROWS
+-
+-// Each 16-code group as level x E4M3 scale in BF16 (exact: at most five significant bits); the global stays out.
+-extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nvfp4_dequant(const uint8_t* codes, const uint8_t* scales,
+-                                                                           B* out, long long groups) {
+-    const long long g = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+-    if (g >= groups) return;
+-    const uint2 cw = reinterpret_cast<const uint2*>(codes)[g];
+-    const float sc = e4m3(scales[g]);
+-    uint32_t words[8];
+-#pragma unroll
+-    for (int j = 0; j < 8; ++j) {
+-        const uint32_t src = j < 4 ? cw.x : cw.y;
+-        const int sh = (j & 3) * 8;
+-        const B lo(e2m1(src >> sh) * sc), hi(e2m1(src >> (sh + 4)) * sc);
+-        words[j] = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, lo)) |
+-                   (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, hi)) << 16);
+-    }
+-    uint4* o = reinterpret_cast<uint4*>(out + g * 16);
+-    o[0] = make_uint4(words[0], words[1], words[2], words[3]);
+-    o[1] = make_uint4(words[4], words[5], words[6], words[7]);
+-}
+-
+ // QK norms (q x qk_scale), RoPE where inv is set, K/V into slot base[row] + layer + (pos % cap); grid (rows, 34).
+ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk(const B* q, const B* k, const B* v, const int* pos,
+                                                                 const unsigned long long* base, long long layer,
+@@ -342,14 +259,6 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_combine_gate(const
+     out[i] = B(o / l * (1.f / (1.f + expf(-g))));
+ }
+ 
+-// SwiGLU: out = silu(gate) * up in fp32, rounded once.
+-extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_swiglu(const B* gate, const B* up, B* out, long long n) {
+-    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+-    if (i >= n) return;
+-    const float g = float(gate[i]);
+-    out[i] = B(g / (1.f + expf(-g)) * float(up[i]));
+-}
+-
+ // The head's tanh softcap in place: cap * tanh(x / cap).
+ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_softcap(B* x, long long n, float cap) {
+     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index d11fbc852c..14c7e6fced 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -11,8 +11,6 @@ const DeviceBuffer = hip.DeviceBuffer;
+ 
+ /// Rows a decode or verify forward takes at most (all streams' windows together).
+ pub const round_rows = 32;
+-/// Rows at or below which a projection runs the NVFP4 product kernel; above, dequantized BF16 through rocBLAS.
+-pub const product_rows = round_rows;
+ /// Device bytes kept free past the planned buffers.
+ const reserve: usize = 768 << 20;
+ /// Partial bytes the attention splits may take.
+@@ -82,11 +80,8 @@ const Scratch = struct {
+     att: u64,
+     k: u64,
+     v: u64,
+-    mg: u64,
+-    mu: u64,
+     act: u64,
+     part: u64,
+-    deq: u64,
+     logits: u64,
+     ids: u64,
+     pos: u64,
+@@ -117,10 +112,7 @@ const Scratch = struct {
+             Take.f(&at, r * c.kv_width * 2),
+             Take.f(&at, r * c.kv_width * 2),
+             Take.f(&at, r * c.intermediate * 2),
+-            Take.f(&at, r * c.intermediate * 2),
+-            Take.f(&at, r * c.intermediate * 2),
+             Take.f(&at, part_room),
+-            Take.f(&at, if (r > product_rows) c.intermediate * c.hidden * 2 else 256),
+             Take.f(&at, round_rows * c.vocab * 2),
+             Take.f(&at, r * 4),
+             Take.f(&at, r * 4),
+@@ -137,15 +129,12 @@ const Scratch = struct {
+             s.att = b + offs[6];
+             s.k = b + offs[7];
+             s.v = b + offs[8];
+-            s.mg = b + offs[9];
+-            s.mu = b + offs[10];
+-            s.act = b + offs[11];
+-            s.part = b + offs[12];
+-            s.deq = b + offs[13];
+-            s.logits = b + offs[14];
+-            s.ids = b + offs[15];
+-            s.pos = b + offs[16];
+-            s.base = b + offs[17];
++            s.act = b + offs[9];
++            s.part = b + offs[10];
++            s.logits = b + offs[11];
++            s.ids = b + offs[12];
++            s.pos = b + offs[13];
++            s.base = b + offs[14];
+         }
+         return at;
+     }
+@@ -194,10 +183,11 @@ pub const Engine = struct {
+         errdefer e.blas.close();
+         e.ops = try ops.Ops.load(&e.driver, dev.index);
+         errdefer e.ops.unload();
+-        e.w = try wts.load(a, io, &e.driver, dir);
+-        errdefer e.w.deinit();
+         e.launcher = try hip.Launcher.load(&e.driver, dev.policy.choices(), hip.kernels.images);
+         errdefer e.launcher.unload();
++        if (!e.launcher.nvfp4_wmma.wmma12) return error.MuseGlimmerHipNeedsGfx12;
++        e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, e.stream);
++        errdefer e.w.deinit();
+         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
+         errdefer e.arena.deinit();
+         e.drawer = try serve.draw.Drawer.init(a, &e.driver, .bf16, c.vocab, round_rows);
+@@ -246,11 +236,9 @@ pub const Engine = struct {
+         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
+     }
+ 
+-    fn project(e: *Engine, x: u64, p: ops.Proj, out: u64, rows: usize, ldo: usize) !void {
+-        if (rows <= product_rows) return e.ops.product(e.stream, x, p, out, rows, ldo);
+-        if (ldo != p.n) return error.Invalid;
+-        try e.ops.dequant(e.stream, p, e.scratch.deq);
+-        try e.blas.projectScaled(x, e.scratch.deq, out, rows, p.n, p.k, p.global);
++    /// out = x (rows, k) times each projection's records, one launch for up to four parts; rows never change bits.
++    fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
++        try e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
+     }
+ 
+     fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize) !void {
+@@ -313,28 +301,23 @@ pub const Engine = struct {
+         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ops.head_dim)));
+         for (e.w.layers, 0..) |l, li| {
+             const lay = e.layout.layers[li];
+-            try e.project(d.x, l.q, d.q, rows, c.q_width);
+-            try e.project(d.x, l.gate, d.g, rows, c.q_width);
+-            try e.project(d.x, l.k, d.k, rows, c.kv_width);
+-            try e.project(d.x, l.v, d.v, rows, c.kv_width);
++            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16);
+             try e.ops.qk(s, d.q, d.k, d.v, d.pos, d.base, lay, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, rows);
+             const span = if (lay.window > 0) @min(longest, lay.window) else longest;
+             const sp = ops.splitPlan(span, rows, part_room);
+             try e.ops.attend(s, d.qn, d.pos, d.base, lay, sp.splits, sp.keys, scale, d.part, rows);
+             try e.ops.combineGate(s, d.part, sp.splits, d.g, d.att, rows);
+-            try e.project(d.att, l.o, d.o, rows, hidden);
++            try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16);
+             try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
+-            try e.project(d.x, l.mlp_gate, d.mg, rows, c.intermediate);
+-            try e.project(d.x, l.mlp_up, d.mu, rows, c.intermediate);
+-            try e.ops.swiglu(s, d.mg, d.mu, d.act, rows * c.intermediate);
+-            try e.project(d.act, l.mlp_down, d.o, rows, hidden);
++            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu);
++            try e.project(d.act, &.{l.mlp_down.part(d.o)}, c.intermediate, rows, .bf16);
+             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
+             try e.ops.postAddRms(s, d.o, d.h, l.post_ffn_norm, cfg.post_norm_eps, next, cfg.rms_norm_eps, d.x, rows, hidden);
+             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
+         }
+         if (heads == 0) return null;
+         const hx = d.x + (rows - heads) * hidden * 2;
+-        try e.ops.product(s, hx, e.w.head, d.logits, heads, c.vocab);
++        try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16);
+         try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
+         return d.logits;
+     }
+diff --git a/zig/src/families/muse_glimmer/hip/ops.zig b/zig/src/families/muse_glimmer/hip/ops.zig
+index 5bdb6c0484..fad84de535 100644
+--- a/zig/src/families/muse_glimmer/hip/ops.zig
++++ b/zig/src/families/muse_glimmer/hip/ops.zig
+@@ -14,22 +14,22 @@ pub const kv_heads: usize = 2;
+ pub const slot_bytes: usize = 2 * kv_heads * head_dim * 2;
+ /// A split's partial: o[128], m, l (f32).
+ pub const part_floats: usize = head_dim + 2;
+-/// Rows a product kernel takes in one launch.
+-pub const most_rows: usize = 8;
+-
+-/// One NVFP4 projection on the device: codes (n, k / 2), E4M3 scales (n, k / 16), the global scale.
++/// One NVFP4 projection on the device as the WMMA kernels' load-time records (nvfp4_wmma.packBytes), its global scale.
+ pub const Proj = struct {
+-    codes: u64,
+-    scales: u64,
++    pack: u64,
+     global: f32,
+     n: usize,
+     k: usize,
+ 
+-    pub fn groups(p: Proj) usize {
+-        return p.n * (p.k / 16);
++    /// This projection writing its (rows, n) output at `out`.
++    pub fn part(p: Proj, out: u64) hip.nvfp4_wmma.Part {
++        return .{ .pack = p.pack, .out = out, .global = p.global, .n = p.n, .ldo = p.n };
+     }
+ };
+ 
++/// The embedding as stored, for the row gather: codes (vocab, k / 2), E4M3 scales (vocab, k / 16), the global scale.
++pub const Table = struct { codes: u64, scales: u64, global: f32, k: usize };
++
+ /// One attention layer's cache: `cap` positions a stream (a ring when `window` > 0) at `layer` bytes into its buffer.
+ pub const Layer = struct { offset: usize, cap: usize, window: usize };
+ 
+@@ -38,12 +38,9 @@ pub const Ops = struct {
+     embed_norm: Function,
+     rms_fn: Function,
+     post_add: Function,
+-    rows: [most_rows]Function,
+-    dequant_fn: Function,
+     qk_fn: Function,
+     attend_fn: Function,
+     combine: Function,
+-    swiglu_fn: Function,
+     softcap_fn: Function,
+ 
+     pub fn load(r: *hip.Runtime, device: c_int) !Ops {
+@@ -52,19 +49,14 @@ pub const Ops = struct {
+         const arch = full[0 .. std.mem.indexOfScalar(u8, full, ':') orelse full.len];
+         var module = try hip.Module.loadForArchitecture(r, &.{.{ .arch = kernels.arch, .bytes = kernels.bytes[0..] }}, arch);
+         errdefer module.unload();
+-        var rows: [most_rows]Function = undefined;
+-        inline for (0..most_rows) |i| rows[i] = try module.function(std.fmt.comptimePrint("tf_mg_nvfp4_rows{d}", .{i + 1}));
+         return .{
+             .module = module,
+             .embed_norm = try module.function("tf_mg_embed_norm"),
+             .rms_fn = try module.function("tf_mg_rms"),
+             .post_add = try module.function("tf_mg_post_add_rms"),
+-            .rows = rows,
+-            .dequant_fn = try module.function("tf_mg_nvfp4_dequant"),
+             .qk_fn = try module.function("tf_mg_qk"),
+             .attend_fn = try module.function("tf_mg_attend"),
+             .combine = try module.function("tf_mg_combine_gate"),
+-            .swiglu_fn = try module.function("tf_mg_swiglu"),
+             .softcap_fn = try module.function("tf_mg_softcap"),
+         };
+     }
+@@ -87,7 +79,7 @@ pub const Ops = struct {
+     }
+ 
+     /// h = rmsnorm(embed(ids)) without a weight; the embedding is NVFP4 like the projections.
+-    pub fn embedNorm(o: *const Ops, s: Stream, ids: u64, table: Proj, h: u64, rows: usize, eps: f32) !void {
++    pub fn embedNorm(o: *const Ops, s: Stream, ids: u64, table: Table, h: u64, rows: usize, eps: f32) !void {
+         try go(o.embed_norm, s, .{ .x = @intCast(rows) }, threads, .{ ids, table.codes, table.scales, table.global, h, @as(c_int, @intCast(table.k)), eps });
+     }
+ 
+@@ -101,24 +93,6 @@ pub const Ops = struct {
+         try go(o.post_add, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, x, @as(c_int, @intCast(n)) });
+     }
+ 
+-    /// out (rows, ldo) bf16 = x (rows, k) times the NVFP4 weight, `most_rows` rows a launch.
+-    pub fn product(o: *const Ops, s: Stream, x: u64, w: Proj, out: u64, rows: usize, ldo: usize) !void {
+-        if (w.k % 16 != 0 or rows == 0) return error.Invalid;
+-        const blocks: u32 = @intCast((w.n + 7) / 8);
+-        var at: usize = 0;
+-        while (at < rows) {
+-            const n = @min(most_rows, rows - at);
+-            try go(o.rows[n - 1], s, .{ .x = blocks }, threads, .{ x + at * w.k * 2, w.codes, w.scales, w.global, out + at * ldo * 2, @as(c_int, @intCast(w.n)), @as(c_int, @intCast(w.k)), @as(c_int, @intCast(ldo)) });
+-            at += n;
+-        }
+-    }
+-
+-    /// The weight as BF16 level x scale (n, k) into `out`; the global scale is the product's alpha.
+-    pub fn dequant(o: *const Ops, s: Stream, w: Proj, out: u64) !void {
+-        const g = w.groups();
+-        try go(o.dequant_fn, s, .{ .x = try count(g) }, threads, .{ w.codes, w.scales, out, @as(i64, @intCast(g)) });
+-    }
+-
+     /// Per-head QK norms, RoPE where `inv` is set, the K/V slot writes and the normed q into `q_out`.
+     pub fn qk(o: *const Ops, s: Stream, q: u64, k: u64, v: u64, pos: u64, base: u64, l: Layer, inv: u64, qk_scale: f32, eps: f32, q_out: u64, rows: usize) !void {
+         try go(o.qk_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{ q, k, v, pos, base, @as(i64, @intCast(l.offset)), @as(c_int, @intCast(l.cap)), inv, qk_scale, eps, q_out });
+@@ -134,10 +108,6 @@ pub const Ops = struct {
+         try go(o.combine, s, .{ .x = @intCast(rows), .y = q_heads }, head_dim, .{ part, @as(c_int, @intCast(splits)), gate, out });
+     }
+ 
+-    pub fn swiglu(o: *const Ops, s: Stream, gate: u64, up: u64, out: u64, n: usize) !void {
+-        try go(o.swiglu_fn, s, .{ .x = try count(n) }, threads, .{ gate, up, out, @as(i64, @intCast(n)) });
+-    }
+-
+     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {
+         try go(o.softcap_fn, s, .{ .x = try count(n) }, threads, .{ x, @as(i64, @intCast(n)), cap });
+     }
+diff --git a/zig/src/families/muse_glimmer/hip/weights.zig b/zig/src/families/muse_glimmer/hip/weights.zig
+index 347ede9bcd..4d40b24817 100644
+--- a/zig/src/families/muse_glimmer/hip/weights.zig
++++ b/zig/src/families/muse_glimmer/hip/weights.zig
+@@ -1,4 +1,4 @@
+-//! Muse Glimmer 1.5's ModelOpt NVFP4 text checkpoint on one HIP device: codes and E4M3 scales as stored, f32 norms.
++//! Muse Glimmer 1.5's ModelOpt NVFP4 text checkpoint on one HIP device: projections as WMMA records, f32 norms.
+ const std = @import("std");
+ const hip = @import("hip");
+ const core = @import("core");
+@@ -6,6 +6,7 @@ const c = @import("muse_glimmer_config");
+ const ops = @import("ops.zig");
+ 
+ const Proj = ops.Proj;
++const wmma = hip.nvfp4_wmma;
+ const bfr = core.bf16_round;
+ 
+ pub const Layer = struct {
+@@ -29,7 +30,8 @@ pub const Weights = struct {
+     config: c.Config,
+     buffers: std.ArrayList(hip.DeviceBuffer) = .empty,
+     bytes: usize = 0,
+-    embed: Proj = undefined,
++    /// The embedding stays as stored: the gather reads one row's codes and scales.
++    embed: ops.Table = undefined,
+     head: Proj = undefined,
+     /// f32 [hidden] = norm.weight * output_multiplier: the final RMSNorm with the head's multiplier folded in.
+     final_norm: u64 = 0,
+@@ -51,6 +53,12 @@ pub const Weights = struct {
+         w.bytes += bytes.len;
+         return b.base();
+     }
++
++    fn keep(w: *Weights, b: hip.DeviceBuffer) !u64 {
++        try w.buffers.append(w.gpa, b);
++        w.bytes += b.len;
++        return b.base();
++    }
+ };
+ 
+ fn scalar(ck: *core.checkpoint.Checkpoint, name: []const u8) !f32 {
+@@ -74,14 +82,38 @@ const Loader = struct {
+     w: *Weights,
+     r: *const hip.Runtime,
+     ck: *core.checkpoint.Checkpoint,
++    kernels: *const wmma.Kernels,
++    stream: hip.Stream,
+ 
+-    fn proj(x: Loader, name: []const u8, n: usize, k: usize) !Proj {
++    const Stored = struct { codes: []const u8, scales: []const u8, global: f32 };
++
++    fn stored(x: Loader, name: []const u8, n: usize, k: usize) !Stored {
+         var buf: [192]u8 = undefined;
+         const codes = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ n, k / 2 });
+         const scales = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{name}), .f8_e4m3, &.{ n, k / 16 });
+         const global = try scalar(x.ck, try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{name}));
+         if (!std.math.isFinite(global) or global <= 0) return error.UnexpectedMuseGlimmerTensor;
+-        return .{ .codes = try x.w.upload(x.r, codes.bytes), .scales = try x.w.upload(x.r, scales.bytes), .global = global, .n = n, .k = k };
++        return .{ .codes = codes.bytes, .scales = scales.bytes, .global = global };
++    }
++
++    /// The projection repacked into records on the device; the stored copy lives only while one projection packs.
++    fn proj(x: Loader, name: []const u8, n: usize, k: usize) !Proj {
++        if (!wmma.fits(n, k)) return error.UnexpectedMuseGlimmerShape;
++        const t = try x.stored(name, n, k);
++        var codes = try hip.DeviceBuffer.fromHost(x.r, t.codes);
++        defer codes.free();
++        var scales = try hip.DeviceBuffer.fromHost(x.r, t.scales);
++        defer scales.free();
++        var pack = try hip.DeviceBuffer.alloc(x.r, wmma.packBytes(n, k));
++        errdefer pack.free();
++        try x.kernels.pack(x.r, codes.base(), scales.base(), pack.base(), n, k, x.stream.handle);
++        try x.stream.synchronize();
++        return .{ .pack = try x.w.keep(pack), .global = t.global, .n = n, .k = k };
++    }
++
++    fn table(x: Loader, name: []const u8, n: usize, k: usize) !ops.Table {
++        const t = try x.stored(name, n, k);
++        return .{ .codes = try x.w.upload(x.r, t.codes), .scales = try x.w.upload(x.r, t.scales), .global = t.global, .k = k };
+     }
+ 
+     fn norm(x: Loader, name: []const u8, add_one: bool, mult: f32) !u64 {
+@@ -96,18 +128,18 @@ const Loader = struct {
+ };
+ 
+ /// The NVFP4 text decoder and head; a BF16 checkpoint is refused (this family serves the ModelOpt one on HIP).
+-pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8) !Weights {
++pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8, kernels: *const wmma.Kernels, stream: hip.Stream) !Weights {
+     const cfg = try c.Config.read(gpa, io, dir);
+     if (cfg.scheme != .nvfp4) return error.MuseGlimmerHipNeedsNvfp4;
+     var w: Weights = .{ .gpa = gpa, .config = cfg };
+     errdefer w.deinit();
+     var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
+     defer ck.close();
+-    const x: Loader = .{ .w = &w, .r = r, .ck = &ck };
++    const x: Loader = .{ .w = &w, .r = r, .ck = &ck, .kernels = kernels, .stream = stream };
+     const pre = if (cfg.text_prefix) "model.language_model." else "model.";
+     var b1: [192]u8 = undefined;
+     var b2: [192]u8 = undefined;
+-    w.embed = try x.proj(try std.fmt.bufPrint(&b1, "{s}embed_tokens", .{pre}), c.vocab, c.hidden);
++    w.embed = try x.table(try std.fmt.bufPrint(&b1, "{s}embed_tokens", .{pre}), c.vocab, c.hidden);
+     w.head = try x.proj("lm_head", c.vocab, c.hidden);
+     w.final_norm = try x.norm(try std.fmt.bufPrint(&b1, "{s}norm.weight", .{pre}), false, cfg.output_multiplier);
+     const inv = inverseFrequencies(cfg.rope_theta);
+diff --git a/zig/src/hip/blas.zig b/zig/src/hip/blas.zig
+index c53fb123d2..158704e09b 100644
+--- a/zig/src/hip/blas.zig
++++ b/zig/src/hip/blas.zig
+@@ -97,29 +97,24 @@ pub const Blas = struct {
+ 
+     /// BF16 x[M,K] times BF16 w[N,K] transposed, BF16 out[M,N]; FP32 scalar/accumulator, beta zero.
+     pub fn project(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
+-        return b.product(x, w, out, m, n, k, false, 1);
+-    }
+-
+-    /// `project` with the FP32 dot scaled by `alpha` before its one BF16 rounding (a quantized weight's global scale).
+-    pub fn projectScaled(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, alpha: f32) Error!void {
+-        return b.product(x, w, out, m, n, k, false, alpha);
++        return b.product(x, w, out, m, n, k, false);
+     }
+ 
+     /// Add existing BF16 out[M,N] to the FP32 dot before its one BF16 rounding; bias rows use this epilogue.
+     pub fn projectAdd(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
+-        return b.product(x, w, out, m, n, k, true, 1);
++        return b.product(x, w, out, m, n, k, true);
+     }
+ 
+     /// `project` with FP32 out[M,N] and no output rounding: an FP32 residual or epilogue reads the sums.
+     pub fn projectF32(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
+-        return b.productTyped(x, w, out, m, n, k, false, 1, f32_r);
++        return b.productTyped(x, w, out, m, n, k, false, f32_r);
+     }
+ 
+-    fn product(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool, alpha: f32) Error!void {
+-        return b.productTyped(x, w, out, m, n, k, addend, alpha, bf16_r);
++    fn product(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool) Error!void {
++        return b.productTyped(x, w, out, m, n, k, addend, bf16_r);
+     }
+ 
+-    fn productTyped(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool, alpha: f32, out_type: c_int) Error!void {
++    fn productTyped(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool, out_type: c_int) Error!void {
+         const shape = try Shape.of(m, n, k);
+         const out_size: usize = if (out_type == f32_r) 4 else 2;
+         if (x == 0 or w == 0 or out == 0 or x % 2 != 0 or w % 2 != 0 or out % out_size != 0) return error.Invalid;
+@@ -127,6 +122,7 @@ pub const Blas = struct {
+         const wb = try extent(w, n, k, 2);
+         const yb = try extent(out, m, n, out_size);
+         if (overlap(x, xb, out, yb) or overlap(w, wb, out, yb)) return error.Invalid;
++        const alpha: f32 = 1;
+         const beta: f32 = if (addend) 1 else 0;
+         try check(b.api.rocblas_gemm_ex(
+             b.handle,
+diff --git a/zig/tests/hip/muse_glimmer_parity_test.zig b/zig/tests/hip/muse_glimmer_parity_test.zig
+index d447b69591..074ccce713 100644
+--- a/zig/tests/hip/muse_glimmer_parity_test.zig
++++ b/zig/tests/hip/muse_glimmer_parity_test.zig
+@@ -125,7 +125,7 @@ test "muse_glimmer HIP parity: teacher-forced prompt logits match the PyTorch re
+     const seg = [_]family.engine.Segment{.{ .slot = 0, .tokens = ids, .p0 = 0, .splice = null }};
+     const logits = (try e.forward(&seg, true, heads)).?;
+     try compare(e, logits, heads, ref, ids.len - heads, &whole);
+-    whole.report("one chunk (dequant + rocBLAS when > 32 rows)");
++    whole.report("one chunk (every prompt row in one forward)");
+     try rounds.check();
+     try whole.check();
+ }

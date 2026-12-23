@@ -1,0 +1,181 @@
+# Muse-Glimmer-1.5-30B-NVFP4 (ModelOpt mixed NVFP4 / W4A16-NVFP4) on TensorFold.
+# Unified `default` recipe across 1x NVIDIA DGX Spark (gb10x1, CUDA sm_121)
+# and 1x AMD Radeon AI PRO R9700 (r9700x1, HIP gfx1201).
+
+[recipe]
+name = "muse-glimmer-nvfp4"
+model = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+model_type = "muse_glimmer"
+format = "modelopt-nvfp4"
+ships = ["default"]
+served_name = "muse-glimmer"
+port = 8080
+
+[kit]
+rev = "78c01df0ec660a4908b82c3f658a44ddd8cc770b"
+testkit = ">=0.1,<1"
+schema = 2
+
+# Unified release-v1 engine tree (146 linear patches over upstream main c7c270d165).
+# CUDA (sm_121 / DGX Spark): ModelOpt NVFP4 family, image tower, raw-prompt & NVMe disk cache,
+# DFlash-2 x16 drafter with CUDA graph precapture, two-term W4A4 FFN + attention (qgo) + lm_head,
+# 4,096-row prompt passes, FP8/INT8 WHT-128 8-bit global KV cache (fp8_wht default on sm_89+),
+# grammar-masked structured output, thinking-off recipient replies, and decode sharing.
+[engine.cuda]
+repo = "https://github.com/ashhart/TensorFold.git"
+rev = "c7c270d1652f30851310bdcef40ce1abda8afd3b"
+tree = "0eea3aedaccf9455678222b5c932bb77f5c40354"
+series = ["patches"]
+
+# vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
+# GPU is the -Dgpu target: sm_80, sm_86, sm_89, sm_110, sm_120, sm_121 or spark.
+[engine.cuda.build]
+vars = { NVCC = "/usr/local/cuda/bin/nvcc", GPU = "spark" }
+executables = ["NVCC"]
+steps = [["zig", "build", "-Dgpu={GPU}", "-Dnvcc={NVCC}", "-Doptimize=ReleaseFast"]]
+outputs = ["zig-out/native/bin/tensorfold-native"]
+
+# libtfgrammar for constrained decoding (structured output, required/named tool calls).
+# Set XGRAMMAR=DIR to reuse a checkout or XGRAMMAR=none to skip; otherwise cloned at the pinned tag.
+[[engine.cuda.build.addon]]
+name = "xgrammar"
+var = "XGRAMMAR"
+repo = "https://github.com/mlc-ai/xgrammar"
+tag = "v0.2.8"
+commit = "97787376faee5ed8466cfad57c99855e4ce2f6aa"
+steps = [["zig", "build", "grammar", "-Dxgrammar={XGRAMMAR}"]]
+outputs = ["zig-out/native/lib/libtfgrammar.so"]
+
+# HIP (gfx1201 / Radeon AI PRO R9700): builds from the same unified release-v1 engine tree.
+# Native HIP muse_glimmer family with vision tower, gfx12 NVFP4 WMMA projections + full-decoder
+# W4A8 FP8 WMMA decode/verify, pipelined BF16 prompt GEMMs (4,096-row chunks), DFlash-2 drafter
+# with batched absorb & HIP graph precapture, shared WHT-128 INT8 global KV pool (i8_wht) with
+# INT8 prefill attention, and pinned host RAM + NVMe prompt cache.
+[engine.hip]
+inherits = "cuda"
+backend = "hip"
+hardware = "r9700x1"
+tree = "0eea3aedaccf9455678222b5c932bb77f5c40354"
+series = ["patches"]
+
+[engine.hip.build]
+vars = { HIPCC = "/opt/rocm/bin/hipcc", GPU = "gfx1201", HIP_DEVICE_LIB = "/opt/rocm/lib/llvm/amdgcn/bitcode" }
+executables = ["HIPCC"]
+steps = [["zig", "build", "native-hip", "-Dhip=true", "-Doptimize=ReleaseFast", "-Dhipcc={HIPCC}", "-Dhip-arch={GPU}", "-Dhip-device-lib={HIP_DEVICE_LIB}"]]
+outputs = ["zig-out/native-hip/bin/tensorfold-native"]
+
+[[engine.hip.build.addon]]
+name = "xgrammar"
+var = "XGRAMMAR"
+repo = "https://github.com/mlc-ai/xgrammar"
+tag = "v0.2.8"
+commit = "97787376faee5ed8466cfad57c99855e4ce2f6aa"
+steps = [
+    ["zig", "build", "grammar", "-Dxgrammar={XGRAMMAR}"],
+    ["install", "-D", "-m", "0755", "zig-out/native/lib/libtfgrammar.so", "zig-out/native-hip/lib/libtfgrammar.so"],
+]
+outputs = ["zig-out/native-hip/lib/libtfgrammar.so"]
+
+# Model exacts from the checkpoint safetensors headers; FLOPs are 2 x linear weights per token.
+[model]
+quant = "modelopt-mixed-nvfp4"
+params_b = 30.0
+modalities = ["text", "image"]
+max_context = 1048576
+target_context = 460800
+rope_scaling = "none"
+layers = 52
+hidden = 6656
+q_heads = 32
+kv_heads = 2
+vocab = 202048
+
+[model.sharding]
+divisible_by = { q_heads = "tp", layers = "pp" }
+replicate = ["kv_heads"]
+
+[model.roofline]
+decode_active_bytes_gb = 14.914
+prefill_bf16_gflops_per_tok = 8.86
+prefill_fp4_gflops_per_tok = 41.46
+
+[model.roofline.families.ffn]
+label = "FFN gate/up/down (NVFP4)"
+bytes_per_tok_mb = 11663
+flops_per_tok_gflop = 41.46
+precision = "fp4"
+
+[model.roofline.families.attn_proj]
+label = "Attention q/k/v/o/gate (W4A16 NVFP4)"
+bytes_per_tok_mb = 2492
+flops_per_tok_gflop = 8.86
+precision = "bf16"
+
+[model.roofline.families.lm_head]
+label = "LM head (W4A16 NVFP4)"
+bytes_per_tok_mb = 757
+bound = "dram"
+
+[weights]
+rev = "10be8b0abc62ea899ac715f7d9ad29517b203604"
+sha256 = "config/weights.sha256"
+
+[hardware]
+profiles = ["gb10x1", "r9700x1"]
+
+[topology]
+tp = [1]
+pp = [1]
+
+[gates]
+conformance = "gates/conformance.json"
+hashes = "gates/hashes.json"
+mmlu = "testkit:mmlu200"
+grounded = "testkit:office-grounded"
+tool_chains = "testkit:office-tools"
+
+[bench]
+cells = ["decode.code.x1", "decode.chat.x1", "decode.code.x16", "decode.chat.x16"]
+rounds = 2
+bar = 0.03
+control = true
+
+[betterbench]
+max_model_len = 131072
+passes = 6
+concurrency = [1, 2, 4, 8]
+prefill_depths = [2000, 8000, 16000, 32000, 64000, 106000]
+
+[coding_acceptance]
+sessions = 2
+prompt_tokens = 16384
+spill_sessions = 2
+spill_tokens = 8192
+min_decode_tps = 10.0
+min_tiered_decode_tps = 15.0
+min_tiered_prefill_tps = 100.0
+
+[soak]
+minutes = 30
+workers = 4
+probe_min = 5
+
+# Unified shipped profile: 450K (460,800) context, 8-bit WHT-128 global KV cache,
+# DFlash-2 assistant, native vision, and 16 GiB RAM + NVMe prompt cache across restarts.
+[profile.default]
+engine = "cuda"
+topology = {}
+context = 460800
+parallel = 16
+flags = { no-update-check = true, drafter = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", vision = true, prompt-cache-disk = "prompt-cache", prompt-cache-gib = 16 }
+
+# 1x Radeon AI PRO R9700 (gfx1201, 32 GB GDDR6): HIP engine with pinned host RAM prompt states
+# over the NVMe disk tier, decode sharing during long fills, and higher daily NVMe save budget.
+[profile.default.on.r9700x1]
+engine = "hip"
+flags = { checkpoint-slots = 64, decode-share = "0.25", learn-daily-gib = 300 }
+
+# Comparison arm on CUDA: W4A16 prompt math against default's two-term W4A4 prompt kernels.
+[arm.w4a16]
+base = "default"
+flags = { precision = "full" }
