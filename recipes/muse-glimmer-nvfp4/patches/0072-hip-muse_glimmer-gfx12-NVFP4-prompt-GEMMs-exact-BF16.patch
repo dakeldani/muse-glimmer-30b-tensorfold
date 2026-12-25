@@ -1,7 +1,7 @@
 From 7a5636bf9d3aebcf30e0a7872712ecc738e22899 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:29:57 +0700
-Subject: [PATCH 072/146] hip(muse_glimmer): gfx12 NVFP4 prompt GEMMs (exact
+Subject: [PATCH 072/151] hip(muse_glimmer): gfx12 NVFP4 prompt GEMMs (exact
  BF16 WMMA, opt-in FP8 fold)
 
 Prompt products on ModelOpt NVFP4 weights read in place (checkpoint layout or the

@@ -1,7 +1,7 @@
 From 76d4b5a7e4b6ec32ec4ee2a19a69e863f13957ba Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 00:37:19 +0700
-Subject: [PATCH 136/146] muse_glimmer hip: prompt GEMMs take 512-row blocks
+Subject: [PATCH 136/151] muse_glimmer hip: prompt GEMMs take 512-row blocks
  from 4,096 rows
 
 Sixteen waves share a block's unpacked weights, so each weight is dequantised once for 512 rows instead of 256. The

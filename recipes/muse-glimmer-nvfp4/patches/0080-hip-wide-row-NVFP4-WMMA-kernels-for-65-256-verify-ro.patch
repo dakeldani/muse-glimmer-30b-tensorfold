@@ -1,7 +1,7 @@
 From b80d0525feffee155cd95270ca3457d7d429903a Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:03:55 +0700
-Subject: [PATCH 080/146] hip: wide-row NVFP4 WMMA kernels for 65-256 verify
+Subject: [PATCH 080/151] hip: wide-row NVFP4 WMMA kernels for 65-256 verify
  rows; four-wave r16
 
 Past 64 rows, eight waves share 64 or 128 rows of activations staged one

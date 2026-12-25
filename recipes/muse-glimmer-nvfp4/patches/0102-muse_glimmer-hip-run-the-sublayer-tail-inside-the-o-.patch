@@ -1,7 +1,7 @@
 From 4641deb0a31d4351c4cf001911bcf8b49132e095 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 22:19:01 +0700
-Subject: [PATCH 102/146] muse_glimmer hip: run the sublayer tail inside the o
+Subject: [PATCH 102/151] muse_glimmer hip: run the sublayer tail inside the o
  and down projections
 
 tf_mg_nv4_tail_r16/r32 are the NVFP4 W4A16 WMMA projection with

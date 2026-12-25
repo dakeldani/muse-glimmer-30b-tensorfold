@@ -1,7 +1,7 @@
 From 0310d1d760c9155519834a977699e1ea859f3b64 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:39:19 +0700
-Subject: [PATCH 098/146] hip(muse_glimmer): spill-free 2-buf prefill attention
+Subject: [PATCH 098/151] hip(muse_glimmer): spill-free 2-buf prefill attention
  and 2-WG/CU f8mm
 
 Eliminate scratch spills and halve barriers in gfx1201 prefill/verify attention:

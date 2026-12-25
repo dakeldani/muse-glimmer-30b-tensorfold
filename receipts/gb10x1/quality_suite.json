@@ -11,23 +11,23 @@
   },
   "model": "muse-glimmer",
   "checkpoint": "meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0abc62ea899ac715f7d9ad29517b203604",
-  "engine": "ab77e843e7404ef6f59c358352a4a35f5aabb6ca",
+  "engine": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
   "machine": "gb10x1",
-  "seconds": 566.0,
+  "seconds": 467.6,
   "quality": {
     "overall": {
       "items": 228,
-      "passed": 211,
+      "passed": 207,
       "unscored": 0
     },
     "categories": {
       "gsm8k": {
         "items": 100,
-        "passed": 96
+        "passed": 95
       },
       "mmlu": {
         "items": 100,
-        "passed": 88
+        "passed": 85
       },
       "instructions": {
         "items": 20,
@@ -73,14 +73,14 @@
       "id": "gsm8k-62",
       "passed": true,
       "read": "25000",
-      "text": "After 20 years, each additional year earns 5% of the full $50,000 pension.\n\n30 years is 10 years beyond 20, so she earns $10 \\times 5\\% = 50\\%$ of the full pension.\n\n$0.50 \\times \\$50{,}000 = \\$25{,}000$\n\nAnswer: 25000"
+      "text": "After 20 years she earns 5% of the full pension for each additional year worked.\n\nAt 30 years she has 10 years beyond 20:\n$10 \\times 5\\% = 50\\%$\n\n$50\\%$ of $\\$50{,}000 = \\$25{,}000$ per year.\n\nAnswer: 25000"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-80",
       "passed": true,
       "read": "10",
-      "text": "Each girl got $24 \\div 6 = 4$ liters, so two girls got $8$ liters. With the boy's $6$ liters, $14$ liters were used. $24 - 14 = 10$ liters remain.\n\nAnswer: 10"
+      "text": "Each girl got $\\frac16 \\times 24 = 4$ liters, so two girls got $8$ liters. With the boy's $6$ liters, $14$ liters were used. $24 - 14 = 10$ liters remain.\n\nAnswer: 10"
     },
     {
       "category": "gsm8k",
@@ -101,21 +101,21 @@
       "id": "gsm8k-106",
       "passed": true,
       "read": "72",
-      "text": "Each box has inner dimensions reduced by 2 inches on each side for the 1-inch walls: $5-2=3$, $6-2=4$, and $4-2=2$ inches. The inner volume per box is $3 \\times 4 \\times 2 = 24$ cubic inches. For 3 boxes, $3 \\times 24 = 72$.\n\nAnswer: 72"
+      "text": "Each dimension is reduced by $2 \\times 1$ inch for the walls:\n$5-2=3$, $6-2=4$, $4-2=2$ inches.\n\nInner volume per box: $3 \\times 4 \\times 2 = 24$ cubic inches.\n\nFor 3 boxes: $3 \\times 24 = 72$ cubic inches.\n\nAnswer: 72"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-118",
       "passed": true,
       "read": "4",
-      "text": "First day: $2 \\times 5 = 10$ vehicles.\n\nSecond day vehicles: $30 - 10 = 20$.\n\nContainers on second day: $20 \\div 5 = 4$.\n\nAnswer: 4"
+      "text": "First day vehicles: $2 \\times 5 = 10$\n\nVehicles added on second day: $30 - 10 = 20$\n\nContainers on second day: $20 \\div 5 = 4$\n\nAnswer: 4"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-120",
       "passed": true,
       "read": "240",
-      "text": "Miguel uses $2 \\times 30 = 60$ sheets per week.\n\nA month has 4 weeks, so $60 \\times 4 = 240$ sheets.\n\nAnswer: 240"
+      "text": "Miguel uses $2 \\times 30 = 60$ sheets per week. A month has 4 weeks, so $60 \\times 4 = 240$ sheets.\n\nAnswer: 240"
     },
     {
       "category": "gsm8k",
@@ -129,7 +129,7 @@
       "id": "gsm8k-157",
       "passed": true,
       "read": "80",
-      "text": "Blake runs $15$ round trips of $100$ yards:\n$15 \\times 200 = 3000$ yards.\n\nKelly runs $1$ round trip of $100$ yards, plus $34$ trips to the $40$-yard line and back:\n$200 + 34 \\times 80 = 200 + 2720 = 2920$ yards.\n\nBlake runs $3000 - 2920 = 80$ yards farther.\n\nAnswer: 80"
+      "text": "Blake runs 15 round trips of 100 yards: $15 \\times 200 = 3000$ yards.\n\nKelly runs 1 round trip of 100 yards, plus 34 trips to the 40-yard line and back: $200 + 34 \\times 80 ="
     },
     {
       "category": "gsm8k",
@@ -143,7 +143,7 @@
       "id": "gsm8k-174",
       "passed": true,
       "read": "95",
-      "text": "Each potato takes $1.5$ minutes $=90$ seconds to peel plus $5$ seconds to cut, for $95$ seconds total.\n\nFor $60$ potatoes: $60 \\times 95 = 5700$ seconds $= 95$ minutes.\n\nAnswer: 95"
+      "text": "Each potato takes $90 + 5 = 95$ seconds. For 60 potatoes: $60 \\times 95 = 5700$ seconds $= 95$ minutes.\n\nAnswer: 95"
     },
     {
       "category": "gsm8k",
@@ -157,21 +157,21 @@
       "id": "gsm8k-205",
       "passed": true,
       "read": "98",
-      "text": "The lowest score is dropped. If the sixth score is at least 71, the 71 is dropped, so the average of the other five must be 93:\n\n$$\\frac{89+92+100+86+x}{5}=93$$\n$$\\frac{367+x}{5}=93$$\n$$367+x=465$$\n$$x=98$$\n\nThis is $\\ge 71$, so it is valid.\n\nAnswer: 98"
+      "text": "The lowest of the six scores is dropped. If the sixth score $x$ is at least $71$, the $71$ is dropped, so\n\n$$\\frac{89+92+100+86+x}{5}=93$$\n\n$$367+x=465$$\n\n$$x=98$$\n\nThis is consistent with $x \\ge 71$.\n\nAnswer: 98"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-221",
       "passed": true,
       "read": "90",
-      "text": "Left after watering: $120 - 90 = 30$ liters.\nRainwater collected: $2 \\times 30 = 60$ liters.\nTotal now: $30 + 60 = 90$ liters.\n\nAnswer: 90"
+      "text": "Left after watering: $120 - 90 = 30$ liters. Rainwater collected: $2 \\times 30 = 60$ liters. Total now: $30 + 60 = 90$ liters.\n\nAnswer: 90"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-278",
       "passed": true,
       "read": "40",
-      "text": "Each person ages 10 years, so the total increases by $10 + 10 = 20$.\n\n$20 + 20 = 40$\n\nAnswer: 40"
+      "text": "Each person's age increases by 10 years, so the total increases by $10 + 10 = 20$ years.\n\n$20 + 20 = 40$\n\nAnswer: 40"
     },
     {
       "category": "gsm8k",
@@ -185,7 +185,7 @@
       "id": "gsm8k-310",
       "passed": true,
       "read": "2050",
-      "text": "Suits cost $6 \\times 100 = 600$. Suitcases cost $3 \\times 50 = 150$. The flight costs $5 \\times 100 + 700 = 1200$. Total spent so far is $600 + 150 + 1200 = 1950$. Remaining after saving $2000$ is $6000 - 2000 - 1950 = 2050$.\n\nAnswer: 2050"
+      "text": "Suits cost $6 \\times 100 = 600$. Suitcases cost $3 \\times 50 = 150$. The flight costs $5 \\times 100 + 700 = 1200$. Total spent is $600 + 150 + 1200 = 1950$. After saving $2000$ from $6000$, the amount left for gifts is $6000 - 2000 - 1950 = 2050$.\n\nAnswer: 2050"
     },
     {
       "category": "gsm8k",
@@ -199,14 +199,14 @@
       "id": "gsm8k-328",
       "passed": true,
       "read": "2",
-      "text": "40 percentage points remain. At 3 minutes per point, this takes $40 \\times 3 = 120$ minutes, which is 2 hours.\n\nAnswer: 2"
+      "text": "Remaining charge needed: $100\\% - 60\\% = 40\\%$.\n\nTime: $40 \\times 3 \\text{ minutes} = 120 \\text{ minutes} = 2 \\text{ hours}$.\n\nAnswer: 2"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-340",
-      "passed": true,
-      "read": "4",
-      "text": "Josh starts with 3 balls and adds 1 per week for 4 weeks, giving $3+4=7$ balls. He drops 3, leaving $7-3=4$ in his hands to start juggling.\n\nAnswer: 4"
+      "passed": false,
+      "read": "6",
+      "text": "Josh starts with 3 balls and adds 1 per week. After 4 weeks he has $3+4=7$ balls. He drops 3, of which 2 are caught and recoverable and 1 is lost, leaving $7-1=6$ balls to juggle.\n\nAnswer: 6"
     },
     {
       "category": "gsm8k",
@@ -227,7 +227,7 @@
       "id": "gsm8k-368",
       "passed": false,
       "read": "10",
-      "text": "Sara has 8 points. Erin now has $3 \\times 8 = 24$ points. She scored 14 of those, so before she had $24 - 14 = 10$ points.\n\nAnswer: 10"
+      "text": "Sara has 8 points, so Erin now has $3 \\times 8 = 24$ points. She scored 14 to get there, so before she had $24 - 14 = 10$ points.\n\nAnswer: 10"
     },
     {
       "category": "gsm8k",
@@ -276,7 +276,7 @@
       "id": "gsm8k-462",
       "passed": true,
       "read": "71",
-      "text": "Half of Leila's $100 is $50. Ali adds this to his $21: $21 + $50 = $71.\n\nAnswer: 71"
+      "text": "Half of $100 is $50. Ali now has $21 + $50 = $71.\n\nAnswer: 71"
     },
     {
       "category": "gsm8k",
@@ -290,7 +290,7 @@
       "id": "gsm8k-496",
       "passed": true,
       "read": "38",
-      "text": "Brett is 14 now, so in four years Angela will be $3 \\times 14 = 42$. Therefore Angela is $42 - 4 = 38$ now.\n\nAnswer: 38"
+      "text": "Brett is 14 now, so in four years Angela will be $3 \\times 14 = 42$ years old. Therefore she is $42 - 4 = 38$ years old now.\n\nAnswer: 38"
     },
     {
       "category": "gsm8k",
@@ -304,21 +304,21 @@
       "id": "gsm8k-526",
       "passed": true,
       "read": "21",
-      "text": "The added device uses $2$ kWh per day, so in a week it uses $2 \\times 7 = 14$ kWh. At $\\$1.50$ per kWh, this costs $14 \\times 1.50 = 21$ dollars more per week.\n\nAnswer: 21"
+      "text": "The added device uses $2$ kWh per day, so in a week it uses $2 \\times 7 = 14$ kWh. At $\\$1.50$ per kWh, this costs $14 \\times 1.50 = 21$ dollars more.\n\nAnswer: 21"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-531",
       "passed": true,
       "read": "66",
-      "text": "Start with 48 passengers.\n\nFirst stop: 8 get off, leaving $48-8=40$. \n$5 \\times 8 = 40$ get on, giving $40+40=80$.\n\nSecond stop: 21 get off, leaving $80-21=59$.\n$21 \\div 3 = 7$ get on, giving $59+7=66$.\n\nAnswer: 66"
+      "text": "Start with 48 passengers.\n\nFirst stop: $48 - 8 + 5 \\times 8 = 48 - 8 + 40 = 80$ passengers.\n\nSecond stop: $80 - 21 + \\frac{21}{3} = 80 - 21 + 7 = 66$ passengers.\n\nAnswer: 66"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-537",
       "passed": true,
       "read": "188",
-      "text": "First book: 31 mm\nSecond book: 50 mm\nThird book: 50 - 5 = 45 mm\nFourth book: 2 \u00d7 31 = 62 mm\n\nTotal: 31 + 50 + 45 + 62 = 188 mm\n\nAnswer: 188"
+      "text": "The first book is 31 mm and the second is 50 mm. The third is $50 - 5 = 45$ mm, and the fourth is $2 \\times 31 = 62$ mm. The total is $31 + 50 + 45 + 62 = 188$ mm.\n\nAnswer: 188"
     },
     {
       "category": "gsm8k",
@@ -338,29 +338,29 @@
       "category": "gsm8k",
       "id": "gsm8k-549",
       "passed": false,
-      "read": "cut at 512 tokens (199)",
-      "text": "James's set has $80$ toys, so five times larger is $5 \\times 80 = 400$ toys.\n\nJonathan needs $2$ more than he currently has, so if he has $x$ toys, he needs $x+2$ more, for a total of $x + (x+2) = 400$.\n\n$2x + 2 = 400$, so $2x = 398$ and $x = 199$."
+      "read": "cut at 512 tokens (no answer)",
+      "text": ""
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-573",
       "passed": true,
       "read": "600",
-      "text": "2 years = 24 months. She removes $24 \\times 100 = \\$2400$. Remaining: $3000 - 2400 = 600$.\n\nAnswer: 600"
+      "text": "2 years = 24 months. She removes $24 \\times \\$100 = \\$2400$. \n\n$\\$3000 - \\$2400 = \\$600$ remains.\n\nAnswer: 600"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-595",
       "passed": true,
       "read": "13",
-      "text": "Let Jerry's current age be $x$. Then $x = 2(x-5)$, so $x = 10$. In 3 years he will be $10+3 = 13$.\n\nAnswer: 13"
+      "text": "Let Jerry's current age be $x$. Then $x = 2(x-5)$, so $x = 2x - 10$ and $x = 10$. In 3 years he will be $10 + 3 = 13$.\n\nAnswer: 13"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-603",
       "passed": true,
       "read": "1800",
-      "text": "Ruiz makes $120 \\div 2 = 60$ pounds per hour, so in 12 hours he makes $60 \\times 12 = 720$ pounds.\n\nMarissa makes $\\frac{3}{4} \\times 120 = 90$ pounds per hour, so in 12 hours she makes $90 \\times 12 = 1080$ pounds.\n\nTogether: $720 + 1080 = 1800$ pounds.\n\nAnswer: 1800"
+      "text": "Ruiz makes $120 \\div 2 = 60$ pounds per hour, so in 12 hours he makes $60 \\times 12 = 720$ pounds.\n\nMarissa makes $\\frac34 \\times 120 = 90$ pounds per hour, so in 12 hours she makes $90 \\times 12 = 1080$ pounds.\n\nTogether: $720 + 1080 = 1800$ pounds.\n\nAnswer: 1800"
     },
     {
       "category": "gsm8k",
@@ -374,21 +374,21 @@
       "id": "gsm8k-612",
       "passed": true,
       "read": "30",
-      "text": "The first player ate 6 ounces. The second player ate $8 \\times 1 = 8$ ounces. The third player ate 1 pound $= 16$ ounces. The last two ate no meat.\n\n$6 + 8 + 16 = 30$\n\nAnswer: 30"
+      "text": "The first player ate 6 ounces. The second player ate $8 \\times 1 = 8$ ounces. The third player ate 1 pound $= 16$ ounces. The fourth and fifth players ate no meat.\n\nTotal: $6 + 8 + 16 = 30$ ounces.\n\nAnswer: 30"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-613",
       "passed": true,
       "read": "93000",
-      "text": "March has 31 days.\n\nTotal posts = 1000 members \u00d7 3 posts/day \u00d7 31 days = 93,000\n\nAnswer: 93000"
+      "text": "1000 members \u00d7 3 posts per day \u00d7 31 days in March = 93,000 posts.\n\nAnswer: 93000"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-624",
       "passed": true,
       "read": "85",
-      "text": "Baseball coach: $9 \\times \\$3 = \\$27$\nBasketball coach: $8 \\times \\$14 = \\$112$\nDifference: $\\$112 - \\$27 = \\$85$\n\nAnswer: 85"
+      "text": "Baseball coach: $9 \\times \\$3 = \\$27$\n\nBasketball coach: $8 \\times \\$14 = \\$112$\n\nDifference: $\\$112 - \\$27 = \\$85$\n\nAnswer: 85"
     },
     {
       "category": "gsm8k",
@@ -402,14 +402,14 @@
       "id": "gsm8k-652",
       "passed": false,
       "read": "105",
-      "text": "Total time is 4 hours, with 1 hour free, so 3 paid hours.\n\nCosts: $15, $30, $60\n\nTotal: $15 + $30 + $60 = $105\n\nAnswer: 105"
+      "text": "Total time is 4 hours, with 1 hour free, so 3 paid hours.\n\nFirst hour: $15\nSecond hour: $30\nThird hour: $60\n\nTotal: $15 + $30 + $60 = $105\n\nAnswer: 105"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-669",
       "passed": true,
       "read": "132",
-      "text": "Per muffin: $5 + 3 + 0.25 = 8.25$ tablespoons.\n\nFor 16 muffins: $8.25 \\times 16 = 132$ tablespoons.\n\nAnswer: 132"
+      "text": "Per muffin, the total dry ingredients are $5 + 3 + 0.25 = 8.25$ tablespoons.\n\nFor 16 muffins: $8.25 \\times 16 = 132$ tablespoons.\n\nAnswer: 132"
     },
     {
       "category": "gsm8k",
@@ -423,14 +423,14 @@
       "id": "gsm8k-674",
       "passed": true,
       "read": "12",
-      "text": "20 feet = 240 inches. It needs to grow $600 - 240 = 360$ inches. At 30 inches per day, this takes $360 \\div 30 = 12$ days.\n\nAnswer: 12"
+      "text": "20 feet = 240 inches. It needs to grow $600 - 240 = 360$ inches. At 30 inches per day, this takes $360 / 30 = 12$ days.\n\nAnswer: 12"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-687",
       "passed": true,
       "read": "13",
-      "text": "Let the twins be age $T$ and the triplets be age $R$.\n\n$2T + 3R = 44$ and $T = R + 7$.\n\nSubstituting: $2(R+7) + 3R = 44$, so $5R = 30$, $R = 6$, and $T = 13$.\n\nAnswer: 13"
+      "text": "Let the twins be age $T$ and the triplets be age $P$.\n\n$2T + 3P = 44$ and $T = P + 7$.\n\nSubstituting: $2(P+7) + 3P = 44$, so $5P = 30$, $P = 6$, and $T = 13$.\n\nAnswer: 13"
     },
     {
       "category": "gsm8k",
@@ -451,7 +451,7 @@
       "id": "gsm8k-717",
       "passed": true,
       "read": "5",
-      "text": "Pencils: $6 \\times \\$0.50 = \\$3.00$\nErasers: $8 \\times \\$0.25 = \\$2.00$\nTotal cost: $\\$3.00 + \\$2.00 = \\$5.00$\nChange: $\\$10.00 - \\$5.00 = \\$5.00$\n\nAnswer: 5"
+      "text": "Pencils: $6 \\times \\$0.50 = \\$3.00$\nErasers: $8 \\times \\$0.25 = \\$2.00$\nTotal cost: $\\$3.00 + \\$2.00 = \\$5.00$\nChange: $\\$10.00 - \\$5.00 = \\$5.00$\n\nAnswer: 5.00"
     },
     {
       "category": "gsm8k",
@@ -479,7 +479,7 @@
       "id": "gsm8k-806",
       "passed": true,
       "read": "70",
-      "text": "Fourth grade pass rate is $40/100 = 40\\%$, so fifth grade pass rate is $80\\%$. Fifth graders passing: $0.80 \\times 400 = 320$.\n\nTotal passing: $340 + 40 + 320 = 700$ out of $500 + 100 + 400 = 1000$ students, which is $70\\%$.\n\nAnswer: 70%"
+      "text": "The fourth-grade pass rate is $40/100 = 40\\%$, so the fifth-grade pass rate is $80\\%$, giving $400 \\times 0.8 = 320$ fifth-grade passes.\n\nTotal passes: $340 + 40 + 320 = 700$ out of $500 + 100 + 400 = 1000$ students, for a rate of $70\\%$.\n\nAnswer: 70%"
     },
     {
       "category": "gsm8k",
@@ -500,14 +500,14 @@
       "id": "gsm8k-824",
       "passed": true,
       "read": "52",
-      "text": "Cat food: $8 \\times 11 = 88$ tins\nDog food: $6 \\times 6 = 36$ tins\nDifference: $88 - 36 = 52$\n\nAnswer: 52"
+      "text": "Cat food tins: $8 \\times 11 = 88$\nDog food tins: $6 \\times 6 = 36$\nDifference: $88 - 36 = 52$\n\nAnswer: 52"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-840",
       "passed": true,
       "read": "16",
-      "text": "The unused lengths are:\n- $\\frac16 \\times 12 = 2$ mm\n- $\\frac23 \\times 12 = 8$ mm\n- $\\frac12 \\times 12 = 6$ mm\n\nTotal: $2 + 8 + 6 = 16$ mm\n\nAnswer: 16"
+      "text": "The remaining lengths are:\n- $\\frac16 \\times 12 = 2$ mm\n- $\\frac23 \\times 12 = 8$ mm\n- $\\frac12 \\times 12 = 6$ mm\n\nTotal: $2 + 8 + 6 = 16$ mm\n\nAnswer: 16"
     },
     {
       "category": "gsm8k",
@@ -542,7 +542,7 @@
       "id": "gsm8k-880",
       "passed": true,
       "read": "10",
-      "text": "She sells 20 meters for $20 \\times \\$2 = \\$40$. A new 20-meter rope costs $20 \\times \\$1.5 = \\$30$. She has $\\$40 - \\$30 = \\$10$ left.\n\nAnswer: 10"
+      "text": "She sells 20 meters at $2 per meter for $40. A new 20-meter rope costs 20 \u00d7 $1.5 = $30. $40 - $30 = $10 left.\n\nAnswer: 10"
     },
     {
       "category": "gsm8k",
@@ -584,7 +584,7 @@
       "id": "gsm8k-1005",
       "passed": true,
       "read": "1490",
-      "text": "Number of females: $50 \\times \\frac{3}{5} = 30$\n\nBabies per month: $30 \\times 4 = 120$\n\nBabies in a year: $120 \\times 12 = 1440$\n\nTotal population: $50 + 1440 = 1490$\n\nAnswer: 1490"
+      "text": "Females: $50 \\times \\frac35 = 30$\n\nBabies per month: $30 \\times 4 = 120$\n\nBabies in a year: $120 \\times 12 = 1440$\n\nTotal: $50 + 1440 = 1490$\n\nAnswer: 1490"
     },
     {
       "category": "gsm8k",
@@ -605,7 +605,7 @@
       "id": "gsm8k-1079",
       "passed": true,
       "read": "10",
-      "text": "Mr. Rogers bought the watch for $0.75 \\times 2000 = \\$1500$. He sold it for $1.20 \\times 1500 = \\$1800$. The discount from the original price is $\\frac{2000-1800}{2000} \\times 100\\% = 10\\%$.\n\nAnswer: 10"
+      "text": "Mr. Rogers bought the watch for $0.75 \\times 2000 = \\$1500$. He sold it for $1.20 \\times 1500 = \\$1800$. The discount from the original price is $\\frac{2000-1800}{2000} \\times 100\\% = 10\\%$.\n\nAnswer: 10%"
     },
     {
       "category": "gsm8k",
@@ -640,7 +640,7 @@
       "id": "gsm8k-1118",
       "passed": true,
       "read": "5",
-      "text": "Initial males: $4+3=7$. Initial females: $7+5=12$, a difference of $5$.\n\nBought males: $2+2=4$. Bought females: $1+3=4$, a difference of $0$.\n\nTotal difference remains $5$.\n\nAnswer: 5"
+      "text": "Initial males: $4+3=7$. Initial females: $7+5=12$, for $12-7=5$ more females.\n\nBought males: $2+2=4$. Bought females: $1+3=4$, for no change in the difference.\n\nTotal difference remains $5$.\n\nAnswer: 5"
     },
     {
       "category": "gsm8k",
@@ -675,7 +675,7 @@
       "id": "gsm8k-1161",
       "passed": false,
       "read": "140",
-      "text": "Half of 80 m\u00b2 is 40 m\u00b2, sold for $50.\n1/4 of 80 m\u00b2 is 20 m\u00b2, sold for $30.\nRemaining land is 80 - 40 - 20 = 20 m\u00b2, sold at $3/m\u00b2 for $60.\n\nTotal: $50 + $30 + $60 = $140.\n\nAnswer: 140"
+      "text": "Half of $80$ m$^2$ is $40$ m$^2$, sold for $\\$50$.\n\nAnother $\\frac14$ of the original $80$ m$^2$ is $20$ m$^2$, sold for $\\$30$.\n\nRemaining land is $80 - 40 - 20 = 20$ m$^2$, sold at $\\$3$ per m$^2$ for $20 \\times 3 = \\$60$.\n\nTotal earned: $50 + 30 + 60 = \\$140$.\n\nAnswer: 140"
     },
     {
       "category": "gsm8k",
@@ -689,7 +689,7 @@
       "id": "gsm8k-1211",
       "passed": true,
       "read": "448",
-      "text": "One dose contains $14 + 3 \\times 14 = 14 + 42 = 56$ mL. For 8 doses: $56 \\times 8 = 448$ mL.\n\nAnswer: 448"
+      "text": "One dose contains $14 + 3 \\times 14 = 14 + 42 = 56$ mL.\n\nFor 8 doses: $8 \\times 56 = 448$ mL.\n\nAnswer: 448"
     },
     {
       "category": "gsm8k",
@@ -703,14 +703,14 @@
       "id": "gsm8k-1238",
       "passed": true,
       "read": "520",
-      "text": "Per week: pasta $1.00 + cheddar $3.00 + gruyere $2 \\times \\$3.00 = \\$6.00$, for a total of $\\$10.00$.\n\nIn a year of 52 weeks: $52 \\times \\$10.00 = \\$520.00$.\n\nAnswer: 520"
+      "text": "Per week: pasta $1.00 + cheddar $3.00 + gruyere $2 \\times \\$3.00 = \\$6.00$, for a total of $\\$10.00$.\n\nIn 52 weeks: $52 \\times \\$10.00 = \\$520.00$.\n\nAnswer: 520"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-1243",
       "passed": true,
       "read": "50",
-      "text": "The sale price is $18.00 - $3.00 = $15.00, or 1500 cents. Dividing by 30 sticks gives 1500 / 30 = 50 cents per stick.\n\nAnswer: 50"
+      "text": "The discounted price is $18.00 - $3.00 = $15.00, or 1500 cents. Dividing by 30 sticks gives 1500 / 30 = 50 cents per stick.\n\nAnswer: 50"
     },
     {
       "category": "gsm8k",
@@ -724,21 +724,21 @@
       "id": "gsm8k-1284",
       "passed": true,
       "read": "25",
-      "text": "Start with 5 children.\n\nOn the second street, each child brings 1 more: $5 \\times 2 = 10$ children.\n\nOn the third street, each of the 10 children brings 2 more: $10 \\times 3 = 30$ children.\n\nThe original 5 leave: $30 - 5 = 25$ children remain.\n\nAnswer: 25"
+      "text": "Start with 5 children.\n\nSecond street: each child brings 1 more, so the group doubles: $5 \\times 2 = 10$.\n\nThird street: each child brings 2 more, so each child becomes 3: $10 \\times 3 = 30$.\n\nThe original 5 leave: $30 - 5 = 25$.\n\nAnswer: 25"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-1303",
       "passed": true,
       "read": "4",
-      "text": "The dog digs $6 \\times 14 = 84$ holes during the vacation.\n\nAfter Nate returns, the net reduction is $9 - 6 = 3$ holes per day.\n\n$84 \\div 3 = 28$ days $= 4$ weeks.\n\nAnswer: 4"
+      "text": "The dog digs $6 \\times 14 = 84$ holes during the vacation.\n\nAfter Nate returns, he fills 9 holes per day while the dog digs 6 new ones, for a net reduction of $9 - 6 = 3$ holes per day.\n\n$84 \\div 3 = 28$ days $= 4$ weeks.\n\nAnswer: 4"
     },
     {
       "category": "gsm8k",
       "id": "gsm8k-1315",
       "passed": true,
       "read": "5",
-      "text": "Ana peels $60 \\div 3 = 20$ oranges in an hour.\nJane peels $60 \\div 4 = 15$ oranges in an hour.\nThe difference is $20 - 15 = 5$.\n\nAnswer: 5"
+      "text": "Ana peels $60 \\div 3 = 20$ oranges in an hour. Jane peels $60 \\div 4 = 15$ oranges in an hour. The difference is $20 - 15 = 5$.\n\nAnswer: 5"
     },
     {
       "category": "mmlu",
@@ -1003,8 +1003,8 @@
       "category": "mmlu",
       "id": "mmlu-6643",
       "passed": false,
-      "read": "A",
-      "text": "A"
+      "read": "D",
+      "text": "D"
     },
     {
       "category": "mmlu",
@@ -1177,9 +1177,9 @@
     {
       "category": "mmlu",
       "id": "mmlu-9388",
-      "passed": true,
-      "read": "A",
-      "text": "A"
+      "passed": false,
+      "read": "B",
+      "text": "B"
     },
     {
       "category": "mmlu",
@@ -1296,9 +1296,9 @@
     {
       "category": "mmlu",
       "id": "mmlu-11765",
-      "passed": true,
-      "read": "C",
-      "text": "C"
+      "passed": false,
+      "read": "A",
+      "text": "A"
     },
     {
       "category": "mmlu",
@@ -1325,8 +1325,8 @@
       "category": "mmlu",
       "id": "mmlu-11942",
       "passed": false,
-      "read": "cut at 512 tokens (no answer)",
-      "text": ""
+      "read": "A",
+      "text": "A"
     },
     {
       "category": "mmlu",
@@ -1401,16 +1401,16 @@
     {
       "category": "mmlu",
       "id": "mmlu-12923",
-      "passed": true,
-      "read": "C",
-      "text": "C"
+      "passed": false,
+      "read": "D",
+      "text": "D"
     },
     {
       "category": "mmlu",
       "id": "mmlu-13001",
       "passed": false,
-      "read": "A",
-      "text": "A"
+      "read": "B",
+      "text": "B"
     },
     {
       "category": "mmlu",
@@ -1445,7 +1445,7 @@
       "id": "if-words-50",
       "passed": true,
       "read": "all checks",
-      "text": "A tall lighthouse stands on black rocks, its white tower striped with red. Its bright beam sweeps across dark waves, cutting through fog and guiding ships safely home through the night."
+      "text": "A tall lighthouse stands on black rocks, its white tower striped with red. Its bright beam sweeps across dark waves, cutting through fog and night. Gulls sleep silently nearby as the light turns, warning ships safely home."
     },
     {
       "category": "instructions",
@@ -1480,7 +1480,7 @@
       "id": "if-lowercase",
       "passed": true,
       "read": "all checks",
-      "text": "rivers carry water from mountains to the sea and shape the landscapes they flow through."
+      "text": "rivers carry water from mountains to the sea."
     },
     {
       "category": "instructions",
@@ -1501,7 +1501,7 @@
       "id": "if-starts-with",
       "passed": true,
       "read": "all checks",
-      "text": "No \u2014 water itself is not wet. Wetness is a property of a surface or material that has absorbed or retained water, not of the water itself."
+      "text": "No \u2014 water itself is not wet. Wetness is a property of a surface or object that has water on it, not of the water itself."
     },
     {
       "category": "instructions",
@@ -1522,14 +1522,14 @@
       "id": "if-paragraphs-2",
       "passed": true,
       "read": "all checks",
-      "text": "The sea stretches endlessly to the horizon, its surface shifting between deep blue and shimmering silver as the wind moves across it. Waves rise and fall in a constant rhythm, carrying the sound of foam against the shore and the salty scent of the air. Beneath the surface, sunlight fades into darkness, where tides shape the seabed and countless forms of life drift, swim, and feed in quiet currents.\n\nAlong the coast, the sea meets the land in a place of change, where sand, rock, and water shape one another over time. Fishermen watch the weather, swimmers feel the pull of the tide, and birds circle above searching for food. Whether calm at dawn or wild under a storm, the sea remains powerful and mysterious, reminding those who stand beside it of how small and temporary human life is compared to its vast, enduring presence."
+      "text": "The sea stretches endlessly to the horizon, its surface shifting between deep blue and shimmering silver as the wind moves across it. Waves rise and fall in a constant rhythm, carrying the sound of foam against the shore and the salty scent of the air. Beneath the surface, tides shape the coastline, revealing wet sand and scattered shells, while sunlight dances across the water in fleeting patterns.\n\nBeyond its beauty, the sea is a powerful and mysterious force that has shaped life and history for centuries. It provides food, routes for travel, and a home for countless creatures, yet its depths remain largely unexplored and unpredictable. Standing before it, one feels both small and connected to something vast, a reminder of nature's enduring presence and quiet strength."
     },
     {
       "category": "instructions",
       "id": "if-keyword-3",
       "passed": true,
       "read": "all checks",
-      "text": "Gardens are peaceful places where green grass, green leaves, and green vegetables grow together in harmony. As the seasons change, the green lawns stay fresh while flowers bloom in bright colors against the green backdrop. Spending time in a garden surrounded by green plants can calm the mind and bring a sense of renewal."
+      "text": "Gardens are peaceful places where green grass, green leaves, and green vegetables grow together in harmony. As the seasons change, the green lawns stay fresh while flowers bloom in bright colors around them, creating a calm and refreshing space for people to relax, play, and enjoy nature."
     },
     {
       "category": "instructions",
@@ -1543,7 +1543,7 @@
       "id": "if-exclude",
       "passed": true,
       "read": "all checks",
-      "text": "Gentle waves roll onto the shore, leaving foamy patterns along the water's edge. Families build castles from the shore material while children splash and play in the shallow surf."
+      "text": "Turquoise waves lap gently against a wide, pale shore dotted with shells and driftwood. Families build castles, children splash in shallow pools, and gulls circle overhead as a soft breeze carries the scent of salt."
     },
     {
       "category": "instructions",
@@ -1564,14 +1564,14 @@
       "id": "if-french",
       "passed": true,
       "read": "all checks",
-      "text": "Il faut boire de l'eau parce que le corps en a besoin pour fonctionner correctement et rester en bonne sant\u00e9."
+      "text": "Il faut boire de l'eau parce que le corps en a besoin pour fonctionner correctement et rester hydrat\u00e9."
     },
     {
       "category": "instructions",
       "id": "if-title",
       "passed": true,
       "read": "all checks",
-      "text": "<<Whispers of Rain>>\n\nSoft taps on the window pane,\nA silver curtain falls again.\nThe earth drinks deep, the air turns clean,\nAnd all the world is washed serene."
+      "text": "<<Whispers of Rain>>\n\nSoft taps on the window pane,\nA silver curtain falls again.\nThe earth drinks deep, the sky exhales,\nAnd puddles shimmer like small trails.\n\nNo thunder roars, no lightning's flash \u2014\nJust gentle rain, a quiet wash.\nIt hums a lullaby through the night,\nTurning gray skies into soft light."
     },
     {
       "category": "instructions",

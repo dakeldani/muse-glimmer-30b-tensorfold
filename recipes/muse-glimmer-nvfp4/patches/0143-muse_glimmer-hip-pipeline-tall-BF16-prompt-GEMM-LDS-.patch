@@ -1,7 +1,7 @@
 From 6dd3f2695e7dc0141fe91946f1e9d00600600e77 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 15:16:39 +0700
-Subject: [PATCH 143/146] muse_glimmer hip: pipeline tall BF16 prompt GEMM LDS
+Subject: [PATCH 143/151] muse_glimmer hip: pipeline tall BF16 prompt GEMM LDS
  reads and SwiGLU bands
 
 The tall BF16 prompt GEMM and SwiGLU kernels prefetch each weight fragment from LDS one step ahead of the WMMA loop and fence issue pairs so LDS loads overlap the matrix pipe. The tall SwiGLU kernel also restores four-tile N banding to keep L2 weight reuse across the gate/up pair. The recorded gfx1201 resource limits stay spill-free.

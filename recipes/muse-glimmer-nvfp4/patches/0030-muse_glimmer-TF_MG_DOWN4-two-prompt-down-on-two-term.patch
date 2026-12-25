@@ -1,7 +1,7 @@
 From fc6ac1d9ca8710ad13a5f2bc29a2dfda24e67e9c Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 07:26:52 +0700
-Subject: [PATCH 030/146] muse_glimmer: TF_MG_DOWN4=two, prompt down on
+Subject: [PATCH 030/151] muse_glimmer: TF_MG_DOWN4=two, prompt down on
  two-term W4A4 rows
 
 An opt-in load-time setting (default unchanged, down stays W4A16). Each

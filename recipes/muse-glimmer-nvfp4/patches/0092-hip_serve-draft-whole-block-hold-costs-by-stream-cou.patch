@@ -1,7 +1,7 @@
 From a7104d956ff2f538af240fb533a8600c2e6ec1ac Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:30:27 +0700
-Subject: [PATCH 092/146] hip_serve draft: whole-block hold costs by stream
+Subject: [PATCH 092/151] hip_serve draft: whole-block hold costs by stream
  count; a ModelOpt drafter's BF16 matrices on rocBLAS
 
 Untested on a device: Draft.timeHolds times whole-block holds of 1, 2, 4,

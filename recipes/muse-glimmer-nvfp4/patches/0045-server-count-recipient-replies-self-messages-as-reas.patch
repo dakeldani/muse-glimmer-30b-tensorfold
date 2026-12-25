@@ -1,7 +1,7 @@
 From 32a4ac88c261528b49498e54419afe1ab737c5bf Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:17:52 +0700
-Subject: [PATCH 045/146] server: count recipient replies' self messages as
+Subject: [PATCH 045/151] server: count recipient replies' self messages as
  reasoning tokens
 
 Recipient-format replies (Muse Spark, Muse Glimmer) write their reasoning as

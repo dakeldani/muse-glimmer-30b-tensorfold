@@ -1,7 +1,7 @@
 From 841596a46d5d82fa400bfc290b5996722ffddb24 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:35:40 +0700
-Subject: [PATCH 086/146] hip_serve draft: run Muse Glimmer's NVFP4 DFlash-2
+Subject: [PATCH 086/151] hip_serve draft: run Muse Glimmer's NVFP4 DFlash-2
  assistant
 
 Blocks of 8 to 16; a dflash_config that scales or caps draft logits is

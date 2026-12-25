@@ -1,7 +1,7 @@
 From a17aefb77db692d4a64c8ad8554f3cdcccc0f6f1 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:37:54 +0700
-Subject: [PATCH 058/146] muse_glimmer: HIP vision launchers in their own file,
+Subject: [PATCH 058/151] muse_glimmer: HIP vision launchers in their own file,
  lean comments
 
 ---

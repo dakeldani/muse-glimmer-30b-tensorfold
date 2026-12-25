@@ -1,7 +1,7 @@
 From adf1760f4b541f873bb1e3346fd97b7847337107 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 22:31:18 +0700
-Subject: [PATCH 111/146] hip_serve draft: absorb only the window's prompt
+Subject: [PATCH 111/151] hip_serve draft: absorb only the window's prompt
  rows, so long prompts draft
 
 ---

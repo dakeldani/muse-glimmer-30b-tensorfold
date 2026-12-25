@@ -1,7 +1,7 @@
 From bb2f0ed5228ce55254fe023bb01aa79061e7a516 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 19:01:48 +0700
-Subject: [PATCH 066/146] contract records: Muse Glimmer text records follow
+Subject: [PATCH 066/151] contract records: Muse Glimmer text records follow
  the frozen base, after its vision records
 
 The text records sat in the families list inside base_records, which moved the frozen base's

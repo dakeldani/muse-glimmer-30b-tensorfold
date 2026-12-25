@@ -1,7 +1,7 @@
 From d004f778ae7c176fda94a82f8bd4909f20a410e8 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 00:37:19 +0700
-Subject: [PATCH 135/146] muse_glimmer hip: i8_wht prefill attention stages V
+Subject: [PATCH 135/151] muse_glimmer hip: i8_wht prefill attention stages V
  in LDS beside K
 
 The block's 8 rows read each page's V bytes once from memory instead of once a row, the softmax's multiplies pair

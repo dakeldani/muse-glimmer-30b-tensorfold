@@ -1,7 +1,7 @@
 From c0c283ffcc562868e0a6b3502fb5d58274dfd6ac Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 11:32:30 +0700
-Subject: [PATCH 137/146] hip_serve draft: one absorb pass takes every stream's
+Subject: [PATCH 137/151] hip_serve draft: one absorb pass takes every stream's
  rows
 
 The DFlash2 drafter ran fc and its layers' K/V projections once a stream.

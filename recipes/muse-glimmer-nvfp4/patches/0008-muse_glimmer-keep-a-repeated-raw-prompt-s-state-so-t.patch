@@ -1,7 +1,7 @@
 From 83876337456b1625c2209456db08278f853aa7a3 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 02:18:44 +0700
-Subject: [PATCH 008/146] muse_glimmer: keep a repeated raw prompt's state so
+Subject: [PATCH 008/151] muse_glimmer: keep a repeated raw prompt's state so
  the next send resumes
 
 Raw completions keep a state only through the repeat log, which a family

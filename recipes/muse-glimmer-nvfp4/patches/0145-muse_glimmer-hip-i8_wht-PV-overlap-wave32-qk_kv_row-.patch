@@ -1,7 +1,7 @@
 From e180b25d3de7eee1569d3dcae6bd3de77c772f48 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 18:47:12 +0700
-Subject: [PATCH 145/146] muse_glimmer hip: i8_wht PV overlap, wave32
+Subject: [PATCH 145/151] muse_glimmer hip: i8_wht PV overlap, wave32
  qk_kv_row, and prompt hipGraph capture
 
 - i8_wht prefill attention: interleave b=2,3 ds_load_2addr_b64 with b=1 PV WMMAs, split v2_lo/v2_hi base pointers, two-pass xf[8] epilogue, and derived scale_log2 (private scratch 16 B -> 12 B; full-460K sustained 151.1 -> 155.3 T/s, 79.6% of phys_i8<5>, -4.04 s)

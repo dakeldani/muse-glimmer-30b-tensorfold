@@ -1,7 +1,7 @@
 From 45e5c0199420021e6841c7c839c2646cb9c15c93 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:49:41 +0700
-Subject: [PATCH 017/146] muse_glimmer drafter: top-16 candidates in two
+Subject: [PATCH 017/151] muse_glimmer drafter: top-16 candidates in two
  launches
 
 tf_fn_df2_topk16 scanned each 202048-logit row with one block, 15 blocks on 48

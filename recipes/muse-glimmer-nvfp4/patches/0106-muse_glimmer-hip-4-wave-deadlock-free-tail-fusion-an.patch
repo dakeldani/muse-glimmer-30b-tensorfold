@@ -1,7 +1,7 @@
 From 2052e28ef7a95bc3718b318861c5a4e7766416ce Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:23:53 +0700
-Subject: [PATCH 106/146] muse_glimmer/hip: 4-wave deadlock-free tail fusion
+Subject: [PATCH 106/151] muse_glimmer/hip: 4-wave deadlock-free tail fusion
  and 256-row x16 verify
 
 ---

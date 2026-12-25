@@ -1,7 +1,7 @@
 From 8681570a4a400d909907e5ae78745c88c6e80293 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 20:19:43 +0700
-Subject: [PATCH 101/146] hip(muse_glimmer): restore r3 batched V prefetch in
+Subject: [PATCH 101/151] hip(muse_glimmer): restore r3 batched V prefetch in
  BF16 attention; keep 2-buf sK in f8mm
 
 On-device gfx1201 microbench racing showed interleaving vc[j]=vf(b+1,j) inside the WMMA loop serialized VMEM latency and regressed BF16 131K global attention (118.5 -> 80.5 TF) and f8mm (172.4 -> 78.0 TF). Restore r3 batched V prefetch + 16 KiB sK for BF16/FP8-KV attention (118.5 TF global 131K, 91.5 TF SWA) while keeping double-buffered sK[2]/sS[2] (halving barriers) in attention_f8mm.hpp (173.3 TF global 131K, 141.3 TF SWA 8K, beating r3 across all 6 cells). Refresh gfx1201 f8mm record (V=240 S=70 LDS=17440 priv=112).

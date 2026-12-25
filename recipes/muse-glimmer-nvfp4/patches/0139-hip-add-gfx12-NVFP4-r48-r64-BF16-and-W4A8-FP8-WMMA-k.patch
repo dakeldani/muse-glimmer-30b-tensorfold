@@ -1,7 +1,7 @@
 From 0694bf6989a0aa52b7eeb8551fbca3983e311bd0 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 13:51:12 +0700
-Subject: [PATCH 139/146] hip: add gfx12 NVFP4 r48/r64 BF16 and W4A8 FP8 WMMA
+Subject: [PATCH 139/151] hip: add gfx12 NVFP4 r48/r64 BF16 and W4A8 FP8 WMMA
  kernels for drafter
 
 Add exact BF16 tf_nv4_r48 and tf_nv4_r64 kernels (33..64 rows, bit-exact

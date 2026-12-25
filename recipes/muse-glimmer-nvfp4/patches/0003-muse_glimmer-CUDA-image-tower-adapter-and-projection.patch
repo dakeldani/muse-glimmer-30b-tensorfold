@@ -1,7 +1,7 @@
 From a864540b4e5b81ab0f5048eb793a39305b233859 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 22:52:54 +0700
-Subject: [PATCH 003/146] muse_glimmer: CUDA image tower, adapter and
+Subject: [PATCH 003/151] muse_glimmer: CUDA image tower, adapter and
  projection, with the prompt splice plan
 
 The checkpoint's MXFP8 and W4A16 NVFP4 vision projections decode to bf16 at load;

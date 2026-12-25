@@ -1,7 +1,7 @@
 From c1caac57246c4fd0f46b792f8522e249cfd75d9a Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 22:33:18 +0700
-Subject: [PATCH 048/146] server: recipient calls named in the template's
+Subject: [PATCH 048/151] server: recipient calls named in the template's
  tool.function form reach the offered function
 
 Muse Glimmer's template shows tool calls as `to=tool.function` with

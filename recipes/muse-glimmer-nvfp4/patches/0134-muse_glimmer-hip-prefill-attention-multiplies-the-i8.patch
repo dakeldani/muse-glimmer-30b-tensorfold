@@ -1,7 +1,7 @@
 From 8b99366a637ce1252f97a07a487fc06a7d66870b Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 22:05:13 +0700
-Subject: [PATCH 134/146] muse_glimmer hip: prefill attention multiplies the
+Subject: [PATCH 134/151] muse_glimmer hip: prefill attention multiplies the
  i8_wht cache's codes in INT8
 
 The global prefill unpacked every K and V page to BF16 and ran at 79 T/s. It now

@@ -1,7 +1,7 @@
 From ee230cd72c2f1487422ef50ae17d2c2810573299 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 21:28:04 +0700
-Subject: [PATCH 110/146] hip: record ReleaseFast VGPR counts for DTVB1 d64 and
+Subject: [PATCH 110/151] hip: record ReleaseFast VGPR counts for DTVB1 d64 and
  d128
 
 ---

@@ -1,7 +1,7 @@
 From c3c1a20662ea66a678534bfe672ec548cb423455 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 03:26:52 +0700
-Subject: [PATCH 023/146] muse_glimmer: prompt down projection stays W4A16
+Subject: [PATCH 023/151] muse_glimmer: prompt down projection stays W4A16
 
 W4A4 down misses the activation-format bar: last-row KL against W4A16 is
 0.028 over 24 natural prompts of 0.6-10K tokens (0.025 allowed), while W4A4

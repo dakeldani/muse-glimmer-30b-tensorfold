@@ -1,7 +1,7 @@
 From e1a9f923473bd6c5689fb405902ce0733d21c0eb Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:45:41 +0700
-Subject: [PATCH 054/146] muse_glimmer: native HIP text family (ModelOpt NVFP4
+Subject: [PATCH 054/151] muse_glimmer: native HIP text family (ModelOpt NVFP4
  W4A16, ring and global caches)
 
 ---

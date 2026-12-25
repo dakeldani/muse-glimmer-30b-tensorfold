@@ -1,7 +1,7 @@
 From 0ccccb3ce7ce57f236c510df48123f419d74fed1 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:50:02 +0700
-Subject: [PATCH 107/146] hip: fuse drafter NVFP4 group/SwiGLU projections and
+Subject: [PATCH 107/151] hip: fuse drafter NVFP4 group/SwiGLU projections and
  split-vocab top-k
 
 ---

@@ -1,7 +1,7 @@
 From 2c05d07f4d3e6b9ecf4919aea5e8a165e45ff1fa Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:10:11 +0700
-Subject: [PATCH 043/146] muse_glimmer: post-attention norm joins the two-term
+Subject: [PATCH 043/151] muse_glimmer: post-attention norm joins the two-term
  pre-FFN launch
 
 tf_mg4_rms_add_rms_quant2 runs tf_rms_rows_bf16 on the attention output

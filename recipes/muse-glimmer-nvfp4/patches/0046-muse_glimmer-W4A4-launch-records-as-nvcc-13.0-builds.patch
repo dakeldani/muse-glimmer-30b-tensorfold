@@ -1,7 +1,7 @@
 From 050eb49c93773832ebbe4b20a729902738f77f87 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 01:03:45 +0700
-Subject: [PATCH 046/146] muse_glimmer: W4A4 launch records as nvcc 13.0 builds
+Subject: [PATCH 046/151] muse_glimmer: W4A4 launch records as nvcc 13.0 builds
  them (gemm_narrow 198, gemm_swiglu 215, gemm2_swiglu 208, rms_add_rms_quant2
  128)
 

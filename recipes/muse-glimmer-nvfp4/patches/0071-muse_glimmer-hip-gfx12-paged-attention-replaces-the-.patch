@@ -1,7 +1,7 @@
 From c86d0e09470d6028359594fe02885bf3e0d65e4f Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:45:51 +0700
-Subject: [PATCH 071/146] muse_glimmer hip: gfx12 paged attention replaces the
+Subject: [PATCH 071/151] muse_glimmer hip: gfx12 paged attention replaces the
  scalar split-K and 1 KiB slots
 
 tf_mg_qk writes the normed, rotated q and k rows to scratch; tf_mg_kv_write_bf16 puts k and v into

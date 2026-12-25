@@ -1,7 +1,7 @@
 From f4dcdba2336d2dcb82fd929f4c81131733066a4a Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:41:24 +0700
-Subject: [PATCH 076/146] muse_glimmer: fp8 attention zeroes masked keys'
+Subject: [PATCH 076/151] muse_glimmer: fp8 attention zeroes masked keys'
  V-scaled probabilities
 
 A key past the row or below its window can have an unwritten scale; zero

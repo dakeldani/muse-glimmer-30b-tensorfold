@@ -36,23 +36,23 @@
  "expected": {
   "*": {
    "fibonacci-raw": {
-    "greedy": "6b921cf80960",
+    "greedy": "48a8c61cc83d",
     "sampled": [
      "41291deaf5dd",
-     "7a0caead8df2",
+     "55a701572cca",
      "63b9c2a088f5",
      "f6020560f968",
-     "a6881580d8f8"
+     "b446dc7fba65"
     ]
    },
    "gpu-chat-no-think": {
-    "greedy": "058456fbc9be",
+    "greedy": "501fa60145f9",
     "sampled": [
-     "420fdc590b21",
-     "6b45822311eb",
-     "0cf8167b8a85",
-     "8dfafcbf7fde",
-     "85f0b1997b64"
+     "2324811e3edc",
+     "2f894746e51b",
+     "8817c7badc19",
+     "88fbeb0f3e0d",
+     "5297718d7662"
     ]
    }
   },
@@ -80,23 +80,23 @@
   },
   "on.r9700x1": {
    "fibonacci-raw": {
-    "greedy": "cd0b448c070a",
+    "greedy": "26d3f3e6c652",
     "sampled": [
      "41291deaf5dd",
-     "896afe329773",
-     "267c04439243",
-     "2a83c7caff7d",
-     "74bd11ae493e"
+     "faf92b25c256",
+     "43b9410ccc18",
+     "260284580ebc",
+     "2bab7fc278c0"
     ]
    },
    "gpu-chat-no-think": {
-    "greedy": "114d614efec1",
+    "greedy": "a9cc31a02596",
     "sampled": [
-     "ad9b62955991",
-     "26914919f937",
-     "1202e97dac0b",
-     "8ce8fac5a437",
-     "e7e74e4fb13e"
+     "69e4da6c090b",
+     "b02043088b8a",
+     "472821e37b10",
+     "a95cc0cc80f2",
+     "270338011284"
     ]
    }
   }

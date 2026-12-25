@@ -1,7 +1,7 @@
 From df2e0201427d7792468ef14ceb89fdba7bedea03 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:35:40 +0700
-Subject: [PATCH 085/146] hip: tf_embed_nvfp4, ModelOpt NVFP4 embedding rows
+Subject: [PATCH 085/151] hip: tf_embed_nvfp4, ModelOpt NVFP4 embedding rows
  through embedRows
 
 A ModelOpt checkpoint quantizes its embedding table as W4A16 NVFP4 (Muse

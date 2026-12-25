@@ -1,7 +1,7 @@
 From 1440862e490c678783aaea076ef55a89a7da7671 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 10:55:59 +0700
-Subject: [PATCH 131/146] muse_glimmer cuda: i8_wht prompt attention overlaps
+Subject: [PATCH 131/151] muse_glimmer cuda: i8_wht prompt attention overlaps
  key products with softmax
 
 tf_mg_pattn_gqa_128_i8_wht{,_gate} now runs the key products of tile t + 1

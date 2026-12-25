@@ -1,7 +1,7 @@
 From d56b787421d62aaeddd34379a38f15ea51c047dc Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 02:34:35 +0700
-Subject: [PATCH 010/146] server: pass a request's chat_template_kwargs to the
+Subject: [PATCH 010/151] server: pass a request's chat_template_kwargs to the
  template as variables
 
 The native server read only its own switches from chat_template_kwargs,

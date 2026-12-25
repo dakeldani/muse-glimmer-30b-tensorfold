@@ -1,7 +1,7 @@
 From 8f5466fc5b2f0206668c2792de970635d3e19a9a Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 17:15:48 +0700
-Subject: [PATCH 132/146] muse_glimmer cuda: FP8 E4M3 WHT-128 global KV cache
+Subject: [PATCH 132/151] muse_glimmer cuda: FP8 E4M3 WHT-128 global KV cache
  and warp-specialized prefill attention (fp8_wht)
 
 Adds two-plane WHT-128 FP8 E4M3 global KV cache (fp8_wht) as the default on sm_89+ alongside i8_wht and bf16. Includes tf_mg_qk_kv_fp8_wht, warp-specialized FP8 prefill GQA (tf_mg_pattn_gqa_128_fp8_wht and _gate), decode chunk attention (tf_mg_attn_chunk_segs_fp8), disk/snapshot support, kernel contract records, and full gate 1-4 contract tests.

@@ -1,7 +1,7 @@
 From 90f3c43da5e820922a1c17a4c34871279648f54d Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:51:23 +0700
-Subject: [PATCH 055/146] native hip: count muse_glimmer and its alias among
+Subject: [PATCH 055/151] native hip: count muse_glimmer and its alias among
  the capabilities
 
 ---

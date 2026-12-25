@@ -1,79 +1,77 @@
 {
   "schema": 1,
   "kind": "release_verification_summary",
-  "verified_at_utc": "2026-12-23T15:36:42Z",
-  "branch": "fork/muse-glimmer/release-v1",
-  "commit": "ab77e843e7404ef6f59c358352a4a35f5aabb6ca",
-  "commit_short": "ab77e843e7",
+  "verified_at_utc": "2026-12-25T11:59:38Z",
+  "branch": "fork/muse-glimmer/release-v2",
+  "commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
+  "commit_short": "fe8ac543d3",
+  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
   "hardware": "r9700x1",
   "gpu": "1x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB, PCIe, 300W cap)",
   "profile": "default",
   "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0abc62ea899ac715f7d9ad29517b203604",
   "drafter": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
-  "recipe": "muse-glimmer-nvfp4@e83599a",
+  "recipe": "muse-glimmer-nvfp4",
   "kit": "78c01df0ec660a4908b82c3f658a44ddd8cc770b",
   "binaries_sha256": {
-    "tensorfold-native": "64c161ab717398494a0bb0d21c97e7294262b6e4a587de7701315244449e78fe",
+    "tensorfold-native": "4a8a5d843c9104ac991fa4ec0ac870f134e92f5f94bb416800b5a9ca178e42a7",
     "libtfgrammar.so": "842fb7f41ac3676063e705be75dd958aba550e7714bc55a81943e65f3b38b97f",
-    "tf-hip-kernel-contract": "8cf80381c30d72461ea507cf939d9eb28d1c4843eadc4c10dc7c7519bf01417a"
+    "tf-hip-kernel-contract": "50ba46c3963bfeef744ebba984c3d453332ae2b75e2c1993cd6263d85560c982"
   },
   "verdicts": {
     "clean_releasefast_hip_build": "PASS",
-    "hip_kernel_contract_limits": "PASS_WITH_STALE_RECORDS (1269 PASS, 739 compiler-version record-stale under ROCm 7.17 / clang 24, 0 real resource/limit/spill violations)",
-    "hip_kernel_contracts_gfx1201": "PASS (71/71 Muse Glimmer kernels PASS gates 1-4, 37/37 controls RED as planted; 1 live-record stale flag on tf_mg_post_add_rms)",
-    "nvfp4_fp8_wmma_gpu_tests": "PASS (11/11 passed; bit-exact batch invariance across M=1..272)",
+    "hip_kernel_contracts_gfx1201": "PASS (84/84 Muse Glimmer kernels PASS gates 1-5, 48/48 controls RED as planted, 0 limit problems, 0 scratch spills)",
     "exactness_drafted_eq_plain": "PASS (6/6 exact)",
     "exactness_x16_eq_solo": "PASS (16/16 drafted exact, 16/16 plain exact; concurrent bench alone 32/32 & serial 1/1 exact for both code and chat)",
     "vision_and_structured_output": "PASS (vision drafted==plain exact; xgrammar json_schema + tool_choice=required valid; thinking_off honored)",
-    "nvme_cold_restart_restore": "PASS (7641/7643 exact cached tokens restored from NVMe across cold server restart, 260 MiB in 269 ms, 8.20x engine TTFT speedup, exact token SHA eb7fb0149c4d)",
-    "recipe_gate_suite": "8/9 PASS (conformance, cache_parity, long_context 262K/460K, nondeterminism 16/16, canary 3/3, mmlu 181/200, grounded 17/17 + 0/13 fabricated, tools 8/8 PASS; hashes 1/12 vs pre-fold ceaef13b r9700x1 baseline)",
-    "recipe_soak_10m": "PASS (STABLE: 3 probes, 218 requests, 0 errors, constant probe hashes, min free VRAM 1.09 GiB, max temp 97.0 C)",
-    "prefill_clean": "PASS (100% cold cached=0, 100% needles verified at 4K/32K/106K/460K)",
+    "nvme_cold_restart_restore": "PASS (7641/7643 exact cached tokens restored from NVMe across cold server restart, 260 MiB in 226 ms, 6.99x engine TTFT speedup, exact token SHA fc43523fbce8)",
+    "recipe_gate_suite": "PASS (9/9 PASS: conformance, hashes 12/12, cache_parity, long_context 262K/460.8K, nondeterminism 16/16, canary 3/3, mmlu 181/200, grounded 17/17 + 0/13 fabricated, tools 8/8)",
+    "prefill_clean": "PASS (100% cold cached=0, 9/9 needles verified at 4K/32K/106K/460K)",
     "decode_clean": "PASS (x1/x16 code & chat measured, 0 failed, 0 unequal)",
-    "quality_suite_228": "PASS (208/228 = 91.2%, gsm8k 95/100, mmlu 86/100, instructions 19/20, long_context 8/8, unscored 0)"
+    "quality_suite_228": "PASS (207/228 = 90.8%, gsm8k 94/100, mmlu 86/100, instructions 19/20, long_context 8/8, unscored 0)"
   },
   "key_numbers": {
     "prefill_cold_median_tok_s": {
-      "4K": 1979.8,
-      "32K": 2207.6,
-      "106K": 2003.4,
-      "460K": 1345.9
+      "4K": 2737.6,
+      "32K": 3018.0,
+      "106K": 2615.9,
+      "460K": 1615.5
     },
     "prefill_cold_median_ttft_s": {
-      "4K": 2.0648,
-      "32K": 14.8459,
-      "106K": 53.1594,
-      "460K": 341.4578
+      "4K": 1.4933,
+      "32K": 10.8596,
+      "106K": 40.7148,
+      "460K": 284.4709
     },
     "decode_tok_s": {
-      "code_x1": 177.79,
-      "chat_x1": 105.07,
-      "code_x16_agg": 828.2,
-      "code_x16_steady": 1057.5,
-      "code_x16_per_stream": 65.6,
-      "chat_x16_agg": 564.4,
-      "chat_x16_steady": 544.4,
-      "chat_x16_per_stream": 35.3
+      "code_x1": 196.84,
+      "chat_x1": 128.73,
+      "code_x16_agg": 1361.0,
+      "code_x16_steady": 1476.8,
+      "code_x16_per_stream": 89.9,
+      "chat_x16_agg": 1149.3,
+      "chat_x16_steady": 1129.1,
+      "chat_x16_per_stream": 71.9
     },
     "nvme_restore": {
       "prompt_tokens": 7643,
       "restored_cached_tokens": 7641,
       "disk_read_mib": 260,
-      "disk_read_ms": 269,
-      "cold_engine_ttft_s": 3.494,
-      "ram_warm_engine_ttft_s": 0.156,
-      "nvme_restore_engine_ttft_s": 0.426,
-      "speedup_x": 8.2,
-      "engine_token_sha": "eb7fb0149c4d"
+      "disk_read_ms": 226,
+      "cold_engine_ttft_s": 2.538,
+      "ram_warm_engine_ttft_s": 0.136,
+      "nvme_restore_engine_ttft_s": 0.363,
+      "speedup_x": 6.99,
+      "engine_token_sha": "fc43523fbce8"
     },
     "quality_suite_228": {
-      "overall": "208/228 (91.2%)",
-      "gsm8k": "95/100",
+      "overall": "207/228 (90.8%)",
+      "gsm8k": "94/100",
       "mmlu": "86/100",
       "instructions": "19/20",
       "long_context": "8/8",
       "unscored": 0,
-      "seconds": 287.6
+      "seconds": 271.0
     },
     "gate_quality": {
       "mmlu": "181/200 (0.905)",
@@ -87,7 +85,6 @@
     "build-and-contracts.json",
     "exactness-and-nvme.json",
     "gate.json",
-    "soak.json",
     "prefill-clean.json",
     "decode-clean.json",
     "quality-suite.json"

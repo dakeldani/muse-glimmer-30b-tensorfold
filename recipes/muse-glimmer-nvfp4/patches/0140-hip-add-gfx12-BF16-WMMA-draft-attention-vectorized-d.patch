@@ -1,7 +1,7 @@
 From 9b730221e496b90c13bf0f1c59a01827d57bbff3 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 14:51:11 +0700
-Subject: [PATCH 140/146] hip: add gfx12 BF16 WMMA draft attention, vectorized
+Subject: [PATCH 140/151] hip: add gfx12 BF16 WMMA draft attention, vectorized
  dyn_conv, and zero-LDS rms
 
 Three lossless drafter and shared-op kernel improvements for gfx12 (zero

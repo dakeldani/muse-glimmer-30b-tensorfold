@@ -1,7 +1,7 @@
 From 0accd9f57a6b945590d6ce0adc58d25267958a60 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 16:21:22 +0700
-Subject: [PATCH 036/146] muse_glimmer: TF_MG_ATTN4=qkvg|o, one attention
+Subject: [PATCH 036/151] muse_glimmer: TF_MG_ATTN4=qkvg|o, one attention
  projection on two-term rows
 
 ---

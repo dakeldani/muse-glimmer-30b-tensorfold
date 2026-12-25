@@ -1,7 +1,7 @@
 From 87c6b9638be7fb90d8c2d426b14160b4ee88ec7e Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 22:42:18 +0700
-Subject: [PATCH 113/146] contract records: gfx942 pins match the folded table;
+Subject: [PATCH 113/151] contract records: gfx942 pins match the folded table;
  tf_embed_nvfp4's measured gfx942 row
 
 ---

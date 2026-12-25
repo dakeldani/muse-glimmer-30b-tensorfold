@@ -1,7 +1,7 @@
 From 2ed7f1de599460d0938a74b976b9f7b3c71bc6f4 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:42:51 +0700
-Subject: [PATCH 044/146] muse_glimmer: --precision picks the prompt FFN's math
+Subject: [PATCH 044/151] muse_glimmer: --precision picks the prompt FFN's math
  at load
 
 --precision checkpoint serves one-term W4A4 gate|up on the checkpoint's

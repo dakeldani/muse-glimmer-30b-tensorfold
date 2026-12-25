@@ -1,7 +1,7 @@
 From b7cd398d16225ce0d7f5d465dd0249ead1c41a25 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:49:12 +0700
-Subject: [PATCH 038/146] muse_glimmer: pre-FFN add and RMS norm hand gate|up
+Subject: [PATCH 038/151] muse_glimmer: pre-FFN add and RMS norm hand gate|up
  its two-term rows
 
 With TF_MG_MLP4=two the prompt pass ran tf_add_rms_rows_bf16h_f32w and then

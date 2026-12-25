@@ -1,7 +1,7 @@
 From 6c9ba1243946deceec7dffe943a3133f90de5e4b Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:47:15 +0700
-Subject: [PATCH 039/146] contract: tf_mg4_add_rms_quant2 bit-equal to the norm
+Subject: [PATCH 039/151] contract: tf_mg4_add_rms_quant2 bit-equal to the norm
  and two-term quantizer
 
 Register the fused pre-FFN add, RMS norm and two-term NVFP4 rows under the

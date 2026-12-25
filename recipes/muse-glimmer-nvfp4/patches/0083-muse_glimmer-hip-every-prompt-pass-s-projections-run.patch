@@ -1,7 +1,7 @@
 From 45fdcdc07545b68c27a542e02a0a9bd387f6da8e Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 22:14:46 +0700
-Subject: [PATCH 083/146] muse_glimmer hip: every prompt pass's projections run
+Subject: [PATCH 083/151] muse_glimmer hip: every prompt pass's projections run
  the prompt GEMM
 
 The GEMM for passes past 128 rows made a row's bits depend on its pass's size,

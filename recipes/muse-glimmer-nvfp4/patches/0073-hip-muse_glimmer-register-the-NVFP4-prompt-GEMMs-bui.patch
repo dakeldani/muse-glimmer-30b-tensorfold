@@ -1,7 +1,7 @@
 From 4ebcea0a3a630223ed659172dae2efbeb53da4d5 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 19:18:54 +0700
-Subject: [PATCH 073/146] hip(muse_glimmer): register the NVFP4 prompt GEMMs
+Subject: [PATCH 073/151] hip(muse_glimmer): register the NVFP4 prompt GEMMs
  (build group, launches, contract)
 
 The kernels of muse_glimmer/nvfp4_prefill.hip join the HIP build as group

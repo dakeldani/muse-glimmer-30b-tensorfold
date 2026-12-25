@@ -1,7 +1,7 @@
 From 976c0878e3b38e58bfaa7d5b5934e991d556145a Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:03:07 +0700
-Subject: [PATCH 087/146] muse_glimmer hip: --drafter takes the DFlash-2
+Subject: [PATCH 087/151] muse_glimmer hip: --drafter takes the DFlash-2
  assistant
 
 A tap ring a cache slot, filled by the engine's tap hook from every forward

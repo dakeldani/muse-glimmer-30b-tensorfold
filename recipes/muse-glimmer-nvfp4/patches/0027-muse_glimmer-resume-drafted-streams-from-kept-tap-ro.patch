@@ -1,7 +1,7 @@
 From 8f2596a7f72a31ea9a7cb7172210546ab62866a4 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 08:45:45 +0700
-Subject: [PATCH 027/146] muse_glimmer: resume drafted streams from kept tap
+Subject: [PATCH 027/151] muse_glimmer: resume drafted streams from kept tap
  rows, not a re-run
 
 A drafted resume re-ran the restored prompt rows the DFlash-2 drafter reads

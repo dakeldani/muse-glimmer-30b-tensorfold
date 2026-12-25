@@ -1,7 +1,7 @@
 From 303b507d82a746df7e2ed93e8aaf033e6c8e8e71 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 05:34:45 +0700
-Subject: [PATCH 005/146] contract: muse_glimmer_vision launches and
+Subject: [PATCH 005/151] contract: muse_glimmer_vision launches and
  head-dim-96 vision attention
 
 Records and gate tests for the seven new launches: position taps, 2-D

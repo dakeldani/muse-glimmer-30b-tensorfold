@@ -18,20 +18,20 @@
   },
   "engine": {
     "name": "cuda",
-    "rev": "ab77e843e7404ef6f59c358352a4a35f5aabb6ca",
-    "tree": "0eea3aedaccf9455678222b5c932bb77f5c40354",
-    "series": 0
+    "rev": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
+    "tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
+    "series": 151
   },
   "target": "default",
-  "written": "2026-12-23T15:36:03Z",
+  "written": "2026-12-25T12:56:37Z",
   "mock": false,
   "results": [
     {
       "gate": "conformance",
       "passed": true,
-      "line": "7 passed of drafted, repeat, concurrent, resumed, refusals, cancel, evict; evict on the disk-tier-off server; 7/7 plants red",
+      "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
       "skipped": false,
-      "seconds": 608.0968473450048,
+      "seconds": 392.3807143520098,
       "metrics": {}
     },
     {
@@ -39,15 +39,15 @@
       "passed": true,
       "line": "12/12 equal; red with every seed moved",
       "skipped": false,
-      "seconds": 125.38667317398358,
+      "seconds": 102.31132936105132,
       "metrics": {}
     },
     {
       "gate": "cache_parity",
       "passed": true,
-      "line": "resumed == fresh (45c79fd2d4b6, cached 236 tokens)",
+      "line": "resumed == fresh (37aee9b81b79, cached 236 tokens)",
       "skipped": false,
-      "seconds": 1.8628992410376668,
+      "seconds": 2.0256851729936898,
       "metrics": {}
     },
     {
@@ -55,7 +55,7 @@
       "passed": true,
       "line": "262144 (4b7a8eac3bc3), 460800 (83f3bac5c4ed)",
       "skipped": false,
-      "seconds": 1010.2801676039817,
+      "seconds": 878.0818360489793,
       "metrics": {}
     },
     {
@@ -63,7 +63,7 @@
       "passed": true,
       "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
       "skipped": false,
-      "seconds": 7.122300639981404,
+      "seconds": 4.6660270490683615,
       "metrics": {}
     },
     {
@@ -71,17 +71,17 @@
       "passed": true,
       "line": "3/3 probes",
       "skipped": false,
-      "seconds": 1.8956700419075787,
+      "seconds": 1.8901984269032255,
       "metrics": {}
     },
     {
       "gate": "mmlu",
       "passed": true,
-      "line": "182/200 right (0.910, bar 0.7)",
+      "line": "179/200 right (0.895, bar 0.7)",
       "skipped": false,
-      "seconds": 482.56029268400744,
+      "seconds": 393.0662038989831,
       "metrics": {
-        "right": 182,
+        "right": 179,
         "total": 200
       }
     },
@@ -90,7 +90,7 @@
       "passed": true,
       "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
       "skipped": false,
-      "seconds": 47.40780870697927,
+      "seconds": 43.632082942989655,
       "metrics": {
         "right": 17,
         "fabricated": 0,
@@ -104,11 +104,38 @@
       "passed": true,
       "line": "8/8 chains",
       "skipped": false,
-      "seconds": 35.94284495303873,
+      "seconds": 29.923007728997618,
       "metrics": {
         "passed": 8,
         "chains": 8
       }
+    }
+  ],
+  "tested_engine": {
+    "branch": "fork/muse-glimmer/release-v2",
+    "commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
+    "tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
+    "binary_sha256": "a99db780498d16cc3a77efff61f01fe4353cf7304280060e68853ce2c0de469c",
+    "note": "Combined from two back-to-back kit gate runs against the same release-v2 binary (fast 8 gates + long_context 262K/460.8K); 9/9 gates passed."
+  },
+  "summary": {
+    "passed_gates": 9,
+    "total_gates": 9,
+    "skipped_gates": 0,
+    "total_seconds": 1847.98
+  },
+  "long_context_rows": [
+    {
+      "size": 262144,
+      "fresh": "4b7a8eac3bc3",
+      "resumed": "4b7a8eac3bc3",
+      "cached_tokens": 261992
+    },
+    {
+      "size": 460800,
+      "fresh": "83f3bac5c4ed",
+      "resumed": "83f3bac5c4ed",
+      "cached_tokens": 460560
     }
   ]
 }

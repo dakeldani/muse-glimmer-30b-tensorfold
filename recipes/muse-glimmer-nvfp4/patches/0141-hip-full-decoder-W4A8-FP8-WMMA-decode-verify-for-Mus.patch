@@ -1,7 +1,7 @@
 From 56c159f698ca04e77c4e1c6c223af9ca4e39ca0b Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 18:48:21 +0700
-Subject: [PATCH 141/146] hip: full-decoder W4A8 FP8 WMMA decode/verify for
+Subject: [PATCH 141/151] hip: full-decoder W4A8 FP8 WMMA decode/verify for
  Muse-Glimmer on gfx12
 
 Move the Muse-Glimmer 1.5 30B NVFP4 HIP decoder decode/verify path onto

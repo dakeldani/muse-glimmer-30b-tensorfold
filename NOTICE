@@ -17,7 +17,7 @@ Third-Party Model and Software Notices
 2. TensorFold Inference Engine
    Source: https://github.com/ashhart/TensorFold
    License: Apache License, Version 2.0
-   The release-v1 patch series builds on upstream TensorFold commit
+   The release-v2 patch series builds on upstream TensorFold commit
    c7c270d1652f30851310bdcef40ce1abda8afd3b and includes initial CUDA
    muse_glimmer family scaffolding authored by Christopher Swenor (PR #10478,
    Apache-2.0).

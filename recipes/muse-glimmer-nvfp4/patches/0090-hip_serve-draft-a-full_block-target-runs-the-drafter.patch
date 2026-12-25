@@ -1,7 +1,7 @@
 From c37d1ff3e15a743e11574c1b37b77b353a05773e Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:26:03 +0700
-Subject: [PATCH 090/146] hip_serve draft: a full_block target runs the
+Subject: [PATCH 090/151] hip_serve draft: a full_block target runs the
  drafter's whole noise block at every depth; Muse Glimmer's does
 
 The HIP drafter sized a frame to its deepest hold (depth + 1 rows), so a

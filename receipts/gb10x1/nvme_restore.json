@@ -1,7 +1,7 @@
 {
-  "release_branch": "fork/muse-glimmer/release-v1",
-  "engine_commit": "ab77e843e7404ef6f59c358352a4a35f5aabb6ca",
-  "engine_tree": "0eea3aedaccf9455678222b5c932bb77f5c40354",
+  "release_branch": "fork/muse-glimmer/release-v2",
+  "engine_commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
+  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
   "hardware": "gb10x1",
   "gpu_sku": "NVIDIA GB10",
   "sm": "sm_121",
@@ -10,163 +10,146 @@
   "model_rev": "10be8b0abc62ea899ac715f7d9ad29517b203604",
   "drafter": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
   "profile": "default",
-  "date": "2026-12-23",
+  "date": "2026-12-25",
   "kind": "nvme_prompt_cache_restore",
   "cases": {
     "chat_32k_multiturn": {
       "cold_oracle": {
-        "wall_s": 15.975,
-        "prompt_tokens": 33020,
+        "wall_s": 12.098,
+        "prompt_tokens": 33003,
         "cached_tokens": 0,
-        "completion_tokens": 146,
-        "content_len": 393,
-        "reasoning_len": 289,
-        "output_sha12": "e228ff3c5d29",
-        "server_sha": "ede9e846c0a6"
+        "completion_tokens": 32,
+        "output_sha12": "e3b0c44298fc",
+        "engine_ttft_s": 11.406,
+        "server_sha": "efde8cc30b83"
       },
       "boot1_populate": {
-        "wall_s": 13.092,
-        "prompt_tokens": 32992,
+        "wall_s": 11.588,
+        "prompt_tokens": 32983,
         "cached_tokens": 0,
         "completion_tokens": 8,
-        "content_len": 0,
-        "reasoning_len": 30,
-        "output_sha12": "c2c280a9a686",
-        "server_sha": "0c54cf637460"
+        "output_sha12": "e3b0c44298fc"
       },
       "boot2_nvme_restore": {
-        "wall_s": 6.145,
-        "prompt_tokens": 33020,
-        "cached_tokens": 32990,
-        "completion_tokens": 146,
-        "content_len": 393,
-        "reasoning_len": 289,
-        "output_sha12": "e228ff3c5d29",
-        "server_sha": "ede9e846c0a6"
+        "wall_s": 3.521,
+        "prompt_tokens": 33003,
+        "cached_tokens": 32981,
+        "completion_tokens": 32,
+        "output_sha12": "e3b0c44298fc",
+        "engine_ttft_s": 2.854,
+        "imprint_read_mib": 418,
+        "imprint_read_ms": 2600,
+        "server_sha": "efde8cc30b83"
+      }
+    },
+    "chat_106k_multiturn": {
+      "cold_oracle": {
+        "wall_s": 43.77,
+        "prompt_tokens": 106169,
+        "cached_tokens": 0,
+        "completion_tokens": 32,
+        "output_sha12": "e3b0c44298fc",
+        "engine_ttft_s": 42.915,
+        "server_sha": "f8646c3e9d50"
+      },
+      "boot1_populate": {
+        "wall_s": 43.625,
+        "prompt_tokens": 106149,
+        "cached_tokens": 149,
+        "completion_tokens": 8,
+        "output_sha12": "e3b0c44298fc"
+      },
+      "boot2_nvme_restore": {
+        "wall_s": 5.415,
+        "prompt_tokens": 106169,
+        "cached_tokens": 106147,
+        "completion_tokens": 32,
+        "output_sha12": "e3b0c44298fc",
+        "engine_ttft_s": 4.607,
+        "imprint_read_mib": 883,
+        "imprint_read_ms": 4267,
+        "server_sha": "f8646c3e9d50"
       }
     },
     "raw_32k_repeat": {
       "cold_oracle": {
-        "wall_s": 13.872,
+        "wall_s": 12.749,
         "prompt_tokens": 32823,
         "cached_tokens": 0,
         "completion_tokens": 32,
-        "content_len": 113,
         "output_sha12": "bd947981e4de",
+        "engine_ttft_s": 11.596,
         "server_sha": "53a7d6e92918"
       },
       "boot1_send1": {
-        "wall_s": 13.059,
+        "wall_s": 11.86,
         "prompt_tokens": 32823,
         "cached_tokens": 0,
         "completion_tokens": 8,
-        "content_len": 17,
-        "output_sha12": "d074054cd8f2",
-        "server_sha": "c16d4a505f1b"
+        "output_sha12": "d074054cd8f2"
       },
       "boot1_send2_keep": {
-        "wall_s": 14.049,
+        "wall_s": 11.941,
         "prompt_tokens": 32823,
         "cached_tokens": 0,
         "completion_tokens": 8,
-        "content_len": 17,
-        "output_sha12": "d074054cd8f2",
-        "server_sha": "c16d4a505f1b"
+        "output_sha12": "d074054cd8f2"
       },
       "boot2_nvme_restore": {
-        "wall_s": 2.798,
+        "wall_s": 3.359,
         "prompt_tokens": 32823,
         "cached_tokens": 32822,
         "completion_tokens": 32,
-        "content_len": 113,
         "output_sha12": "bd947981e4de",
+        "engine_ttft_s": 2.269,
+        "imprint_read_mib": 417,
+        "imprint_read_ms": 2157,
         "server_sha": "53a7d6e92918"
-      }
-    },
-    "raw_106k_repeat": {
-      "cold_oracle": {
-        "wall_s": 52.039,
-        "prompt_tokens": 105990,
-        "cached_tokens": 0,
-        "completion_tokens": 32,
-        "content_len": 167,
-        "output_sha12": "cb035275be51",
-        "server_sha": "8875bbd8c614"
-      },
-      "boot1_send1": {
-        "wall_s": 51.362,
-        "prompt_tokens": 105990,
-        "cached_tokens": 0,
-        "completion_tokens": 8,
-        "content_len": 39,
-        "output_sha12": "284ff3e58190",
-        "server_sha": "a4a41a26d82e"
-      },
-      "boot1_send2_keep": {
-        "wall_s": 51.264,
-        "prompt_tokens": 105990,
-        "cached_tokens": 0,
-        "completion_tokens": 8,
-        "content_len": 39,
-        "output_sha12": "284ff3e58190",
-        "server_sha": "a4a41a26d82e"
-      },
-      "boot2_nvme_restore": {
-        "wall_s": 5.522,
-        "prompt_tokens": 105990,
-        "cached_tokens": 105989,
-        "completion_tokens": 32,
-        "content_len": 167,
-        "output_sha12": "cb035275be51",
-        "server_sha": "8875bbd8c614"
       }
     }
   },
   "checks": {
     "chat_32k_multiturn": {
       "passed": true,
-      "non_empty": true,
-      "text_parity": true,
       "server_sha_parity": true,
-      "cold_sha12": "e228ff3c5d29",
-      "warm_sha12": "e228ff3c5d29",
-      "cold_server_sha": "ede9e846c0a6",
-      "warm_server_sha": "ede9e846c0a6",
-      "prompt_tokens": 33020,
-      "cached_tokens": 32990,
-      "cold_wall_s": 15.975,
-      "restore_wall_s": 6.145,
-      "speedup": 2.6
+      "cold_server_sha": "efde8cc30b83",
+      "warm_server_sha": "efde8cc30b83",
+      "prompt_tokens": 33003,
+      "cached_tokens": 32981,
+      "cold_ttft_s": 11.406,
+      "restore_ttft_s": 2.854,
+      "ttft_speedup": 4.0,
+      "cold_wall_s": 12.098,
+      "restore_wall_s": 3.521,
+      "wall_speedup": 3.44
+    },
+    "chat_106k_multiturn": {
+      "passed": true,
+      "server_sha_parity": true,
+      "cold_server_sha": "f8646c3e9d50",
+      "warm_server_sha": "f8646c3e9d50",
+      "prompt_tokens": 106169,
+      "cached_tokens": 106147,
+      "cold_ttft_s": 42.915,
+      "restore_ttft_s": 4.607,
+      "ttft_speedup": 9.32,
+      "cold_wall_s": 43.77,
+      "restore_wall_s": 5.415,
+      "wall_speedup": 8.08
     },
     "raw_32k_repeat": {
       "passed": true,
-      "non_empty": true,
-      "text_parity": true,
       "server_sha_parity": true,
-      "cold_sha12": "bd947981e4de",
-      "warm_sha12": "bd947981e4de",
       "cold_server_sha": "53a7d6e92918",
       "warm_server_sha": "53a7d6e92918",
       "prompt_tokens": 32823,
       "cached_tokens": 32822,
-      "cold_wall_s": 13.872,
-      "restore_wall_s": 2.798,
-      "speedup": 4.96
-    },
-    "raw_106k_repeat": {
-      "passed": true,
-      "non_empty": true,
-      "text_parity": true,
-      "server_sha_parity": true,
-      "cold_sha12": "cb035275be51",
-      "warm_sha12": "cb035275be51",
-      "cold_server_sha": "8875bbd8c614",
-      "warm_server_sha": "8875bbd8c614",
-      "prompt_tokens": 105990,
-      "cached_tokens": 105989,
-      "cold_wall_s": 52.039,
-      "restore_wall_s": 5.522,
-      "speedup": 9.42
+      "cold_ttft_s": 11.596,
+      "restore_ttft_s": 2.269,
+      "ttft_speedup": 5.11,
+      "cold_wall_s": 12.749,
+      "restore_wall_s": 3.359,
+      "wall_speedup": 3.8
     }
   },
   "passed": true

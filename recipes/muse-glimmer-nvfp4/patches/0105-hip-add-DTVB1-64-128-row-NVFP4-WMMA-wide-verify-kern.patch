@@ -1,7 +1,7 @@
 From b405be4a397938c50c3ced47c22478cc6751d4d7 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:16:32 +0700
-Subject: [PATCH 105/146] hip: add DTVB1 64/128-row NVFP4 WMMA wide-verify
+Subject: [PATCH 105/151] hip: add DTVB1 64/128-row NVFP4 WMMA wide-verify
  kernels
 
 ---

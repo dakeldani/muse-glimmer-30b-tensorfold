@@ -1,7 +1,7 @@
 From 1843b39faacaeb322610b783896e1d5eb5fca998 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 19:00:13 +0700
-Subject: [PATCH 133/146] muse_glimmer cuda: add TF_MG_ATTN4=qgo (qg + o on
+Subject: [PATCH 133/151] muse_glimmer cuda: add TF_MG_ATTN4=qgo (qg + o on
  two-term W4A4) as default with MLP4=two
 
 Adds qgo mode to Attn4 (split q|gate + o on two-term W4A4 rows, k|v on W4A16) and makes it the default when TF_MG_MLP4=two (keeping W4A16 under --precision). Also adds qgo and fp8_wht parse cases to environment_muse_glimmer_valid.zig.

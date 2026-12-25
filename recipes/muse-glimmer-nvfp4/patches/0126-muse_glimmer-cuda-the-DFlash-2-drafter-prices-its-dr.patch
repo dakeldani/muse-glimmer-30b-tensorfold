@@ -1,7 +1,7 @@
 From 3c4216da92eb2f2921481414041293415953afc7 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 10:39:18 +0700
-Subject: [PATCH 126/146] muse_glimmer cuda: the DFlash-2 drafter prices its
+Subject: [PATCH 126/151] muse_glimmer cuda: the DFlash-2 drafter prices its
  drafts
 
 Each held draft reports its share of its row's candidate scores, so a shared round gives verify rows to the likeliest

@@ -1,29 +1,27 @@
-# Unified `release-v1` TensorFold Patch Series
+# Unified `release-v2` TensorFold Patch Series
 
-This directory holds the 146 linear `git format-patch` patches exported from the folded
-`muse-glimmer/release-v1` TensorFold branch. Both `[engine.cuda]` (`gb10x1`, `sm_121`) and
-`[engine.hip]` (`r9700x1`, `gfx1201`) apply this single series onto the same pinned upstream base.
+This directory holds the 151 linear `git format-patch` patches exported from the folded
+`muse-glimmer/release-v2` TensorFold branch (`fe8ac543d3baa79e9c943d96d92d98f8cb6a9692`).
+Both `[engine.cuda]` (`gb10x1`, `sm_121`) and `[engine.hip]` (`r9700x1`, `gfx1201`) apply
+this single series onto the same pinned upstream base.
 
 - **Upstream repository:** `https://github.com/ashhart/TensorFold.git`
 - **Pinned base commit:** `c7c270d1652f30851310bdcef40ce1abda8afd3b`
-- **Patch count:** `146` (`0001`–`0146`)
-- **Verified tree SHA:** `0eea3aedaccf9455678222b5c932bb77f5c40354`
+- **Patch count:** `151` (`0001`–`0151`)
+- **Verified tree SHA:** `05f5c7163d7abebfc2f2e3addbdb4168c531fa81`
 
 ## Highlights
 
-1. **Native CUDA `muse_glimmer` family (`0001`–`0055`, `0119`–`0134`):**
-   - ModelOpt mixed NVFP4 / W4A16 loader, paged KV engine, and native CUDA vision tower (`--vision`).
-   - Raw-prompt resume, NVMe disk prompt-cache persistence across restarts, and `chat_template_kwargs` forwarding.
-   - DFlash-2 assistant drafter (`x16` batching, dynamic draft pricing, one-term W4A4 drafter, BF16 MMA draft attention, CUDA graph precapture).
-   - Two-term W4A4 prompt & decode/verify FFN (`TF_MG_MLP4=two`, `TF_MG_DOWN4=two`), prompt attention (`TF_MG_ATTN4=qgo`), two-term W4A4 `lm_head`, 4,096-row prompt passes, SMEM fused norms, fused softcap argmax, and `d64w` verify tiles.
-   - 8-bit WHT-128 global NoPE KV cache (`fp8_wht` FP8 E4M3 default on `sm_89+` with warp-specialized prefill attention; `i8_wht` symmetric INT8 on `sm_80`/`sm_86`).
-   - Structured output via grammar-masked draws (`libtfgrammar.so` / xgrammar `v0.2.8`), thinking-off recipient replies (`self` messages returned as reasoning), and prefill decode sharing.
-2. **Native HIP `muse_glimmer` family (`0056`–`0118`, `0135`–`0146`):**
-   - Full native HIP `muse_glimmer` text & vision tower on RDNA4 (`gfx1201`), ModelOpt NVFP4 loader, and shared WHT-128 INT8 global KV page pool (`i8_wht`) with INT8 prefill attention (`qk_kv_row` wave32, LDS K+V staging, overlapped PV reads).
-   - gfx12 NVFP4 WMMA projections + full-decoder W4A8 FP8 WMMA decode/verify, pipelined tall BF16 prompt GEMMs (512-row blocks from 4,096 rows) and SwiGLU bands.
-   - DFlash-2 drafter on HIP (r48/r64 BF16 & W4A8 FP8 WMMA kernels, BF16 WMMA draft attention, batched absorb, decode/verify/prompt HIP graph precapture).
-   - Pinned host RAM prompt-state cache (`--checkpoint-slots 64`, `--prompt-cache-gib 16`) over NVMe disk offload (`--prompt-cache-disk`), plus `--decode-share` for low-latency concurrent chats during long prompt fills.
-   - Release lean splits, formatting, and CUDA/HIP host test alignment (`0146`).
+1. **`release-v2` Unified Fold (`0147`–`0151`):**
+   - `0147` (`spark-prefill3`): Fused QKVG prompt projection, FP8 WHT-128 Q2 global & window prompt attention (`muse_glimmer_kv8_q2`), and Pair2+Last-K fused RMS norm on CUDA (`+13%` to `+33%` cold prefill `4K`–`450K`).
+   - `0148` (`spark-x16`): DFlash-2 tree verify, FP8 WHT-128 decode & tree segment attention, FSK + `head2` decode kernels, and M32 drafter (`+45.5%` `code.x1`, `+119.6%` `chat.x1`, `+48.4%` `code.x16` greedy, `+86.1%` `chat.x16` greedy).
+   - `0149` (`hip-r9700-prefill3`): FP8/INT8 W4A8 WMMA prompt GEMMs, zero-spill sliding-window attention (SWA), and lazy wide KV ring on HIP `gfx1201` (`+20%` to `+38%` cold prefill `4K`–`460K`).
+   - `0150` (`hip-r9700-x16`): M32 decode/verify, BLK256 FP8 WMMA, `verifyQ8`/`mergeQ8`, and staged snapshots on HIP `gfx1201` (`+10.7%` `code.x1`, `+22.5%` `chat.x1`, `+64.3%` `code.x16`, `+103.6%` `chat.x16`).
+   - `0151` (integration & Gate 5): Cross-branch CUDA/HIP integration alignment and refreshed `sm_121` (`nvcc 13.0`) + `gfx1201` (ROCm) Gate 5 kernel resource records (`0` limit problems across all `104` CUDA and `84` HIP contract kernels).
+2. **Native CUDA `muse_glimmer` base (`0001`–`0055`, `0119`–`0133`, `0146`):**
+   - ModelOpt mixed NVFP4 / W4A16 loader, paged KV engine, native CUDA vision tower (`--vision`), raw-prompt resume, NVMe disk prompt-cache persistence, `chat_template_kwargs`, DFlash-2 drafter, two-term W4A4 FFN/`lm_head`, 8-bit WHT-128 global NoPE KV cache (`fp8_wht` default on `sm_89+`; `i8_wht` fallback on `sm_80`/`sm_86`), and `xgrammar v0.2.8` constrained decoding.
+3. **Native HIP `muse_glimmer` base (`0056`–`0118`, `0134`–`0146`):**
+   - Full native HIP `muse_glimmer` text & vision tower on RDNA4 (`gfx1201`), ModelOpt NVFP4 loader, shared WHT-128 INT8 global KV page pool (`i8_wht`), DFlash-2 drafter with batched absorb & HIP graph precapture, pinned host RAM prompt cache (`--checkpoint-slots 64`, `--prompt-cache-gib 16`) over NVMe offload, and `--decode-share`.
 
 ## Manual Apply Check
 
@@ -32,5 +30,5 @@ git clone --filter=blob:none https://github.com/ashhart/TensorFold.git tf-check
 git -C tf-check checkout --detach c7c270d1652f30851310bdcef40ce1abda8afd3b
 git -C tf-check am --whitespace=nowarn /path/to/recipes/muse-glimmer-nvfp4/patches/*.patch
 git -C tf-check rev-parse HEAD^{tree}
-# Expected: 0eea3aedaccf9455678222b5c932bb77f5c40354
+# Expected: 05f5c7163d7abebfc2f2e3addbdb4168c531fa81
 ```

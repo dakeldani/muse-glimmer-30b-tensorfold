@@ -1,7 +1,7 @@
 From 2924bc51da4bdedb0bd09bae392c8a51b98762de Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 16:40:42 +0700
-Subject: [PATCH 121/146] muse_glimmer hip: the startup line names the memory
+Subject: [PATCH 121/151] muse_glimmer hip: the startup line names the memory
  reserve the page pool leaves
 
 The global pages grow until 1 GiB of the card is free. The startup line now says

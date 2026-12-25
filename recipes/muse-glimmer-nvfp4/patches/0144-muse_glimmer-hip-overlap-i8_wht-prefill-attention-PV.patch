@@ -1,7 +1,7 @@
 From 7546425d8756f95eeb8a097f30194ea8e07682ad Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 15:16:40 +0700
-Subject: [PATCH 144/146] muse_glimmer hip: overlap i8_wht prefill attention PV
+Subject: [PATCH 144/151] muse_glimmer hip: overlap i8_wht prefill attention PV
  reads and trim fast-path VALU
 
 The i8_wht prefill attention kernel uses local-memory workgroup barriers for LDS staging, folds the high-byte Q scale and int32-to-fp32 bit bias into the fast-path QK accumulators, splits softmax exp2 and two-way sums for dual-issue VALU with rcpf scaling, and schedules PV ds_load groups directly against WMMA. Scratch usage drops from 108 to 16 private bytes per lane on gfx1201.
