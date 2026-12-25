@@ -1,7 +1,7 @@
 From 8c1bb32b450e6ac5d7a9d5cdd1b4c11a3fe788c1 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 10:25:16 +0700
-Subject: [PATCH 115/146] muse_glimmer hip: an asked prompt cache leaves the
+Subject: [PATCH 115/151] muse_glimmer hip: an asked prompt cache leaves the
  room once; the pages grow into what the drafter measurably left
 
 ---

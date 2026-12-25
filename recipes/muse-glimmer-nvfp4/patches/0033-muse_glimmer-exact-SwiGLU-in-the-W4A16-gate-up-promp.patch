@@ -1,7 +1,7 @@
 From 979d4cb4449598a34a80c30673073078a8e300e5 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 09:25:28 +0700
-Subject: [PATCH 033/146] muse_glimmer: exact SwiGLU in the W4A16 gate|up
+Subject: [PATCH 033/151] muse_glimmer: exact SwiGLU in the W4A16 gate|up
  prompt GEMM
 
 The W4A16 prompt path runs gate|up as one prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_SWIGLU_ROWS>

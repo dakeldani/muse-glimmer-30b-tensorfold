@@ -1,7 +1,7 @@
 From 1b058362be7f25fd3e1bd7e14d1637b7f3ab799b Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:51:31 +0700
-Subject: [PATCH 069/146] hip(muse_glimmer): wire the gfx12 attention kernels
+Subject: [PATCH 069/151] hip(muse_glimmer): wire the gfx12 attention kernels
  and their contract
 
 Build muse_glimmer/attention.hip as the mg_attention group and bind its

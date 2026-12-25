@@ -1,7 +1,7 @@
 From b0282b91c8e50222c2101d3812197043a3c94378 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 04:29:08 +0700
-Subject: [PATCH 024/146] muse_glimmer: W4A4 down rows on per-token scales when
+Subject: [PATCH 024/151] muse_glimmer: W4A4 down rows on per-token scales when
  enabled
 
 The opt-in W4A4 down projection (prompt_down_w4a4) now quantizes its rows

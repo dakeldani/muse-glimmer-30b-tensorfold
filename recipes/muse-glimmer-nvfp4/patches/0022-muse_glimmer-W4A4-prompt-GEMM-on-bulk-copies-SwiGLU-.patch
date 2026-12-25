@@ -1,7 +1,7 @@
 From 4e4a4e605e7d62fcc8ace856bd3e3e8ffbaa5667 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 02:27:17 +0700
-Subject: [PATCH 022/146] muse_glimmer: W4A4 prompt GEMM on bulk copies, SwiGLU
+Subject: [PATCH 022/151] muse_glimmer: W4A4 prompt GEMM on bulk copies, SwiGLU
  paired in registers
 
 One warp row of eight warps a 128 x 256 tile, so each weight fragment is

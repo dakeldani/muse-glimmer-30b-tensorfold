@@ -1,31 +1,36 @@
-# Verification Receipts (`release-v1`)
+# Verification Receipts (`release-v2`)
 
-This directory holds sanitized `release-v1` verification receipt bundles for the unified TensorFold
-engine tree (`0eea3aedaccf9455678222b5c932bb77f5c40354`, commit `ab77e843e7`) across both shipped targets:
+This directory holds sanitized `release-v2` verification receipt bundles for the unified TensorFold
+engine tree (`05f5c7163d7abebfc2f2e3addbdb4168c531fa81`, commit `fe8ac543d3`, 151 linear patches over
+upstream `c7c270d1652f30851310bdcef40ce1abda8afd3b`) across both shipped targets:
 
 - [`gb10x1/`](gb10x1/) — 1x NVIDIA DGX Spark (`sm_121`, CUDA)
 - [`r9700x1/`](r9700x1/) — 1x AMD Radeon AI PRO R9700 (`gfx1201`, HIP)
 
 ## `tensorfold-recipe-kit` schema-1 receipts (`recipe results`)
 
-- `gb10x1/gate-default.json` — `recipe gate` (**9/9 PASS**, conformance, hashes, cache parity, long-context 262K/460.8K, nondeterminism 16/16, canary, MMLU-200 182/200, grounded 17/17 + 0/13 fabricated, tools 8/8)
-- `gb10x1/soak.json` — `recipe soak` (**STABLE**, 30 min, 7 probes, 489 requests, 0 errors)
-- `r9700x1/gate.json` — `recipe gate` (**8/9 PASS** against pre-fold `ceaef13b` hashes; deterministic `ab77e843e7` hashes recorded in `observed_hashes` and pinned in `recipes/muse-glimmer-nvfp4/gates/hashes.json` for 9/9)
-- `r9700x1/soak.json` — `recipe soak` (**STABLE**, 10 min, 3 probes, 218 requests, 0 errors)
+- `gb10x1/gate-default.json` — `recipe gate` (**9/9 PASS**: conformance, hashes 12/12, cache parity, long-context 262K/460.8K, nondeterminism 16/16, canary 3/3, MMLU-200 179/200, grounded 17/17 + 0/13 fabricated, tools 8/8)
+- `r9700x1/gate.json` — `recipe gate` (**9/9 PASS**: conformance, hashes 12/12, cache parity, long-context 262K/460.8K, nondeterminism 16/16, canary 3/3, MMLU-200 181/200, grounded 17/17 + 0/13 fabricated, tools 8/8)
 
 Regenerate and verify the automated results tables in both READMEs from the schema-1 kit receipts:
 
 ```sh
-recipe results receipts/*/gate*.json receipts/*/soak*.json --write README.md
-recipe results receipts/*/gate*.json receipts/*/soak*.json --write recipes/muse-glimmer-nvfp4/README.md
-recipe results receipts/*/gate*.json receipts/*/soak*.json --check README.md
-recipe results receipts/*/gate*.json receipts/*/soak*.json --check recipes/muse-glimmer-nvfp4/README.md
+recipe results receipts/*/gate*.json --write README.md
+recipe results receipts/*/gate*.json --write recipes/muse-glimmer-nvfp4/README.md
+recipe results receipts/*/gate*.json --check README.md
+recipe results receipts/*/gate*.json --check recipes/muse-glimmer-nvfp4/README.md
 ```
 
-## Supplementary `release-v1` verification bundles
+## Supplementary `release-v2` verification bundles
 
-Each target directory also includes sanitized build, kernel contract, exactness, NVMe cold-restart restore,
-clean cold prefill, decode (`x1` / `x16`), 228-item quality suite, and summary JSON receipts:
+Each target directory also includes sanitized build, kernel contract (Gates 1–5, 0 limit problems, 0 spills),
+exactness (`drafted == plain`, `x16 == solo`, vision, structured output), NVMe cold-restart restore,
+clean cold prefill (`4K`/`32K`/`106K`/`450K–460K`), decode (`x1`/`x16`), 228-item quality suite,
+and summary JSON receipts:
 
-- `gb10x1/`: `summary.json`, `build.json`, `contracts.json`, `exactness.json`, `nvme_restore.json`, `prefill.json`, `decode.json`, `quality_suite.json`
-- `r9700x1/`: `summary.json`, `build-and-contracts.json`, `exactness-and-nvme.json`, `prefill-clean.json`, `decode-clean.json`, `quality-suite.json`
+- `gb10x1/`: `summary.json`, `build.json`, `contracts.json`, `exactness.json`, `nvme_restore.json`, `prefill.json`, `decode.json`, `quality_suite.json`, `gate-default.json`
+- `r9700x1/`: `summary.json`, `build-and-contracts.json`, `exactness-and-nvme.json`, `prefill-clean.json`, `decode-clean.json`, `quality-suite.json`, `gate.json`
+
+Prior `release-v1` stability soak receipts (30 min `STABLE`, 489 requests / 0 errors on `gb10x1`; 10 min
+`STABLE`, 218 requests / 0 errors on `r9700x1`) remain in git history on `release-v1` and are not
+re-labeled as `release-v2`.

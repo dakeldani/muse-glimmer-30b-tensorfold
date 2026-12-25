@@ -1,7 +1,7 @@
 From ecef7d89bba4f16691eb8e37eb2b806f2a52745d Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:39:33 +0700
-Subject: [PATCH 099/146] hip(muse_glimmer): fuse QK-norm/RoPE with
+Subject: [PATCH 099/151] hip(muse_glimmer): fuse QK-norm/RoPE with
  fragment-order KV page write
 
 Add tf_mg_qk_kv writing normed K and V straight into bf16 KV pages in attention.hpp fragment order (k_at / v_at), dropping 52 kv_write launches and global K round-trips per forward (non-bf16 KV caches keep qk + kv_write).

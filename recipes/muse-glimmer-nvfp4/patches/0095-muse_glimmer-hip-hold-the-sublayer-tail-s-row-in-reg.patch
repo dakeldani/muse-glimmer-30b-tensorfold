@@ -1,7 +1,7 @@
 From d69981bbc37070e2038c29c06fb41f4a80134755 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:24:11 +0700
-Subject: [PATCH 095/146] muse_glimmer hip: hold the sublayer tail's row in
+Subject: [PATCH 095/151] muse_glimmer hip: hold the sublayer tail's row in
  registers
 
 tf_mg_post_add_rms walked the 6656-wide row in a strided loop, one dependent

@@ -1,7 +1,7 @@
 From a159ae333f9ea2f2fd505550d500e358d26d04cd Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:00:45 +0700
-Subject: [PATCH 014/146] qmmf fix: lean comment and table forms
+Subject: [PATCH 014/151] qmmf fix: lean comment and table forms
 
 ---
  zig/kernels/cuda/qmmf_body.cuh | 3 +--

@@ -1,7 +1,7 @@
 From db3a1dff5a9f62fc448544627e88af819c3cdec4 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:31:34 +0700
-Subject: [PATCH 077/146] hip(muse_glimmer): bind the fp8 attention cache and
+Subject: [PATCH 077/151] hip(muse_glimmer): bind the fp8 attention cache and
  put it under the contract
 
 Bind tf_mg_attn_{prefill,decode,verify}_fp8 and tf_mg_kv_write_fp8: Pool

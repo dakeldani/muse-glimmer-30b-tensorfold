@@ -1,7 +1,7 @@
 {
-  "release_branch": "fork/muse-glimmer/release-v1",
-  "engine_commit": "ab77e843e7404ef6f59c358352a4a35f5aabb6ca",
-  "engine_tree": "0eea3aedaccf9455678222b5c932bb77f5c40354",
+  "release_branch": "fork/muse-glimmer/release-v2",
+  "engine_commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
+  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
   "hardware": "gb10x1",
   "gpu_sku": "NVIDIA GB10",
   "sm": "sm_121",
@@ -10,7 +10,7 @@
   "model_rev": "10be8b0abc62ea899ac715f7d9ad29517b203604",
   "drafter": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
   "profile": "default",
-  "date": "2026-12-23",
+  "date": "2026-12-25",
   "kind": "prefill_bench",
   "serve_flags": "--context 460800 --parallel 16 --prompt-cache-gib 0 --no-update-check --vision --drafter meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
   "depths": [
@@ -18,40 +18,40 @@
       "depth": "4K",
       "prompt_tokens": 4125,
       "cached_tokens": 0,
-      "ttft_s": 1.55,
-      "wall_s": 1.551,
-      "pp_tok_s": 2661.3,
-      "wall_tok_s": 2659.4,
+      "ttft_s": 1.241,
+      "wall_s": 1.243,
+      "pp_tok_s": 3323.9,
+      "wall_tok_s": 3319.3,
       "first_token_sha12": "ab5df625bc76"
     },
     {
       "depth": "32K",
       "prompt_tokens": 32823,
       "cached_tokens": 0,
-      "ttft_s": 13.309,
-      "wall_s": 13.31,
-      "pp_tok_s": 2466.2,
-      "wall_tok_s": 2466.0,
+      "ttft_s": 10.009,
+      "wall_s": 10.011,
+      "pp_tok_s": 3279.3,
+      "wall_tok_s": 3278.8,
       "first_token_sha12": "cdb4ee2aea69"
     },
     {
       "depth": "106K",
       "prompt_tokens": 105990,
       "cached_tokens": 0,
-      "ttft_s": 50.431,
-      "wall_s": 50.434,
-      "pp_tok_s": 2101.7,
-      "wall_tok_s": 2101.6,
-      "first_token_sha12": "bb4e56df6695"
+      "ttft_s": 42.197,
+      "wall_s": 42.2,
+      "pp_tok_s": 2511.8,
+      "wall_tok_s": 2511.6,
+      "first_token_sha12": "593d875cdfa5"
     },
     {
       "depth": "450K",
       "prompt_tokens": 449777,
       "cached_tokens": 0,
-      "ttft_s": 329.959,
-      "wall_s": 329.966,
-      "pp_tok_s": 1363.1,
-      "wall_tok_s": 1363.1,
+      "ttft_s": 291.734,
+      "wall_s": 291.74,
+      "pp_tok_s": 1541.7,
+      "wall_tok_s": 1541.7,
       "first_token_sha12": "1b16b1df538b"
     }
   ]

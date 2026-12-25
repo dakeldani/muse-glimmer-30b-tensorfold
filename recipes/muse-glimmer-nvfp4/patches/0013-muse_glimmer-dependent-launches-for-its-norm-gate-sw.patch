@@ -1,7 +1,7 @@
 From 88b39fb4c8898137be63f32d36f4a190af91afcd Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 23:58:43 +0700
-Subject: [PATCH 013/146] muse_glimmer: dependent launches for its norm, gate,
+Subject: [PATCH 013/151] muse_glimmer: dependent launches for its norm, gate,
  swiglu and qk rows
 
 The bf16 rms, addRmsH, swiglu, output-gate and tf_qk_rows_w kernels wait for

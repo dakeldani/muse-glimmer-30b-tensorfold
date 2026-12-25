@@ -1,7 +1,7 @@
 From 7ab6de3d65b36d725b1edffdd6809bc347a8051e Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:58:06 +0700
-Subject: [PATCH 075/146] muse_glimmer hip: prompt rows past 128 run the
+Subject: [PATCH 075/151] muse_glimmer hip: prompt rows past 128 run the
  mg_prefill GEMM on the WMMA records
 
 ---

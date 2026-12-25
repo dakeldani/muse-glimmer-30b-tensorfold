@@ -265,7 +265,7 @@ cmd_check() {
     zig_ver=$(zig version 2>/dev/null || true)
   fi
   if [ -n "$zig_ver" ]; then
-    say "zig: $zig_ver (release-v1 expects 0.17.0)"
+    say "zig: $zig_ver (release-v2 expects 0.17.0)"
   else
     warn "zig: not found (needed to build TensorFold; ./setup.sh prints install instructions)"
   fi

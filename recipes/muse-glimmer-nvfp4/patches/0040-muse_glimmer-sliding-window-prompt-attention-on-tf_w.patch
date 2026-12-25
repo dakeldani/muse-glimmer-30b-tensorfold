@@ -1,7 +1,7 @@
 From bde4bcd6b08c8688d7d353edfa48ee8ef7bbe9ad Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:22:27 +0700
-Subject: [PATCH 040/146] muse_glimmer: sliding-window prompt attention on
+Subject: [PATCH 040/151] muse_glimmer: sliding-window prompt attention on
  tf_wattn_gqa_128, fused residual norms
 
 tf_wattn_gqa_128 takes Muse Glimmer's sliding-layer prompt rows: 4 query

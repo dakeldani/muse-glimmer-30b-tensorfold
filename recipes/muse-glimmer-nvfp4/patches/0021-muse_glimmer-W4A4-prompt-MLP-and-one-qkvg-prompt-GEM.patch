@@ -1,7 +1,7 @@
 From 14717b80f2589d0cdb0a04a256e81d27236753a6 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 01:22:38 +0700
-Subject: [PATCH 021/146] muse_glimmer: W4A4 prompt MLP and one qkvg prompt
+Subject: [PATCH 021/151] muse_glimmer: W4A4 prompt MLP and one qkvg prompt
  GEMM
 
 Prompt passes run the MLP as the checkpoint was trained: NVFP4 rows times

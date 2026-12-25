@@ -1,7 +1,7 @@
 From 05ba141351f6676282e799d3870d9b7f6203c16c Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 02:37:09 +0700
-Subject: [PATCH 020/146] qmmf rows: one fitted row tile for 65 to 128 decode
+Subject: [PATCH 020/151] qmmf rows: one fitted row tile for 65 to 128 decode
  rows
 
 Split and unsplit NVFP4 decode calls of 65 to 128 rows (multi-stream drafted

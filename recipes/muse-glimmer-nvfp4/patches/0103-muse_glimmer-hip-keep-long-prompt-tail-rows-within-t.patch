@@ -1,7 +1,7 @@
 From 4c0d8b72e85f25297e82401bdb6aa3da767e0dbf Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:04:27 +0700
-Subject: [PATCH 103/146] muse_glimmer hip: keep long-prompt tail rows within
+Subject: [PATCH 103/151] muse_glimmer hip: keep long-prompt tail rows within
  tap_window in Taps.features
 
 ---

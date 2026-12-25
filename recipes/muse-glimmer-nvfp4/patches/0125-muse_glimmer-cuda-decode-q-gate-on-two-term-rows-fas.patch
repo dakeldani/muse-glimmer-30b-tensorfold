@@ -1,7 +1,7 @@
 From ccc16e818ec84ef6f185511c613070f10a3bea94 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 10:38:01 +0700
-Subject: [PATCH 125/146] muse_glimmer cuda: decode q|gate on two-term rows,
+Subject: [PATCH 125/151] muse_glimmer cuda: decode q|gate on two-term rows,
  faster tiles past 128 rows
 
 Decode rows take the prompt's TF_MG_ATTN4: q and gate on two-term W4A4 rows, [k | v] on W4A16 in one 32-row-tile call.

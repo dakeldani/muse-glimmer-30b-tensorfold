@@ -1,7 +1,7 @@
 From b13d4bdf20cae7c4c7f712ff66140a0eba0c712e Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 18:18:52 +0700
-Subject: [PATCH 064/146] muse_glimmer hip: every projection on the NVFP4 WMMA
+Subject: [PATCH 064/151] muse_glimmer hip: every projection on the NVFP4 WMMA
  records
 
 Projections are repacked once at load into the WMMA kernel's 2304 B records, one projection's stored

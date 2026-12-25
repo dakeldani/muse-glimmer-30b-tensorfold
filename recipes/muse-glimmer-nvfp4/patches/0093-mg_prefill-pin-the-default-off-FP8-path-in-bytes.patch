@@ -1,7 +1,7 @@
 From 49b7378d4d694bcc544f731cdd8dc7e19573ed9a Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:24:53 +0700
-Subject: [PATCH 093/146] mg_prefill: pin the default-off FP8 path in bytes
+Subject: [PATCH 093/151] mg_prefill: pin the default-off FP8 path in bytes
 
 CONTRIBUTING's opt-in lossy rule wants a regression test that the default-off path is bit-exact and
 untouched. The FP8 arm is the opt-in; the exact BF16 arm is the default.

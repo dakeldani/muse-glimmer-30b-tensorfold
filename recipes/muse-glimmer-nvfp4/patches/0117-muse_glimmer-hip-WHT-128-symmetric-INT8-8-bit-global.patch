@@ -1,7 +1,7 @@
 From 94c2da55508cc00e7d7f00651cf6861ee7338812 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 11:58:32 +0700
-Subject: [PATCH 117/146] muse_glimmer hip: WHT-128 symmetric INT8 8-bit global
+Subject: [PATCH 117/151] muse_glimmer hip: WHT-128 symmetric INT8 8-bit global
  KV cache (i8_wht)
 
 Replace the FP8 e4m3 8-bit global KV cache with an orthonormal 128-point

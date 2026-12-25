@@ -1,7 +1,7 @@
 From eb58730657a1c7b8abc91ebcb0edd579f19bf3c1 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:21:59 +0700
-Subject: [PATCH 079/146] muse_glimmer: fragment-order KV pages; prefill reads
+Subject: [PATCH 079/151] muse_glimmer: fragment-order KV pages; prefill reads
  V^T from the pool
 
 Pages now hold K and V^T WMMA fragments in order (k_at / v_at), so every

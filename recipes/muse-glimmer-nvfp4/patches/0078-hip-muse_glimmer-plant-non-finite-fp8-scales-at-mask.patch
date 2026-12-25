@@ -1,7 +1,7 @@
 From 097695eaaf30c9261d5f7d91a7467d31bb4d2469 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 19:04:02 +0700
-Subject: [PATCH 078/146] hip(muse_glimmer): plant non-finite fp8 scales at
+Subject: [PATCH 078/151] hip(muse_glimmer): plant non-finite fp8 scales at
  masked keys
 
 Gate 1 of the fp8 contract now also stores NaN and +-inf as the K and V

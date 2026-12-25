@@ -1,7 +1,7 @@
 From b76acf44286f7d5ae37cd060655529f99685942e Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:35:21 +0700
-Subject: [PATCH 082/146] hip: --prompt-cache-disk for families that offer kept
+Subject: [PATCH 082/151] hip: --prompt-cache-disk for families that offer kept
  states; muse_glimmer does
 
 A HIP family offers its kept states' image, KV form, save and drop; the host then

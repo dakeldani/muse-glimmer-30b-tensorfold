@@ -1,7 +1,7 @@
 From 163ea997f48dfd2a3928ee1d6f4766c451d27c94 Mon Sep 17 00:00:00 2001
 From: Christopher Swenor <647451+cswenor@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 22:58:07 -0400
-Subject: [PATCH 001/146] muse_glimmer: add native CUDA family (BF16, ModelOpt
+Subject: [PATCH 001/151] muse_glimmer: add native CUDA family (BF16, ModelOpt
  NVFP4, DFlash-2, CUDA graphs)
 
 Port of #10478 (9bde6a5878) onto main. Main now owns

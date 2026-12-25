@@ -1,7 +1,7 @@
 From 7edc86f3f8c9f85186a9419ad8cb01a0547b1f92 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:39:19 +0700
-Subject: [PATCH 097/146] hip(muse_glimmer): 2-WG/CU spill-free NVFP4 prefill
+Subject: [PATCH 097/151] hip(muse_glimmer): 2-WG/CU spill-free NVFP4 prefill
  GEMM with conflict-free LDS
 
 Redesign nvfp4_prefill.hpp for gfx1201 hardware ceiling (bit-identical to r2):

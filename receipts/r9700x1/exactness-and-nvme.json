@@ -1,12 +1,11 @@
 {
   "schema": 1,
-  "kind": "exactness_features_and_nvme_restore",
-  "verified_at_utc": "2026-12-23T13:57:00Z",
-  "branch": "fork/muse-glimmer/release-v1",
-  "commit": "ab77e843e7404ef6f59c358352a4a35f5aabb6ca",
-  "commit_short": "ab77e843e7",
+  "verified_at_utc": "2026-12-25T12:00:00Z",
+  "branch": "fork/muse-glimmer/release-v2",
+  "commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
+  "commit_short": "fe8ac543d3",
+  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
   "recipe": "muse-glimmer-nvfp4",
-  "recipe_commit": "e83599a",
   "kit_commit": "78c01df0ec660a4908b82c3f658a44ddd8cc770b",
   "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
   "model_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
@@ -15,25 +14,11 @@
   "gpu": "1x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB, PCIe, 300W cap)",
   "profile": "default",
   "binaries_sha256": {
-    "tensorfold-native": "64c161ab717398494a0bb0d21c97e7294262b6e4a587de7701315244449e78fe",
+    "tensorfold-native": "4a8a5d843c9104ac991fa4ec0ac870f134e92f5f94bb416800b5a9ca178e42a7",
     "libtfgrammar.so": "842fb7f41ac3676063e705be75dd958aba550e7714bc55a81943e65f3b38b97f",
-    "tf-hip-kernel-contract": "8cf80381c30d72461ea507cf939d9eb28d1c4843eadc4c10dc7c7519bf01417a"
+    "tf-hip-kernel-contract": "50ba46c3963bfeef744ebba984c3d453332ae2b75e2c1993cd6263d85560c982"
   },
-  "server_runtime": {
-    "context": 460800,
-    "parallel": 16,
-    "weights_gib": 14.61,
-    "kv_pool_pages": 14165,
-    "kv_page_positions": 64,
-    "kv_pool_positions": 906560,
-    "kv_pool_gib": 5.8,
-    "kv_format": "i8_wht",
-    "prompt_cache_ram_gib": 16.0,
-    "prompt_cache_disk_tier": true,
-    "vision_tower": "packed MXFP8/NVFP4",
-    "drafter": "DFlash-2",
-    "structured_output": "xgrammar over 202048 tokens"
-  },
+  "kind": "exactness_features_and_nvme_restore",
   "drafted_vs_plain": {
     "passed": true,
     "equal": 6,
@@ -42,10 +27,10 @@
       {
         "name": "code-fib",
         "exact_match": true,
-        "drafted_sha256": "b4dd4e0f22b3bf26d83d10768b8e68fceabd9d5e46866f80df86bf3f2e535289",
-        "plain_sha256": "b4dd4e0f22b3bf26d83d10768b8e68fceabd9d5e46866f80df86bf3f2e535289",
-        "drafted_tps": 176.99,
-        "plain_tps": 36.32,
+        "drafted_sha256": "b33d0c87229750c573e4f7645c7fee0f9436d1656c3cca7f9c5f7f6b355ef192",
+        "plain_sha256": "b33d0c87229750c573e4f7645c7fee0f9436d1656c3cca7f9c5f7f6b355ef192",
+        "drafted_tps": 196.75,
+        "plain_tps": 38.08,
         "drafted_tpc": 5.953,
         "plain_tpc": 1.0,
         "completion_tokens": 256
@@ -53,34 +38,34 @@
       {
         "name": "chat-gpu",
         "exact_match": true,
-        "drafted_sha256": "801198de878e328c2aaaa9d994bc8662beade57afbb1d5b29df9055eec04784d",
-        "plain_sha256": "801198de878e328c2aaaa9d994bc8662beade57afbb1d5b29df9055eec04784d",
-        "drafted_tps": 159.13,
-        "plain_tps": 73.28,
-        "drafted_tpc": 5.447,
-        "plain_tpc": 2.065,
+        "drafted_sha256": "2707b108a49f84c2574f2c5667e8dbd1604afe518c327d7a37e8fc97ca17cfc9",
+        "plain_sha256": "2707b108a49f84c2574f2c5667e8dbd1604afe518c327d7a37e8fc97ca17cfc9",
+        "drafted_tps": 171.26,
+        "plain_tps": 68.3,
+        "drafted_tpc": 5.224,
+        "plain_tpc": 1.816,
         "completion_tokens": 256
       },
       {
         "name": "code-sort",
         "exact_match": true,
-        "drafted_sha256": "11484889590f81bbdb238dfb60cd14e92327f4e92724e842cdea478bd2e948a4",
-        "plain_sha256": "11484889590f81bbdb238dfb60cd14e92327f4e92724e842cdea478bd2e948a4",
-        "drafted_tps": 129.9,
-        "plain_tps": 42.39,
-        "drafted_tpc": 4.491,
-        "plain_tpc": 1.293,
+        "drafted_sha256": "2cdbcf1fc4d1a46f9a501e4fe9c19c349ea8fbfd57c2973459d007f3752769c2",
+        "plain_sha256": "2cdbcf1fc4d1a46f9a501e4fe9c19c349ea8fbfd57c2973459d007f3752769c2",
+        "drafted_tps": 134.18,
+        "plain_tps": 44.56,
+        "drafted_tpc": 4.414,
+        "plain_tpc": 1.299,
         "completion_tokens": 256
       },
       {
         "name": "reason-math",
         "exact_match": true,
-        "drafted_sha256": "276895b2aaf094c44298658f294143a272d9bc9936c4d4a82ac764b02b7cfa09",
-        "plain_sha256": "276895b2aaf094c44298658f294143a272d9bc9936c4d4a82ac764b02b7cfa09",
-        "drafted_tps": 529.43,
-        "plain_tps": 140.22,
-        "drafted_tpc": 17.067,
-        "plain_tpc": 4.414,
+        "drafted_sha256": "c09db9ac7566efd170dd0484773f53041816aa8cb83f24a2962c7a2edad82d13",
+        "plain_sha256": "c09db9ac7566efd170dd0484773f53041816aa8cb83f24a2962c7a2edad82d13",
+        "drafted_tps": 749.78,
+        "plain_tps": 131.69,
+        "drafted_tpc": 21.333,
+        "plain_tpc": 3.938,
         "completion_tokens": 256
       },
       {
@@ -88,8 +73,8 @@
         "exact_match": true,
         "drafted_sha256": "afe4820d194d57f7d7f3dcc70d9fc2ab30acb738a24354fd60c8f93dffb45368",
         "plain_sha256": "afe4820d194d57f7d7f3dcc70d9fc2ab30acb738a24354fd60c8f93dffb45368",
-        "drafted_tps": 2839.06,
-        "plain_tps": 97.8,
+        "drafted_tps": 3178.55,
+        "plain_tps": 103.33,
         "drafted_tpc": 85.333,
         "plain_tpc": 2.723,
         "completion_tokens": 256
@@ -113,18 +98,18 @@
       "equal_solo": 16,
       "total": 16,
       "passed": true,
-      "agg_tps": 530.89,
-      "elapsed_s": 7.715,
-      "mean_tpc": 15.328
+      "agg_tps": 912.43,
+      "elapsed_s": 4.489,
+      "mean_tpc": 13.623
     },
     "plain": {
       "streams": 16,
       "equal_solo": 16,
       "total": 16,
       "passed": true,
-      "agg_tps": 441.02,
-      "elapsed_s": 9.288,
-      "mean_tpc": 2.218
+      "agg_tps": 562.2,
+      "elapsed_s": 7.286,
+      "mean_tpc": 2.083
     }
   },
   "vision": {
@@ -134,19 +119,19 @@
     "runs": [
       {
         "mode": "default",
-        "elapsed_s": 1.277,
+        "elapsed_s": 1.734,
         "prompt_tokens": 230,
-        "completion_tokens": 117,
-        "output_sha256": "f36061fef73bd088995a9dbb35719a12a1da628b08cf2eeca4c68d4357e801bb",
-        "text": "* **Red square** \u2013 top left\n* **Blue square** \u2013 top right\n* **Green oval (ellipse)** \u2013 bottom centre"
+        "completion_tokens": 160,
+        "output_sha256": "8b479d1edfe94b4738cde23000c660116d7ae9565baa1ee20876e02133307537",
+        "text": "* **Square** \u2013 Red \u2013 Top left\n* **Square** \u2013 Blue \u2013 Top right\n* **Oval (ellipse)** \u2013 Green \u2013 Bottom centre"
       },
       {
         "mode": "off",
-        "elapsed_s": 3.354,
+        "elapsed_s": 4.332,
         "prompt_tokens": 230,
-        "completion_tokens": 117,
-        "output_sha256": "f36061fef73bd088995a9dbb35719a12a1da628b08cf2eeca4c68d4357e801bb",
-        "text": "* **Red square** \u2013 top left\n* **Blue square** \u2013 top right\n* **Green oval (ellipse)** \u2013 bottom centre"
+        "completion_tokens": 160,
+        "output_sha256": "8b479d1edfe94b4738cde23000c660116d7ae9565baa1ee20876e02133307537",
+        "text": "* **Square** \u2013 Red \u2013 Top left\n* **Square** \u2013 Blue \u2013 Top right\n* **Oval (ellipse)** \u2013 Green \u2013 Bottom centre"
       }
     ]
   },
@@ -166,7 +151,7 @@
     "tool_choice_required_valid": true,
     "tool_calls": [
       {
-        "id": "call_1189310f2774a47c3d880bd1",
+        "id": "call_9169f2c71aac8516d771f195",
         "type": "function",
         "function": {
           "name": "get_weather",
@@ -178,22 +163,11 @@
   "thinking_off": {
     "status": "PASS",
     "honored_by_template_and_engine": true,
-    "thinking_off_tokens": 50,
     "thinking_off_reasoning_len": 140,
     "thinking_off_content": "391",
-    "thinking_on_tokens": 88,
-    "thinking_on_reasoning_len": 255,
+    "thinking_on_reasoning_len": 261,
     "thinking_on_content": "391",
-    "note": "Muse Glimmer 1.5 still emits a brief <thought> block under enable_thinking=False (50 vs 88 total tokens, exact answer 391), consistent with recipe.toml and testkit/gates/quality.py."
-  },
-  "dflash2_hip_summary": {
-    "holds": 470,
-    "narrow": 0,
-    "wide": 527,
-    "widened": 17,
-    "graphs_captured": 16,
-    "graphs_replayed": 528,
-    "rounds": 544
+    "note": "Muse Glimmer 1.5 emits a brief <thought> block under enable_thinking=False (140 vs 261 chars, exact answer 391), consistent with recipe.toml and testkit/gates/quality.py."
   },
   "nvme_cold_restart_restore": {
     "status": "PASS",
@@ -205,19 +179,24 @@
       "prompt_tokens": 7643,
       "cached_tokens": 0,
       "completion_tokens": 64,
-      "engine_ttft_s": 3.494,
-      "engine_decode_s": 0.587,
-      "engine_token_sha": "eb7fb0149c4d",
+      "engine_ttft_s": 2.538,
+      "engine_decode_s": 0.591,
+      "engine_elapsed_s": 3.129,
+      "engine_tok_s": 106.6,
+      "engine_token_sha": "fc43523fbce8",
       "imprint_saved_tokens": 7641,
       "imprint_state_mib": 260,
-      "imprint_save_ms": 1919
+      "imprint_save_ms": 2620
     },
     "server1_warm_ram": {
       "prompt_tokens": 7643,
       "cached_tokens": 7641,
       "completion_tokens": 64,
-      "engine_ttft_s": 0.156,
-      "engine_token_sha": "eb7fb0149c4d"
+      "engine_ttft_s": 0.136,
+      "engine_decode_s": 0.524,
+      "engine_elapsed_s": 0.66,
+      "engine_tok_s": 120.2,
+      "engine_token_sha": "fc43523fbce8"
     },
     "server2_cold_restart_nvme_restore": {
       "prompt_tokens": 7643,
@@ -225,12 +204,12 @@
       "completion_tokens": 64,
       "imprint_read_tokens": 7641,
       "imprint_read_mib": 260,
-      "imprint_read_ms": 269,
-      "engine_ttft_s": 0.426,
-      "engine_decode_s": 0.512,
-      "engine_elapsed_s": 0.938,
-      "engine_tok_s": 123.0,
-      "engine_token_sha": "eb7fb0149c4d"
+      "imprint_read_ms": 226,
+      "engine_ttft_s": 0.363,
+      "engine_decode_s": 0.526,
+      "engine_elapsed_s": 0.889,
+      "engine_tok_s": 119.7,
+      "engine_token_sha": "fc43523fbce8"
     },
     "parity": {
       "cached_tokens_exact_match": true,
@@ -238,8 +217,8 @@
       "prompt_tokens": 7643,
       "engine_token_sha_warm_eq_cold": true,
       "engine_token_sha_nvme_restore_eq_cold": true,
-      "engine_token_sha": "eb7fb0149c4d",
-      "engine_ttft_speedup_x": 8.2
+      "engine_token_sha": "fc43523fbce8",
+      "engine_ttft_speedup_x": 6.99
     }
   }
 }

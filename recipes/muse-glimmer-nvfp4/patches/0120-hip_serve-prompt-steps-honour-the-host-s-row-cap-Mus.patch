@@ -1,7 +1,7 @@
 From e6299905b2a29f2e7d38f6be5b456d181cec181c Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 16:40:10 +0700
-Subject: [PATCH 120/146] hip_serve: prompt steps honour the host's row cap;
+Subject: [PATCH 120/151] hip_serve: prompt steps honour the host's row cap;
  Muse Glimmer steps drafted prompts and shares long fills
 
 With a drafter, a Muse Glimmer prompt ran as one uninterrupted pass: the drafted

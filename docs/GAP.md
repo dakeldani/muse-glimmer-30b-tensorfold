@@ -75,13 +75,33 @@ GEMMs 22, norms 12, sliding attention 11, row quantization 7. W4A4 GEMMs are 56%
 - **PyTorch parity (185 prompt rows, 0 non-tie top-1 flips, max KL < 0.05) FAILS with i8_wht.** Chat rows: BF16 KV mean
   KL 1.77e-3, 0 flips, passes; i8_wht before 2.12e-3, 1 flip, max 0.021; now 2.33e-3, 1 flip, max 0.054.
 
+## Unified `release-v2` (2026-12-25, one GB10, CUDA tree `05f5c7163d7a`, commit `fe8ac543d3`)
+
+Folds `spark-prefill3` (fused QKVG + FP8 WHT Q2 prefill attention + Pair2/Last-K fused norms) and `spark-x16`
+(tree verify, FP8 WHT decode/tree segments, FSK, head2, M32 drafter) alongside HIP `r9700x1` improvements into one
+151-patch tree. All rows measured (m) on 1x GB10 (`sm_121`, `fp8_wht` global KV, 460,800 ctx, DFlash-2, vision):
+
+| Cell | `release-v1` (m) | `release-v2` (m) | Delta |
+| --- | ---: | ---: | ---: |
+| `cold.4K` (4,125 tok) | 2,661.3 tok/s | **3,323.9 tok/s** | +24.9% |
+| `cold.32K` (32,823 tok) | 2,466.2 tok/s | **3,279.3 tok/s** | +33.0% |
+| `cold.106K` (105,990 tok) | 2,101.7 tok/s | **2,511.8 tok/s** | +19.5% |
+| `cold.450K` (449,777 tok) | 1,363.1 tok/s | **1,541.7 tok/s** | +13.1% |
+| `decode.code.x1` | 72.2 tok/s | **103.9 tok/s** | +43.9% |
+| `decode.chat.x1` | 43.5 tok/s | **59.3 tok/s** | +36.5% |
+| `decode.code.x16` (greedy / sampled) | 757.8 / 464.3 tok/s | **1,090.1 agg (1,191.9 steady) / 613.1 tok/s** | +43.9% / +32.0% |
+| `decode.chat.x16` (greedy / sampled) | 508.2 / 427.2 tok/s | **694.2 agg (684.1 steady) / 456.6 tok/s** | +36.6% / +6.9% |
+
+CUDA contracts: 104/104 kernels PASS Gates 1–5, 94/94 controls red, 0 limit problems. Quality suite: 207/228 (90.8%, 0 unscored).
+
 ---
 
 # GAP: one AMD Radeon AI PRO R9700 (gfx1201, 32 GB, `r9700x1`)
 
 Status: roof measured on one card at stock clocks, 0 mV, 300 W (hardware roofline probe, 2026-12-20).
-Final `release-v1` unified receipts on `r9700x1` (tree `0eea3aedaccf`) are pending; the native HIP `muse_glimmer`
-family (text, vision, DFlash-2, W4A8 FP8 WMMA, shared `i8_wht` global KV pool) is included in the unified patch series.
+Unified `release-v2` receipts on `r9700x1` (tree `05f5c7163d7a`, commit `fe8ac543d3`) are committed in
+[`receipts/r9700x1/`](../receipts/r9700x1/), folding `hip-r9700-prefill3` (FP8/INT8 W4A8 prefill, 0-spill SWA,
+lazy wide ring) and `hip-r9700-x16` (M32 decode/verify, BLK256 FP8, verifyQ8/mergeQ8, staged snap).
 
 ## Measured ceilings (m)
 
@@ -103,15 +123,15 @@ Prefill = GFLOP a token ÷ tensor rate (50.33 linear + causal attention 2.02 / 4
 Exact W4A16 runs on BF16/FP16 WMMA; W4A8 keeps NVFP4 weights exact (e2m1 is exact in e4m3 and in int8, and one
 16-K WMMA step matches one scale group) and quantizes activations, so it passes only through the KL gate.
 
-| Cell | Ours | Best public on R9700 | Roof | % of roof |
-| --- | --- | --- | --- | --- |
-| decode.code.x1 / chat.x1 | — | 27.3 llama.cpp Q4_K_M; 26.5 Plasm Q4_K | **42.7** weights only; 42.1 @8K, 41.2 @32K, 38.0 @128K | — |
-| decode.*.x1.spec | — | 107.05 Plasm (256 out); 93.9 Radiance u5 BetterBench | round 27.0 ms (target + 2.29 GB NVFP4 assistant): 147 / 184 / 221 at 4 / 5 / 6 tokens a round | — |
-| decode.*.x16 | — | 399.8 Plasm plain; 318.6 Radiance drafted | **628** plain (bytes 16.2 GB a step; 16-row compute 4.9 ms) | — |
-| cold.8192 | — | — | **3,138** exact BF16 WMMA; 5,619 FP8 / 5,726 INT8 W4A8 | — |
-| cold.32768 | — | — | 2,982 exact; 5,138 / 5,227 W4A8 | — |
-| cold.65536 | — | 1,843 Radiance u5 | ~2,800 exact (interpolated) | — |
-| cold.131072 | — | — | 2,505 exact; 3,868 / 3,918 W4A8 | — |
+| Cell | `release-v1` (m) | `release-v2` (m) | Best public on R9700 | Roof | % of roof (`v2`) |
+| --- | ---: | ---: | --- | --- | ---: |
+| `decode.code.x1` / `chat.x1` (spec) | 177.8 / 105.1 | **196.8 / 128.7** | 107.05 Plasm (256 out); 93.9 Radiance u5 BetterBench | 42.7 plain DRAM; 147–221 spec at 4–6 tok/round | >100% plain (4.6x) |
+| `decode.code.x16` / `chat.x16` (spec) | 828.2 / 564.4 agg (1,057.5 / 544.4 steady) | **1,361.0 / 1,149.3 agg** (**1,476.8 / 1,129.1 steady**) | 399.8 Plasm plain; 318.6 Radiance drafted | 628 plain (16.2 GB/step) | >100% plain (2.2x) |
+| `cold.4K` / `cold.32K` | 1,980 / 2,208 | **2,738 / 3,018** | 1,843 @64K Radiance u5 | 3,138 / 2,982 exact BF16; 5,619 / 5,138 W4A8 | 96%–101% BF16 / ~59% W4A8 |
+| `cold.106K` / `cold.460K` | 2,003 / 1,346 | **2,616 / 1,616** | — | 2,505 exact BF16 / 3,868 W4A8 (@128K) | ~68% W4A8 |
+
+HIP contracts: 84/84 kernels PASS Gates 1–5, 48/48 controls red, 0 limit problems, 0 scratch spills.
+`recipe gate`: 9/9 PASS (including `hashes` 12/12 and `long_context` 262K/460.8K). Quality suite: 207/228 (90.8%, 0 unscored).
 
 Fit: weights 17.40 GB (16.21 GiB) + NVFP4 assistant ~1.55 GiB leave ~12 GiB for KV and workspace: 128K fits easily
 (1.7 GB global KV); one 1M stream needs ~13 GiB in BF16, so 1M takes FP8/NVFP4 global KV or vision weights off-card.

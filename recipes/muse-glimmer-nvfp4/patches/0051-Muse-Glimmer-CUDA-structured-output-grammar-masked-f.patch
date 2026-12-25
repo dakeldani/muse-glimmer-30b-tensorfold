@@ -1,7 +1,7 @@
 From 1bb06a29f17f06886d536cc78c3d462b16443325 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 17:52:09 +0700
-Subject: [PATCH 051/146] Muse Glimmer CUDA: structured output (grammar-masked
+Subject: [PATCH 051/151] Muse Glimmer CUDA: structured output (grammar-masked
  first draw and verify rows)
 
 The served muse_glimmer CUDA backend had no first_masked and refused verify

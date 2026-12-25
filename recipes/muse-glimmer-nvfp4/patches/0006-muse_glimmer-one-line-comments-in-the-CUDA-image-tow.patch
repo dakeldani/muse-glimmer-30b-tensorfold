@@ -1,7 +1,7 @@
 From 1113c809a9460f9c904ec77585955b45dcc78d76 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 05:34:45 +0700
-Subject: [PATCH 006/146] muse_glimmer: one-line comments in the CUDA image
+Subject: [PATCH 006/151] muse_glimmer: one-line comments in the CUDA image
  tower (lean rule)
 
 ---

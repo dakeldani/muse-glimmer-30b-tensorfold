@@ -1,7 +1,7 @@
 From 07178c7680bbd7275e15842c81cad86bceb74439 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 02:06:23 +0700
-Subject: [PATCH 026/146] muse_glimmer: prompt passes of 4096 rows
+Subject: [PATCH 026/151] muse_glimmer: prompt passes of 4096 rows
 
 Prompts ran in passes of 512 rows, which left the narrow projections (k, v:
 256 outputs) on four blocks of a 48-SM GB10 and paid every layer's weight

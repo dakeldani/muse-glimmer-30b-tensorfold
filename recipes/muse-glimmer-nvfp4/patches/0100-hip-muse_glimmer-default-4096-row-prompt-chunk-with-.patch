@@ -1,7 +1,7 @@
 From 85b2a29135bf0ab03a708911e86a0ef3d28abe3d Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 23:39:33 +0700
-Subject: [PATCH 100/146] hip(muse_glimmer): default 4096-row prompt chunk with
+Subject: [PATCH 100/151] hip(muse_glimmer): default 4096-row prompt chunk with
  VRAM narrowing
 
 Default Muse Glimmer HIP prompt chunks to 4096 rows (filling 64 CUs on prefill attention and improving GEMM weight reuse), narrowing by halves down to 1024 only when a smaller chunk admits more streams in available VRAM.

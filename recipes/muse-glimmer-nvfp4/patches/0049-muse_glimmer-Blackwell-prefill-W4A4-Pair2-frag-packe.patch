@@ -1,7 +1,7 @@
 From 3e94fbf446129bc972e0b1969f52e054c2f68e7c Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 07:57:53 +0700
-Subject: [PATCH 049/146] muse_glimmer: Blackwell prefill W4A4 Pair2,
+Subject: [PATCH 049/151] muse_glimmer: Blackwell prefill W4A4 Pair2,
  frag-packed weights, and fused gates
 
 Optimize single-GPU Blackwell (sm_121) Muse-Glimmer-1.5-30B-NVFP4 prompt

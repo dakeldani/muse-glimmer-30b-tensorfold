@@ -1,7 +1,7 @@
 From d2a58110519fa0b32effa8b036d53e07b484fbe6 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 19:20:46 +0700
-Subject: [PATCH 088/146] hip: the DFlash-2 drafter's NVFP4 projections and
+Subject: [PATCH 088/151] hip: the DFlash-2 drafter's NVFP4 projections and
  Muse Glimmer's head on gfx12 WMMA records
 
 quant.nvfp4.Matrix gains records (hip.nvfp4_wmma's load-time layout, the

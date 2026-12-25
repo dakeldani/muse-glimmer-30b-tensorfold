@@ -1,7 +1,7 @@
 From ee7b084da96777d38b13aebb7e1d55af1b50a3ed Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 23:36:15 +0700
-Subject: [PATCH 015/146] muse_glimmer: draft logits use the assistant
+Subject: [PATCH 015/151] muse_glimmer: draft logits use the assistant
  dflash_config scale, not the target's
 
 The DFlash-2 assistant checkpoints set neither output_multiplier nor

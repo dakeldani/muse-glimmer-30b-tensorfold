@@ -1,7 +1,7 @@
 From b2c2c5b5c68f9deb7ac9b2dc4620005fd6aa5616 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:47:19 +0700
-Subject: [PATCH 056/146] muse_glimmer hip: teacher-forced logits check against
+Subject: [PATCH 056/151] muse_glimmer hip: teacher-forced logits check against
  a PyTorch reference
 
 build-muse-glimmer-hip-parity-test runs the prompt in 32-row rounds and in one chunk and compares
