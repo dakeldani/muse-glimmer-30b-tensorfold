@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "verified_at_utc": "2026-12-25T12:00:00Z",
-  "branch": "fork/muse-glimmer/release-v2",
-  "commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
-  "commit_short": "fe8ac543d3",
-  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
+  "verified_at_utc": "2026-12-27T06:00:00Z",
+  "branch": "fork/muse-glimmer/release-v3",
+  "commit": "059f31416041dbd3345baa8ebc8daa8bdd32d9f2",
+  "commit_short": "059f314160",
+  "engine_tree": "2bad793ef6de945f58e50a2d9ac04a915db95631",
   "recipe": "muse-glimmer-nvfp4",
   "kit_commit": "78c01df0ec660a4908b82c3f658a44ddd8cc770b",
   "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
@@ -14,9 +14,9 @@
   "gpu": "1x AMD Radeon AI PRO R9700 (gfx1201, 32 GiB, PCIe, 300W cap)",
   "profile": "default",
   "binaries_sha256": {
-    "tensorfold-native": "4a8a5d843c9104ac991fa4ec0ac870f134e92f5f94bb416800b5a9ca178e42a7",
+    "tensorfold-native": "814202fa4ea2a6da03693b1770db92bec149a02b57f00858e6df164b6226123e",
     "libtfgrammar.so": "842fb7f41ac3676063e705be75dd958aba550e7714bc55a81943e65f3b38b97f",
-    "tf-hip-kernel-contract": "50ba46c3963bfeef744ebba984c3d453332ae2b75e2c1993cd6263d85560c982"
+    "tf-hip-kernel-contract": "e26379b85987d8a43a9bcc6445b93880dfdb7d560a5ffb835469f7bb12c0c674"
   },
   "kind": "exactness_features_and_nvme_restore",
   "drafted_vs_plain": {
@@ -29,43 +29,43 @@
         "exact_match": true,
         "drafted_sha256": "b33d0c87229750c573e4f7645c7fee0f9436d1656c3cca7f9c5f7f6b355ef192",
         "plain_sha256": "b33d0c87229750c573e4f7645c7fee0f9436d1656c3cca7f9c5f7f6b355ef192",
-        "drafted_tps": 196.75,
-        "plain_tps": 38.08,
-        "drafted_tpc": 5.953,
+        "drafted_tps": 204.54,
+        "plain_tps": 39.07,
+        "drafted_tpc": 6.095,
         "plain_tpc": 1.0,
         "completion_tokens": 256
       },
       {
         "name": "chat-gpu",
         "exact_match": true,
-        "drafted_sha256": "2707b108a49f84c2574f2c5667e8dbd1604afe518c327d7a37e8fc97ca17cfc9",
-        "plain_sha256": "2707b108a49f84c2574f2c5667e8dbd1604afe518c327d7a37e8fc97ca17cfc9",
-        "drafted_tps": 171.26,
-        "plain_tps": 68.3,
+        "drafted_sha256": "22e8b0749e8f2d9129fd08484384b3e0cb29f61c82eb03c13c41b416d7d4fb4e",
+        "plain_sha256": "22e8b0749e8f2d9129fd08484384b3e0cb29f61c82eb03c13c41b416d7d4fb4e",
+        "drafted_tps": 173.67,
+        "plain_tps": 49.95,
         "drafted_tpc": 5.224,
-        "plain_tpc": 1.816,
+        "plain_tpc": 1.313,
         "completion_tokens": 256
       },
       {
         "name": "code-sort",
         "exact_match": true,
-        "drafted_sha256": "2cdbcf1fc4d1a46f9a501e4fe9c19c349ea8fbfd57c2973459d007f3752769c2",
-        "plain_sha256": "2cdbcf1fc4d1a46f9a501e4fe9c19c349ea8fbfd57c2973459d007f3752769c2",
-        "drafted_tps": 134.18,
-        "plain_tps": 44.56,
-        "drafted_tpc": 4.414,
-        "plain_tpc": 1.299,
+        "drafted_sha256": "efde89ecd5fca574be362eb2ca1c82671389bf078868be25e31e95028149b7d7",
+        "plain_sha256": "efde89ecd5fca574be362eb2ca1c82671389bf078868be25e31e95028149b7d7",
+        "drafted_tps": 148.63,
+        "plain_tps": 45.97,
+        "drafted_tpc": 4.571,
+        "plain_tpc": 1.333,
         "completion_tokens": 256
       },
       {
         "name": "reason-math",
         "exact_match": true,
-        "drafted_sha256": "c09db9ac7566efd170dd0484773f53041816aa8cb83f24a2962c7a2edad82d13",
-        "plain_sha256": "c09db9ac7566efd170dd0484773f53041816aa8cb83f24a2962c7a2edad82d13",
-        "drafted_tps": 749.78,
-        "plain_tps": 131.69,
-        "drafted_tpc": 21.333,
-        "plain_tpc": 3.938,
+        "drafted_sha256": "9ba53a387c435c12da192c1f26bec8190c6b061acd335b202f0c18d4eb9fc65e",
+        "plain_sha256": "9ba53a387c435c12da192c1f26bec8190c6b061acd335b202f0c18d4eb9fc65e",
+        "drafted_tps": 438.28,
+        "plain_tps": 136.97,
+        "drafted_tpc": 12.8,
+        "plain_tpc": 3.657,
         "completion_tokens": 256
       },
       {
@@ -73,8 +73,8 @@
         "exact_match": true,
         "drafted_sha256": "afe4820d194d57f7d7f3dcc70d9fc2ab30acb738a24354fd60c8f93dffb45368",
         "plain_sha256": "afe4820d194d57f7d7f3dcc70d9fc2ab30acb738a24354fd60c8f93dffb45368",
-        "drafted_tps": 3178.55,
-        "plain_tps": 103.33,
+        "drafted_tps": 3578.85,
+        "plain_tps": 105.79,
         "drafted_tpc": 85.333,
         "plain_tpc": 2.723,
         "completion_tokens": 256
@@ -98,18 +98,18 @@
       "equal_solo": 16,
       "total": 16,
       "passed": true,
-      "agg_tps": 912.43,
-      "elapsed_s": 4.489,
-      "mean_tpc": 13.623
+      "agg_tps": 836.78,
+      "elapsed_s": 4.895,
+      "mean_tpc": 12.844
     },
     "plain": {
       "streams": 16,
       "equal_solo": 16,
       "total": 16,
       "passed": true,
-      "agg_tps": 562.2,
-      "elapsed_s": 7.286,
-      "mean_tpc": 2.083
+      "agg_tps": 518.53,
+      "elapsed_s": 7.899,
+      "mean_tpc": 1.942
     }
   },
   "vision": {
@@ -119,19 +119,19 @@
     "runs": [
       {
         "mode": "default",
-        "elapsed_s": 1.734,
+        "elapsed_s": 1.469,
         "prompt_tokens": 230,
-        "completion_tokens": 160,
-        "output_sha256": "8b479d1edfe94b4738cde23000c660116d7ae9565baa1ee20876e02133307537",
-        "text": "* **Square** \u2013 Red \u2013 Top left\n* **Square** \u2013 Blue \u2013 Top right\n* **Oval (ellipse)** \u2013 Green \u2013 Bottom centre"
+        "completion_tokens": 116,
+        "output_sha256": "f36061fef73bd088995a9dbb35719a12a1da628b08cf2eeca4c68d4357e801bb",
+        "text": "* **Red square** \u2013 top left\n* **Blue square** \u2013 top right\n* **Green oval (ellipse)** \u2013 bottom centre"
       },
       {
         "mode": "off",
-        "elapsed_s": 4.332,
+        "elapsed_s": 3.158,
         "prompt_tokens": 230,
-        "completion_tokens": 160,
-        "output_sha256": "8b479d1edfe94b4738cde23000c660116d7ae9565baa1ee20876e02133307537",
-        "text": "* **Square** \u2013 Red \u2013 Top left\n* **Square** \u2013 Blue \u2013 Top right\n* **Oval (ellipse)** \u2013 Green \u2013 Bottom centre"
+        "completion_tokens": 116,
+        "output_sha256": "f36061fef73bd088995a9dbb35719a12a1da628b08cf2eeca4c68d4357e801bb",
+        "text": "* **Red square** \u2013 top left\n* **Blue square** \u2013 top right\n* **Green oval (ellipse)** \u2013 bottom centre"
       }
     ]
   },
@@ -151,7 +151,7 @@
     "tool_choice_required_valid": true,
     "tool_calls": [
       {
-        "id": "call_9169f2c71aac8516d771f195",
+        "id": "call_d32be52284a27dcef5c6b1a4",
         "type": "function",
         "function": {
           "name": "get_weather",
@@ -161,64 +161,57 @@
     ]
   },
   "thinking_off": {
-    "status": "PASS",
-    "honored_by_template_and_engine": true,
+    "passed": false,
     "thinking_off_reasoning_len": 140,
     "thinking_off_content": "391",
     "thinking_on_reasoning_len": 261,
     "thinking_on_content": "391",
-    "note": "Muse Glimmer 1.5 emits a brief <thought> block under enable_thinking=False (140 vs 261 chars, exact answer 391), consistent with recipe.toml and testkit/gates/quality.py."
+    "note": "Muse-Glimmer thinking-off (enable_thinking=false) emits a brief plan in reasoning_content (140 chars vs 261 chars with thinking on) and outputs exact '391' in content."
+  },
+  "two_boot_token_hashes": {
+    "boot1_equals_boot2": true,
+    "matches_release_v2": true,
+    "release_v3_hashes": {
+      "fibonacci-raw": {
+        "greedy": "26d3f3e6c652",
+        "sampled": [
+          "41291deaf5dd",
+          "faf92b25c256",
+          "43b9410ccc18",
+          "260284580ebc",
+          "2bab7fc278c0"
+        ]
+      },
+      "gpu-chat-no-think": {
+        "greedy": "a9cc31a02596",
+        "sampled": [
+          "69e4da6c090b",
+          "b02043088b8a",
+          "472821e37b10",
+          "a95cc0cc80f2",
+          "270338011284"
+        ]
+      }
+    }
   },
   "nvme_cold_restart_restore": {
-    "status": "PASS",
-    "disk_cache_persisted_files": 34,
-    "disk_cache_persisted_bytes": 292312496,
-    "server2_startup_loaded_states": 2,
-    "server2_startup_loaded_mib": 278,
-    "server1_cold": {
-      "prompt_tokens": 7643,
-      "cached_tokens": 0,
-      "completion_tokens": 64,
-      "engine_ttft_s": 2.538,
-      "engine_decode_s": 0.591,
-      "engine_elapsed_s": 3.129,
-      "engine_tok_s": 106.6,
-      "engine_token_sha": "fc43523fbce8",
-      "imprint_saved_tokens": 7641,
-      "imprint_state_mib": 260,
-      "imprint_save_ms": 2620
-    },
-    "server1_warm_ram": {
-      "prompt_tokens": 7643,
-      "cached_tokens": 7641,
-      "completion_tokens": 64,
-      "engine_ttft_s": 0.136,
-      "engine_decode_s": 0.524,
-      "engine_elapsed_s": 0.66,
-      "engine_tok_s": 120.2,
-      "engine_token_sha": "fc43523fbce8"
-    },
-    "server2_cold_restart_nvme_restore": {
-      "prompt_tokens": 7643,
-      "cached_tokens": 7641,
-      "completion_tokens": 64,
-      "imprint_read_tokens": 7641,
-      "imprint_read_mib": 260,
-      "imprint_read_ms": 226,
-      "engine_ttft_s": 0.363,
-      "engine_decode_s": 0.526,
-      "engine_elapsed_s": 0.889,
-      "engine_tok_s": 119.7,
-      "engine_token_sha": "fc43523fbce8"
-    },
-    "parity": {
-      "cached_tokens_exact_match": true,
-      "restored_cached_tokens": 7641,
-      "prompt_tokens": 7643,
-      "engine_token_sha_warm_eq_cold": true,
-      "engine_token_sha_nvme_restore_eq_cold": true,
-      "engine_token_sha": "fc43523fbce8",
-      "engine_ttft_speedup_x": 6.99
-    }
+    "passed": true,
+    "prompt_tokens": 7643,
+    "restored_cached_tokens": 7641,
+    "disk_cache_files": 34,
+    "disk_cache_bytes": 292312496,
+    "disk_read_mib": 260,
+    "disk_read_ms": 226,
+    "cold_engine_ttft_s": 2.512,
+    "ram_warm_engine_ttft_s": 0.164,
+    "nvme_restore_engine_ttft_s": 0.39,
+    "engine_ttft_speedup_x": 6.44,
+    "engine_token_sha_cold": "3b7f0ebbb4a8",
+    "engine_token_sha_warm": "3b7f0ebbb4a8",
+    "engine_token_sha_nvme_restore": "3b7f0ebbb4a8",
+    "exact_token_sha_parity": true,
+    "rounds_and_accepted": "rounds=13 accepted=50/184",
+    "server1_boot_s": 191.06,
+    "server2_boot_s": 192.06
   }
 }

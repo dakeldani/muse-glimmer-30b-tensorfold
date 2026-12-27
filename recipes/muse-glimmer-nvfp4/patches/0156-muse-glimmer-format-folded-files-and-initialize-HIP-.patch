@@ -1,0 +1,2062 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:33:54 +0700
+Subject: [PATCH 156/159] muse-glimmer: format folded files and initialize HIP
+ Engine meta fields in open()
+
+---
+ .../muse_glimmer/cuda_q/dflash2_calibrate.zig |   2 +-
+ .../muse_glimmer/cuda_q/dflash2_run.zig       |   8 +-
+ .../families/muse_glimmer/cuda_q/forward.zig  |  21 +-
+ zig/src/families/muse_glimmer/cuda_q/w4a4.zig | 318 ++++++++++++------
+ .../muse_glimmer/cuda_q/w4a4_draft.zig        |  10 +-
+ .../muse_glimmer/cuda_q/w4a4_head2.zig        |  18 +-
+ .../families/muse_glimmer/cuda_q/w4a4_lm.zig  |   4 +-
+ zig/src/families/muse_glimmer/hip/engine.zig  |   3 +
+ zig/src/hip/launches/nvfp4_fp8.zig            |  37 +-
+ zig/src/hip_serve/draft/draft.zig             |  12 +-
+ .../cuda/contract_muse_glimmer_dfuse.zig      | 101 ++++--
+ .../cuda/contract_muse_glimmer_dfuse2.zig     |  84 +++--
+ zig/tests/cuda/contract_muse_glimmer_fsk.zig  |  67 +++-
+ zig/tests/cuda/contract_muse_glimmer_fuse.zig |  11 +-
+ zig/tests/cuda/contract_muse_glimmer_gemm.zig |   6 +-
+ .../cuda/contract_muse_glimmer_head_fsk.zig   |   2 +-
+ zig/tests/cuda/contract_muse_glimmer_lm.zig   |   6 +-
+ zig/tests/cuda/contract_muse_glimmer_m8d.zig  |  70 +++-
+ zig/tests/cuda/contract_muse_glimmer_p1.zig   |  89 +++--
+ zig/tests/cuda/contract_muse_glimmer_p1p.zig  |  84 ++++-
+ zig/tests/cuda/contract_muse_glimmer_q2.zig   |  89 ++++-
+ zig/tests/cuda/contract_muse_glimmer_qkvg.zig |  84 ++++-
+ 22 files changed, 840 insertions(+), 286 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_calibrate.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_calibrate.zig
+index 30676f645c..040b263b92 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_calibrate.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_calibrate.zig
+@@ -87,7 +87,7 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
+     }
+     self.n_shared = dc.shared_widths.len;
+     std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 17/24/32/48/64/65/96/128/129/192/193/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
+-        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms,
++        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms,  self.shared[5].ms,
+         self.shared[6].ms, self.shared[7].ms, self.shared[8].ms, self.shared[9].ms, self.shared[10].ms, self.shared[11].ms,
+     });
+     std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
+diff --git a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+index 9f7832ce7a..8771a0715c 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/dflash2_run.zig
+@@ -364,10 +364,14 @@ fn runConvAddNormProj(self: *const Drafter, use_dfuse: bool, use_dfuse2: bool, y
+         const iv: u64 = if (ok) ms.q4_inv else 0;
+         if (use_dfuse) {
+             try kern.W4a4.draft.convAddNormQuant1(q4, self.s, self.resid, y_in, self.dyn, base, norm, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, c, sf, iv);
+-            if (ok) { try kern.W4a4.draft.rows1SkPre(q4, self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows); } else try project1(self, proj, self.x, self.dyn, rows);
++            if (ok) {
++                try kern.W4a4.draft.rows1SkPre(q4, self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows);
++            } else try project1(self, proj, self.x, self.dyn, rows);
+         } else {
+             try kern.W4a4.draft.convAddNormQuant2(q4, self.s, self.resid, y_in, self.dyn, base, norm, self.x, rows, cfg.hidden, cfg.block_size, groups, 1, cfg.conv_k, cfg.eps, c, sf, iv);
+-            if (ok) { try q4.rows2PreSk(self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows); } else try project2(self, proj, self.x, self.dyn, rows);
++            if (ok) {
++                try q4.rows2PreSk(self.s, proj.nvfp4, c, sf, iv, proj.nvfp4.scale, self.dyn, ms.q4_sk, rows);
++            } else try project2(self, proj, self.x, self.dyn, rows);
+         }
+         return;
+     }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/forward.zig b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+index 89915907e7..cdf361cf26 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/forward.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/forward.zig
+@@ -585,9 +585,15 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+                 try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
+             }
+             const src: cuda.qk_rows.Src = .{
+-                .q = at[0], .q_ld = @intCast(ld[0]), .q_hs = c.head_dim,
+-                .k = at[1], .k_ld = @intCast(ld[1]), .k_hs = c.head_dim,
+-                .v = at[2], .v_ld = @intCast(ld[2]), .v_hs = c.head_dim,
++                .q = at[0],
++                .q_ld = @intCast(ld[0]),
++                .q_hs = c.head_dim,
++                .k = at[1],
++                .k_ld = @intCast(ld[1]),
++                .k_hs = c.head_dim,
++                .v = at[2],
++                .v_ld = @intCast(ld[2]),
++                .v_hs = c.head_dim,
+             };
+             ag = if (prompt) at[3] else null;
+             gate_ld = ld[3];
+@@ -601,9 +607,12 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
+                     try k.qk.rowsTree(s, src, w.qk_norms, m.inv, x.rope_pos, x.pos, x.slot, x.q, m.ringOf(sliding_at, false), m.ringOf(sliding_at, true), ring, w.q_heads, w.kv_heads, cfg.rms_norm_eps, rows);
+                 } else {
+                     const qk_shape: cuda.qk_rows.Shape = .{
+-                        .norms = w.qk_norms, .norms_bf16 = false,
+-                        .inv = if (l.sliding) m.inv else null, .rot = if (l.sliding) c.head_dim else 0,
+-                        .eps = cfg.rms_norm_eps, .round = false,
++                        .norms = w.qk_norms,
++                        .norms_bf16 = false,
++                        .inv = if (l.sliding) m.inv else null,
++                        .rot = if (l.sliding) c.head_dim else 0,
++                        .eps = cfg.rms_norm_eps,
++                        .round = false,
+                     };
+                     var qk_out: cuda.qk_rows.Out = .{ .q = x.q, .k = x.kv, .v = x.kv + kvw * 2, .kv_ld = 2 * kvw };
+                     if (l.sliding) {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/w4a4.zig b/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
+index 1dd2409f99..b98e5c5867 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/w4a4.zig
+@@ -33,37 +33,90 @@ pub const Down4 = enum(u32) { off, one, two };
+ pub const W4a4 = struct {
+     mod: cuda.Module,
+     silu_lut: cuda.DeviceBuffer,
+-    quant: Function, quant_row: Function, quant_row_amax: Function,
+-    gemm: Function, gemm_narrow: Function, gemm_swiglu: Function,
+-    gemm_p1: Function, gemm_p1_fsk: Function, gemm_p1_ks2: Function, gemm_p1_ks2_fsk: Function,
++    quant: Function,
++    quant_row: Function,
++    quant_row_amax: Function,
++    gemm: Function,
++    gemm_narrow: Function,
++    gemm_swiglu: Function,
++    gemm_p1: Function,
++    gemm_p1_fsk: Function,
++    gemm_p1_ks2: Function,
++    gemm_p1_ks2_fsk: Function,
+     gemm_p1_ks2_pers_cl: Function,
+-    gemm_swiglu_p1_ks2_amax: Function, gemm_p1_topk16: Function, gemm_p1_topk16_cl: Function,
+-    gemm_p1_topk16_ks2: Function, gemm_p1_topk16_ks2_cl: Function, gemm2_d16_topk16: Function,
+-    topk16_merge: Function, gemm_swiglu_p1: Function,
+-    gemm_swiglu_p1_d64_amax: Function, gemm_swiglu_p1_d64_amax_cl: Function, gemm_swiglu_p1_d128_amax_cl: Function,
+-    draft_conv_quant1: Function, draft_conv_add_norm_quant1: Function, draft_tail_dual_norm_quant1: Function,
+-    draft_conv_quant2: Function, draft_conv_add_norm_quant2: Function, draft_tail_dual_norm_quant2: Function,
+-    quant_row2: Function, quant_row2_amax: Function,
+-    gemm2: Function, gemm2_narrow: Function, gemm_swiglu_decode: Function,
+-    gemm2_swiglu: Function, gemm2_swiglu_amax: Function, gemm2_swiglu_q2: Function,
+-    gemm2_rms_add_rms_quant2: Function, rope_cs: Function, gemm2_qkvg_sliding: Function, gemm2_qkvg_full: Function,
+-    gemm2_swiglu_d16: Function, gemm2_swiglu_d16_q2: Function,
+-    gemm2_swiglu_d64: Function, gemm2_swiglu_d64_amax: Function, gemm2_swiglu_d64_q2: Function,
+-    gemm2_swiglu_d64_q2_pers: Function, gemm2_swiglu_d64_q2_cl: Function,
+-    gemm2_swiglu_d96_q2: Function, gemm2_swiglu_d256: Function,
+-    gemm2_d16: Function, gemm2_d64: Function, gemm2_d64w: Function, gemm2_ks2_pers_cl: Function,
+-    gemm2_d64_pers_sc: Function, gemm2_d64_pers_cl_sc: Function,
+-    gemm2_d128_n64_ks2: Function, gemm2_d96: Function, gemm2_d96_sc: Function, gemm2_sc: Function, gemm2_ks2: Function,
++    gemm_swiglu_p1_ks2_amax: Function,
++    gemm_p1_topk16: Function,
++    gemm_p1_topk16_cl: Function,
++    gemm_p1_topk16_ks2: Function,
++    gemm_p1_topk16_ks2_cl: Function,
++    gemm2_d16_topk16: Function,
++    topk16_merge: Function,
++    gemm_swiglu_p1: Function,
++    gemm_swiglu_p1_d64_amax: Function,
++    gemm_swiglu_p1_d64_amax_cl: Function,
++    gemm_swiglu_p1_d128_amax_cl: Function,
++    draft_conv_quant1: Function,
++    draft_conv_add_norm_quant1: Function,
++    draft_tail_dual_norm_quant1: Function,
++    draft_conv_quant2: Function,
++    draft_conv_add_norm_quant2: Function,
++    draft_tail_dual_norm_quant2: Function,
++    quant_row2: Function,
++    quant_row2_amax: Function,
++    gemm2: Function,
++    gemm2_narrow: Function,
++    gemm_swiglu_decode: Function,
++    gemm2_swiglu: Function,
++    gemm2_swiglu_amax: Function,
++    gemm2_swiglu_q2: Function,
++    gemm2_rms_add_rms_quant2: Function,
++    rope_cs: Function,
++    gemm2_qkvg_sliding: Function,
++    gemm2_qkvg_full: Function,
++    gemm2_swiglu_d16: Function,
++    gemm2_swiglu_d16_q2: Function,
++    gemm2_swiglu_d64: Function,
++    gemm2_swiglu_d64_amax: Function,
++    gemm2_swiglu_d64_q2: Function,
++    gemm2_swiglu_d64_q2_pers: Function,
++    gemm2_swiglu_d64_q2_cl: Function,
++    gemm2_swiglu_d96_q2: Function,
++    gemm2_swiglu_d256: Function,
++    gemm2_d16: Function,
++    gemm2_d64: Function,
++    gemm2_d64w: Function,
++    gemm2_ks2_pers_cl: Function,
++    gemm2_d64_pers_sc: Function,
++    gemm2_d64_pers_cl_sc: Function,
++    gemm2_d128_n64_ks2: Function,
++    gemm2_d96: Function,
++    gemm2_d96_sc: Function,
++    gemm2_sc: Function,
++    gemm2_ks2: Function,
+     gemm2_d192_n192: Function,
+     gate_quant2_head128: Function,
+-    gemm2_head128_s3: Function, gemm2_head128_s4: Function, gemm2_head128_n192: Function,
+-    gemm2_head128_16_fsk: Function, gemm2_head128_64_fsk: Function, gemm2_head128_128_fsk: Function,
+-    gemm2_head128_96_fsk: Function, gemm2_head128_192_fsk: Function,
+-    gemm2_d16_fsk: Function, gemm2_d64_fsk: Function,
+-    gemm2_d64_fsk_cl: Function, gemm2_fsk: Function, fixup_fsk: Function,
+-    gemm2_argmax_sc: Function, gemm2_argmax_sc_d64: Function, gemm2_argmax_sc_d64_cl: Function,
+-    gemm2_argmax_sc_d96: Function, gemm2_argmax_sc_p2_cl: Function, argmax_merge: Function,
+-    add_rms_quant2: Function, rms_add_rms_quant2: Function, rms_add_rms_quant2_fsk: Function,
++    gemm2_head128_s3: Function,
++    gemm2_head128_s4: Function,
++    gemm2_head128_n192: Function,
++    gemm2_head128_16_fsk: Function,
++    gemm2_head128_64_fsk: Function,
++    gemm2_head128_128_fsk: Function,
++    gemm2_head128_96_fsk: Function,
++    gemm2_head128_192_fsk: Function,
++    gemm2_d16_fsk: Function,
++    gemm2_d64_fsk: Function,
++    gemm2_d64_fsk_cl: Function,
++    gemm2_fsk: Function,
++    fixup_fsk: Function,
++    gemm2_argmax_sc: Function,
++    gemm2_argmax_sc_d64: Function,
++    gemm2_argmax_sc_d64_cl: Function,
++    gemm2_argmax_sc_d96: Function,
++    gemm2_argmax_sc_p2_cl: Function,
++    argmax_merge: Function,
++    add_rms_quant2: Function,
++    rms_add_rms_quant2: Function,
++    rms_add_rms_quant2_fsk: Function,
+     sm_count: usize,
+ 
+     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
+@@ -155,18 +208,27 @@ pub const W4a4 = struct {
+         const q: W4a4 = .{
+             .mod = mod,
+             .silu_lut = silu_lut,
+-            .quant = try mod.function("tf_mg4_quant"), .quant_row = try mod.function("tf_mg4_quant_row"),
+-            .quant_row_amax = try mod.function("tf_mg4_quant_row_amax"), .gemm = try mod.function("tf_mg4_gemm"),
+-            .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"), .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
+-            .gemm_p1 = try mod.function("tf_mg4_gemm_p1"), .gemm_p1_fsk = try mod.function("tf_mg4_gemm_p1_fsk"),
+-            .gemm_p1_ks2 = try mod.function("tf_mg4_gemm_p1_ks2"), .gemm_p1_ks2_fsk = try mod.function("tf_mg4_gemm_p1_ks2_fsk"),
++            .quant = try mod.function("tf_mg4_quant"),
++            .quant_row = try mod.function("tf_mg4_quant_row"),
++            .quant_row_amax = try mod.function("tf_mg4_quant_row_amax"),
++            .gemm = try mod.function("tf_mg4_gemm"),
++            .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"),
++            .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
++            .gemm_p1 = try mod.function("tf_mg4_gemm_p1"),
++            .gemm_p1_fsk = try mod.function("tf_mg4_gemm_p1_fsk"),
++            .gemm_p1_ks2 = try mod.function("tf_mg4_gemm_p1_ks2"),
++            .gemm_p1_ks2_fsk = try mod.function("tf_mg4_gemm_p1_ks2_fsk"),
+             .gemm_p1_ks2_pers_cl = try mod.function("tf_mg4_gemm_p1_ks2_pers_cl"),
+             .gemm_swiglu_p1_ks2_amax = try mod.function("tf_mg4_gemm_swiglu_p1_ks2_amax"),
+-            .gemm_p1_topk16 = try mod.function("tf_mg4_gemm_p1_topk16"), .gemm_p1_topk16_cl = try mod.function("tf_mg4_gemm_p1_topk16_cl"),
+-            .gemm_p1_topk16_ks2 = try mod.function("tf_mg4_gemm_p1_topk16_ks2"), .gemm_p1_topk16_ks2_cl = try mod.function("tf_mg4_gemm_p1_topk16_ks2_cl"),
++            .gemm_p1_topk16 = try mod.function("tf_mg4_gemm_p1_topk16"),
++            .gemm_p1_topk16_cl = try mod.function("tf_mg4_gemm_p1_topk16_cl"),
++            .gemm_p1_topk16_ks2 = try mod.function("tf_mg4_gemm_p1_topk16_ks2"),
++            .gemm_p1_topk16_ks2_cl = try mod.function("tf_mg4_gemm_p1_topk16_ks2_cl"),
+             .gemm2_d16_topk16 = try mod.function("tf_mg4_gemm2_d16_topk16"),
+-            .topk16_merge = try mod.function("tf_mg4_topk16_merge"), .gemm_swiglu_p1 = try mod.function("tf_mg4_gemm_swiglu_p1"),
+-            .gemm_swiglu_p1_d64_amax = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax"), .gemm_swiglu_p1_d64_amax_cl = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax_cl"),
++            .topk16_merge = try mod.function("tf_mg4_topk16_merge"),
++            .gemm_swiglu_p1 = try mod.function("tf_mg4_gemm_swiglu_p1"),
++            .gemm_swiglu_p1_d64_amax = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax"),
++            .gemm_swiglu_p1_d64_amax_cl = try mod.function("tf_mg4_gemm_swiglu_p1_d64_amax_cl"),
+             .gemm_swiglu_p1_d128_amax_cl = try mod.function("tf_mg4_gemm_swiglu_p1_d128_amax_cl"),
+             .draft_conv_quant1 = try mod.function("tf_mg4_draft_conv_quant1"),
+             .draft_conv_add_norm_quant1 = try mod.function("tf_mg4_draft_conv_add_norm_quant1"),
+@@ -174,75 +236,87 @@ pub const W4a4 = struct {
+             .draft_conv_quant2 = try mod.function("tf_mg4_draft_conv_quant2"),
+             .draft_conv_add_norm_quant2 = try mod.function("tf_mg4_draft_conv_add_norm_quant2"),
+             .draft_tail_dual_norm_quant2 = try mod.function("tf_mg4_draft_tail_dual_norm_quant2"),
+-            .quant_row2 = try mod.function("tf_mg4_quant_row2"), .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
+-            .gemm2 = try mod.function("tf_mg4_gemm2"), .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
++            .quant_row2 = try mod.function("tf_mg4_quant_row2"),
++            .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
++            .gemm2 = try mod.function("tf_mg4_gemm2"),
++            .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
+             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
+-            .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"), .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
++            .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
++            .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
+             .gemm2_swiglu_q2 = try mod.function("tf_mg4_gemm2_swiglu_q2"),
+             .gemm2_rms_add_rms_quant2 = try mod.function("tf_mg4_gemm2_rms_add_rms_quant2"),
+             .rope_cs = try mod.function("tf_mg4_rope_cs"),
+             .gemm2_qkvg_sliding = try mod.function("tf_mg4_gemm2_qkvg_sliding"),
+             .gemm2_qkvg_full = try mod.function("tf_mg4_gemm2_qkvg_full"),
+-            .gemm2_swiglu_d16 = try mod.function("tf_mg4_gemm2_swiglu_d16"), .gemm2_swiglu_d16_q2 = try mod.function("tf_mg4_gemm2_swiglu_d16_q2"),
+-            .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"), .gemm2_swiglu_d64_amax = try mod.function("tf_mg4_gemm2_swiglu_d64_amax"),
++            .gemm2_swiglu_d16 = try mod.function("tf_mg4_gemm2_swiglu_d16"),
++            .gemm2_swiglu_d16_q2 = try mod.function("tf_mg4_gemm2_swiglu_d16_q2"),
++            .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"),
++            .gemm2_swiglu_d64_amax = try mod.function("tf_mg4_gemm2_swiglu_d64_amax"),
+             .gemm2_swiglu_d64_q2 = try mod.function("tf_mg4_gemm2_swiglu_d64_q2"),
+-            .gemm2_swiglu_d64_q2_pers = try mod.function("tf_mg4_gemm2_swiglu_d64_q2_pers"), .gemm2_swiglu_d64_q2_cl = try mod.function("tf_mg4_gemm2_swiglu_d64_q2_cl"),
+-            .gemm2_swiglu_d96_q2 = try mod.function("tf_mg4_gemm2_swiglu_d96_q2"), .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
+-            .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"), .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
+-            .gemm2_d64w = try mod.function("tf_mg4_gemm2_d64w"), .gemm2_ks2_pers_cl = try mod.function("tf_mg4_gemm2_ks2_pers_cl"),
+-            .gemm2_d64_pers_sc = try mod.function("tf_mg4_gemm2_d64_pers_sc"), .gemm2_d64_pers_cl_sc = try mod.function("tf_mg4_gemm2_d64_pers_cl_sc"),
++            .gemm2_swiglu_d64_q2_pers = try mod.function("tf_mg4_gemm2_swiglu_d64_q2_pers"),
++            .gemm2_swiglu_d64_q2_cl = try mod.function("tf_mg4_gemm2_swiglu_d64_q2_cl"),
++            .gemm2_swiglu_d96_q2 = try mod.function("tf_mg4_gemm2_swiglu_d96_q2"),
++            .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
++            .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
++            .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
++            .gemm2_d64w = try mod.function("tf_mg4_gemm2_d64w"),
++            .gemm2_ks2_pers_cl = try mod.function("tf_mg4_gemm2_ks2_pers_cl"),
++            .gemm2_d64_pers_sc = try mod.function("tf_mg4_gemm2_d64_pers_sc"),
++            .gemm2_d64_pers_cl_sc = try mod.function("tf_mg4_gemm2_d64_pers_cl_sc"),
+             .gemm2_d128_n64_ks2 = try mod.function("tf_mg4_gemm2_d128_n64_ks2"),
+-            .gemm2_d96 = try mod.function("tf_mg4_gemm2_d96"), .gemm2_d96_sc = try mod.function("tf_mg4_gemm2_d96_sc"),
+-            .gemm2_sc = try mod.function("tf_mg4_gemm2_sc"), .gemm2_ks2 = try mod.function("tf_mg4_gemm2_ks2"),
++            .gemm2_d96 = try mod.function("tf_mg4_gemm2_d96"),
++            .gemm2_d96_sc = try mod.function("tf_mg4_gemm2_d96_sc"),
++            .gemm2_sc = try mod.function("tf_mg4_gemm2_sc"),
++            .gemm2_ks2 = try mod.function("tf_mg4_gemm2_ks2"),
+             .gemm2_d192_n192 = try mod.function("tf_mg4_gemm2_d192_n192"),
+             .gate_quant2_head128 = try mod.function("tf_mg4_gate_quant2_head128"),
+-            .gemm2_head128_s3 = try mod.function("tf_mg4_gemm2_head128_s3"), .gemm2_head128_s4 = try mod.function("tf_mg4_gemm2_head128_s4"),
++            .gemm2_head128_s3 = try mod.function("tf_mg4_gemm2_head128_s3"),
++            .gemm2_head128_s4 = try mod.function("tf_mg4_gemm2_head128_s4"),
+             .gemm2_head128_n192 = try mod.function("tf_mg4_gemm2_head128_n192"),
+             .gemm2_head128_16_fsk = try mod.function("tf_mg4_gemm2_head128_16_fsk"),
+             .gemm2_head128_64_fsk = try mod.function("tf_mg4_gemm2_head128_64_fsk"),
+             .gemm2_head128_128_fsk = try mod.function("tf_mg4_gemm2_head128_128_fsk"),
+             .gemm2_head128_96_fsk = try mod.function("tf_mg4_gemm2_head128_96_fsk"),
+             .gemm2_head128_192_fsk = try mod.function("tf_mg4_gemm2_head128_192_fsk"),
+-            .gemm2_d16_fsk = try mod.function("tf_mg4_gemm2_d16_fsk"), .gemm2_d64_fsk = try mod.function("tf_mg4_gemm2_d64_fsk"),
+-            .gemm2_d64_fsk_cl = try mod.function("tf_mg4_gemm2_d64_fsk_cl"), .gemm2_fsk = try mod.function("tf_mg4_gemm2_fsk"), .fixup_fsk = try mod.function("tf_mg4_fixup_fsk"),
+-            .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"), .gemm2_argmax_sc_d64 = try mod.function("tf_mg4_gemm2_argmax_sc_d64"),
+-            .gemm2_argmax_sc_d64_cl = try mod.function("tf_mg4_gemm2_argmax_sc_d64_cl"), .gemm2_argmax_sc_d96 = try mod.function("tf_mg4_gemm2_argmax_sc_d96"),
++            .gemm2_d16_fsk = try mod.function("tf_mg4_gemm2_d16_fsk"),
++            .gemm2_d64_fsk = try mod.function("tf_mg4_gemm2_d64_fsk"),
++            .gemm2_d64_fsk_cl = try mod.function("tf_mg4_gemm2_d64_fsk_cl"),
++            .gemm2_fsk = try mod.function("tf_mg4_gemm2_fsk"),
++            .fixup_fsk = try mod.function("tf_mg4_fixup_fsk"),
++            .gemm2_argmax_sc = try mod.function("tf_mg4_gemm2_argmax_sc"),
++            .gemm2_argmax_sc_d64 = try mod.function("tf_mg4_gemm2_argmax_sc_d64"),
++            .gemm2_argmax_sc_d64_cl = try mod.function("tf_mg4_gemm2_argmax_sc_d64_cl"),
++            .gemm2_argmax_sc_d96 = try mod.function("tf_mg4_gemm2_argmax_sc_d96"),
+             .gemm2_argmax_sc_p2_cl = try mod.function("tf_mg4_gemm2_argmax_sc_p2_cl"),
+             .argmax_merge = try mod.function("tf_mg4_argmax_merge"),
+-            .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"), .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
++            .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
++            .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
+             .rms_add_rms_quant2_fsk = try mod.function("tf_mg4_rms_add_rms_quant2_fsk"),
+             .sm_count = if (sms > 0) @intCast(sms) else 1,
+         };
+         for ([_]struct { Function, u32 }{
+-            .{ q.gemm, smem }, .{ q.gemm_narrow, smem_narrow }, .{ q.gemm_swiglu, smem },
+-            .{ q.gemm_p1, smem_p1 }, .{ q.gemm_p1_fsk, smem_p1 }, .{ q.gemm_p1_ks2, smem_p1_ks2 },
+-            .{ q.gemm_p1_ks2_fsk, smem_p1_ks2 }, .{ q.gemm_p1_ks2_pers_cl, smem_p1_ks2_pers },
+-            .{ q.gemm_swiglu_p1_ks2_amax, smem_p1_ks2 },
+-            .{ q.gemm_p1_topk16, smem_p1_topk }, .{ q.gemm_p1_topk16_cl, smem_p1_topk },
+-            .{ q.gemm_p1_topk16_ks2, smem_p1_topk_ks2 }, .{ q.gemm_p1_topk16_ks2_cl, smem_p1_topk_ks2_cl },
+-            .{ q.gemm2_d16_topk16, smem2_d16_topk16 },
+-            .{ q.gemm_swiglu_p1, smem_p1_swi }, .{ q.gemm_swiglu_p1_d64_amax, smem_p1_d64_amax },
+-            .{ q.gemm_swiglu_p1_d64_amax_cl, smem_p1_d64_amax }, .{ q.gemm_swiglu_p1_d128_amax_cl, smem_p1_d128_amax },
+-            .{ q.gemm2, smem2 }, .{ q.gemm2_narrow, smem2_narrow }, .{ q.gemm_swiglu_decode, smem_decode },
+-            .{ q.gemm2_swiglu, smem2 }, .{ q.gemm2_swiglu_amax, smem2 }, .{ q.gemm2_swiglu_q2, smem2 },
+-            .{ q.gemm2_rms_add_rms_quant2, smem2 }, .{ q.gemm2_qkvg_sliding, smem2 }, .{ q.gemm2_qkvg_full, smem2 },
+-            .{ q.gemm2_swiglu_d16, smem2_d16 }, .{ q.gemm2_swiglu_d16_q2, smem2_d16 },
+-            .{ q.gemm2_swiglu_d64, smem2_d64 }, .{ q.gemm2_swiglu_d64_amax, smem2_d64 },
+-            .{ q.gemm2_swiglu_d64_q2, smem2_d64 }, .{ q.gemm2_swiglu_d64_q2_pers, smem2_d64_swi_q2 },
+-            .{ q.gemm2_swiglu_d64_q2_cl, smem2_d64_swi_cl }, .{ q.gemm2_swiglu_d96_q2, smem2_d96_swi }, .{ q.gemm2_swiglu_d256, smem2_d256 },
+-            .{ q.gemm2_d16, smem2_d16n }, .{ q.gemm2_d64, smem2_d64n }, .{ q.gemm2_d64w, smem2_d64 },
+-            .{ q.gemm2_ks2_pers_cl, smem2_ks2_pers }, .{ q.gemm2_d64_pers_sc, smem2_d64_pers_cl }, .{ q.gemm2_d64_pers_cl_sc, smem2_d64_pers_cl },
+-            .{ q.gemm2_d128_n64_ks2, smem2_d128_n64_ks2 }, .{ q.gemm2_d96, smem2_d96_pers },
+-            .{ q.gemm2_d96_sc, smem2_d96 }, .{ q.gemm2_sc, smem2 }, .{ q.gemm2_ks2, smem2_ks2 },
+-            .{ q.gemm2_d192_n192, smem2_d192_n192 }, .{ q.gemm2_head128_s3, smem2_h64s3 }, .{ q.gemm2_head128_s4, smem2_h64s4 },
+-            .{ q.gemm2_head128_n192, smem2_h128n192 }, .{ q.gemm2_head128_16_fsk, smem2_h16_64 }, .{ q.gemm2_head128_64_fsk, smem2_h64_64 },
+-            .{ q.gemm2_head128_128_fsk, smem2_h128_64 }, .{ q.gemm2_head128_96_fsk, smem2_h96_128 },
+-            .{ q.gemm2_head128_192_fsk, smem2_h192_64 },
+-            .{ q.gemm2_d16_fsk, smem2_d16n }, .{ q.gemm2_d64_fsk, smem2_d64n },
+-            .{ q.gemm2_d64_fsk_cl, smem2_d64_fsk_cl }, .{ q.gemm2_fsk, smem2 },
+-            .{ q.gemm2_argmax_sc, smem2 }, .{ q.gemm2_argmax_sc_d64, smem2_lm64_argmax },
+-            .{ q.gemm2_argmax_sc_d64_cl, smem2_lm64_argmax }, .{ q.gemm2_argmax_sc_d96, smem2_lm96_argmax },
+-            .{ q.gemm2_argmax_sc_p2_cl, smem2_lm128_argmax },
++            .{ q.gemm, smem },                                 .{ q.gemm_narrow, smem_narrow },                     .{ q.gemm_swiglu, smem },
++            .{ q.gemm_p1, smem_p1 },                           .{ q.gemm_p1_fsk, smem_p1 },                         .{ q.gemm_p1_ks2, smem_p1_ks2 },
++            .{ q.gemm_p1_ks2_fsk, smem_p1_ks2 },               .{ q.gemm_p1_ks2_pers_cl, smem_p1_ks2_pers },        .{ q.gemm_swiglu_p1_ks2_amax, smem_p1_ks2 },
++            .{ q.gemm_p1_topk16, smem_p1_topk },               .{ q.gemm_p1_topk16_cl, smem_p1_topk },              .{ q.gemm_p1_topk16_ks2, smem_p1_topk_ks2 },
++            .{ q.gemm_p1_topk16_ks2_cl, smem_p1_topk_ks2_cl }, .{ q.gemm2_d16_topk16, smem2_d16_topk16 },           .{ q.gemm_swiglu_p1, smem_p1_swi },
++            .{ q.gemm_swiglu_p1_d64_amax, smem_p1_d64_amax },  .{ q.gemm_swiglu_p1_d64_amax_cl, smem_p1_d64_amax }, .{ q.gemm_swiglu_p1_d128_amax_cl, smem_p1_d128_amax },
++            .{ q.gemm2, smem2 },                               .{ q.gemm2_narrow, smem2_narrow },                   .{ q.gemm_swiglu_decode, smem_decode },
++            .{ q.gemm2_swiglu, smem2 },                        .{ q.gemm2_swiglu_amax, smem2 },                     .{ q.gemm2_swiglu_q2, smem2 },
++            .{ q.gemm2_rms_add_rms_quant2, smem2 },            .{ q.gemm2_qkvg_sliding, smem2 },                    .{ q.gemm2_qkvg_full, smem2 },
++            .{ q.gemm2_swiglu_d16, smem2_d16 },                .{ q.gemm2_swiglu_d16_q2, smem2_d16 },               .{ q.gemm2_swiglu_d64, smem2_d64 },
++            .{ q.gemm2_swiglu_d64_amax, smem2_d64 },           .{ q.gemm2_swiglu_d64_q2, smem2_d64 },               .{ q.gemm2_swiglu_d64_q2_pers, smem2_d64_swi_q2 },
++            .{ q.gemm2_swiglu_d64_q2_cl, smem2_d64_swi_cl },   .{ q.gemm2_swiglu_d96_q2, smem2_d96_swi },           .{ q.gemm2_swiglu_d256, smem2_d256 },
++            .{ q.gemm2_d16, smem2_d16n },                      .{ q.gemm2_d64, smem2_d64n },                        .{ q.gemm2_d64w, smem2_d64 },
++            .{ q.gemm2_ks2_pers_cl, smem2_ks2_pers },          .{ q.gemm2_d64_pers_sc, smem2_d64_pers_cl },         .{ q.gemm2_d64_pers_cl_sc, smem2_d64_pers_cl },
++            .{ q.gemm2_d128_n64_ks2, smem2_d128_n64_ks2 },     .{ q.gemm2_d96, smem2_d96_pers },                    .{ q.gemm2_d96_sc, smem2_d96 },
++            .{ q.gemm2_sc, smem2 },                            .{ q.gemm2_ks2, smem2_ks2 },                         .{ q.gemm2_d192_n192, smem2_d192_n192 },
++            .{ q.gemm2_head128_s3, smem2_h64s3 },              .{ q.gemm2_head128_s4, smem2_h64s4 },                .{ q.gemm2_head128_n192, smem2_h128n192 },
++            .{ q.gemm2_head128_16_fsk, smem2_h16_64 },         .{ q.gemm2_head128_64_fsk, smem2_h64_64 },           .{ q.gemm2_head128_128_fsk, smem2_h128_64 },
++            .{ q.gemm2_head128_96_fsk, smem2_h96_128 },        .{ q.gemm2_head128_192_fsk, smem2_h192_64 },         .{ q.gemm2_d16_fsk, smem2_d16n },
++            .{ q.gemm2_d64_fsk, smem2_d64n },                  .{ q.gemm2_d64_fsk_cl, smem2_d64_fsk_cl },           .{ q.gemm2_fsk, smem2 },
++            .{ q.gemm2_argmax_sc, smem2 },                     .{ q.gemm2_argmax_sc_d64, smem2_lm64_argmax },       .{ q.gemm2_argmax_sc_d64_cl, smem2_lm64_argmax },
++            .{ q.gemm2_argmax_sc_d96, smem2_lm96_argmax },     .{ q.gemm2_argmax_sc_p2_cl, smem2_lm128_argmax },
+         }) |entry| try entry[0].allowDynamicShared(entry[1]);
+         return q;
+     }
+@@ -289,7 +363,7 @@ pub const W4a4 = struct {
+     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
+     pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+         var a: Args = .{};
+-        for ([_]u64{ x }) |v| a.add(v);
++        for ([_]u64{x}) |v| a.add(v);
+         a.add(int(ldx));
+         a.add(int(k));
+         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+@@ -316,7 +390,9 @@ pub const W4a4 = struct {
+         const c1 = (w.n - pl.z_col + bn_t - 1) / bn_t;
+         var a: Args = .{};
+         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+-        a.add(alpha); a.add(out); a.add(partials);
++        a.add(alpha);
++        a.add(out);
++        a.add(partials);
+         for ([_]usize{ rows, w.n, w.k, pl.z_col, pl.splits }) |v| a.add(int(v));
+         if (use_cl64) {
+             try goCl2(f, s, 2 * (c0 + c1 * pl.splits), thr, sm, &a, true);
+@@ -325,7 +401,8 @@ pub const W4a4 = struct {
+         const split_w = w.n - pl.z_col;
+         var fa: Args = .{};
+         for ([_]u64{ partials, inv }) |v| fa.add(v);
+-        fa.add(alpha); fa.add(out);
++        fa.add(alpha);
++        fa.add(out);
+         for ([_]usize{ rows, w.n, pl.z_col, pl.splits }) |v| fa.add(int(v));
+         try goDep(q.fixup_fsk, s, .{ (rows * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, true);
+     }
+@@ -457,7 +534,11 @@ pub const W4a4 = struct {
+             const n_chunks: usize = @min((w.n + 127) / 128, 24);
+             var a: Args = .{};
+             for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+-            a.add(alpha); a.add(@as(u64, 0)); a.add(@as(u64, 0)); a.add(@as(f32, 0)); a.add(out);
++            a.add(alpha);
++            a.add(@as(u64, 0));
++            a.add(@as(u64, 0));
++            a.add(@as(f32, 0));
++            a.add(out);
+             for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
+             try goCl2(q.gemm2_d96, s, 2 * n_chunks, threads2, smem2_d96_pers, &a, true);
+         } else if (rows <= 192 and w.n <= 9216) {
+@@ -468,7 +549,11 @@ pub const W4a4 = struct {
+             const n_chunks: usize = @min((w.n + 127) / 128, 24);
+             var a: Args = .{};
+             for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+-            a.add(alpha); a.add(@as(u64, 0)); a.add(@as(u64, 0)); a.add(@as(f32, 0)); a.add(out);
++            a.add(alpha);
++            a.add(@as(u64, 0));
++            a.add(@as(u64, 0));
++            a.add(@as(f32, 0));
++            a.add(out);
+             for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
+             try goCl2(q.gemm2_ks2_pers_cl, s, 2 * n_chunks, threads2, smem2_ks2_pers, &a, true);
+         } else {
+@@ -524,7 +609,11 @@ pub const W4a4 = struct {
+         const n_tiles = (gate.n + 63) / 64;
+         var a: Args = .{};
+         for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
+-        a.add(gate.scale); a.add(up.codes); a.add(up.scales); a.add(up.scale); a.add(g_out);
++        a.add(gate.scale);
++        a.add(up.codes);
++        a.add(up.scales);
++        a.add(up.scale);
++        a.add(g_out);
+         for ([_]u64{ codes_out, sf_out }) |v| a.add(v);
+         if (rows > 16 and rows <= 64 and k128) {
+             const n_chunks: usize = @min(n_tiles, 48);
+@@ -562,7 +651,11 @@ pub const W4a4 = struct {
+         const grp: usize = if (rows <= 256) band else 16;
+         var a: Args = .{};
+         for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
+-        a.add(gate.scale); a.add(up.codes); a.add(up.scales); a.add(up.scale); a.add(y);
++        a.add(gate.scale);
++        a.add(up.codes);
++        a.add(up.scales);
++        a.add(up.scale);
++        a.add(y);
+         for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, grp) }) |v| a.add(int(v));
+         a.add(row_amax);
+         const f = if (use_d64) q.gemm2_swiglu_d64_amax else q.gemm2_swiglu_amax;
+@@ -577,7 +670,8 @@ pub const W4a4 = struct {
+         if (rows == 0) return;
+         var a: Args = .{};
+         for ([_]u64{ x, r, w, h, y orelse 0 }) |v| a.add(v);
+-        a.add(int(width)); a.add(eps);
++        a.add(int(width));
++        a.add(eps);
+         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+         try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, true);
+     }
+@@ -587,9 +681,12 @@ pub const W4a4 = struct {
+         if (width % 64 != 0 or width > 8192) return error.RowShape;
+         if (rows == 0) return;
+         var a: Args = .{};
+-        a.add(o); a.add(wb); a.add(eps_b);
++        a.add(o);
++        a.add(wb);
++        a.add(eps_b);
+         for ([_]u64{ r, w, h, y orelse 0 }) |v| a.add(v);
+-        a.add(int(width)); a.add(eps);
++        a.add(int(width));
++        a.add(eps);
+         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+         try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, @intCast(width * 2), &a, true);
+     }
+@@ -643,10 +740,17 @@ pub const W4a4 = struct {
+         if (width % 64 != 0 or width > 8192) return error.RowShape;
+         if (rows == 0) return;
+         var a: Args = .{};
+-        a.add(o); a.add(fsk.partials); a.add(fsk.inv); a.add(fsk.alpha); a.add(int(fsk.z_col)); a.add(int(fsk.splits));
+-        a.add(wb); a.add(eps_b);
++        a.add(o);
++        a.add(fsk.partials);
++        a.add(fsk.inv);
++        a.add(fsk.alpha);
++        a.add(int(fsk.z_col));
++        a.add(int(fsk.splits));
++        a.add(wb);
++        a.add(eps_b);
+         for ([_]u64{ r, w, h, y orelse 0 }) |v| a.add(v);
+-        a.add(int(width)); a.add(eps);
++        a.add(int(width));
++        a.add(eps);
+         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+         try goDep(q.rms_add_rms_quant2_fsk, s, .{ rows, 1, 1 }, 512, @intCast(width * 2), &a, true);
+     }
+@@ -658,14 +762,22 @@ pub const W4a4 = struct {
+ 
+     fn quantizeDep(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64, pdl: bool) !void {
+         var a: Args = .{};
+-        a.add(x); a.add(int(k));
++        a.add(x);
++        a.add(int(k));
+         switch (scales) {
+             .static => {
+-                a.add(int(rows)); a.add(int(k)); a.add(1.0 / act); a.add(codes); a.add(sf);
++                a.add(int(rows));
++                a.add(int(k));
++                a.add(1.0 / act);
++                a.add(codes);
++                a.add(sf);
+                 try goDep(q.quant, s, .{ (rows * (k / 16) + 127) / 128, 1, 1 }, 128, 0, &a, pdl);
+             },
+             .token => {
+-                a.add(int(k)); a.add(codes); a.add(sf); a.add(inv);
++                a.add(int(k));
++                a.add(codes);
++                a.add(sf);
++                a.add(inv);
+                 try go(q.quant_row, s, .{ rows, 1, 1 }, 256, 0, &a);
+             },
+         }
+@@ -687,7 +799,11 @@ pub const W4a4 = struct {
+         const rows_t = (rows + bm_t - 1) / bm_t;
+         var a: Args = .{};
+         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+-        a.add(alpha); a.add(if (w2) |u| u.codes else 0); a.add(if (w2) |u| u.scales else 0); a.add(alpha2); a.add(out);
++        a.add(alpha);
++        a.add(if (w2) |u| u.codes else 0);
++        a.add(if (w2) |u| u.scales else 0);
++        a.add(alpha2);
++        a.add(out);
+         for ([_]usize{ rows, w.n, w.k, @min(rows_t, grp_band) }) |v| a.add(int(v));
+         try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, block_threads, shared_bytes, &a, pdl);
+     }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/w4a4_draft.zig b/zig/src/families/muse_glimmer/cuda_q/w4a4_draft.zig
+index 9b1812725e..92f6c334c3 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/w4a4_draft.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/w4a4_draft.zig
+@@ -7,7 +7,9 @@ const Args = cuda.Args;
+ const Stream = cuda.Stream;
+ const W4a4 = w4a4.W4a4;
+ 
+-fn int(x: usize) c_int { return @intCast(x); }
++fn int(x: usize) c_int {
++    return @intCast(x);
++}
+ 
+ /// One-term per-token row quantization (drafter W4A4).
+ pub fn quantize1(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+@@ -38,7 +40,11 @@ pub fn rows1Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf:
+         const n_chunks: usize = @min((w.n + 127) / 128, 24);
+         var a: Args = .{};
+         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+-        a.add(alpha); a.add(@as(u64, 0)); a.add(@as(u64, 0)); a.add(@as(f32, 0)); a.add(out);
++        a.add(alpha);
++        a.add(@as(u64, 0));
++        a.add(@as(u64, 0));
++        a.add(@as(f32, 0));
++        a.add(out);
+         for ([_]usize{ rows, w.n, w.k, n_chunks }) |v| a.add(int(v));
+         try w4a4.goCl2(q.gemm_p1_ks2_pers_cl, s, 2 * n_chunks, W4a4.threads2, W4a4.smem_p1_ks2_pers, &a, true);
+     } else if (w.k % 128 == 0 and w.n >= 1664 and (rows <= 192 or w.n <= 2048)) {
+diff --git a/zig/src/families/muse_glimmer/cuda_q/w4a4_head2.zig b/zig/src/families/muse_glimmer/cuda_q/w4a4_head2.zig
+index 68530b1694..5628c7a873 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/w4a4_head2.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/w4a4_head2.zig
+@@ -6,7 +6,9 @@ const Args = cuda.Args;
+ const Stream = cuda.Stream;
+ const W4a4 = w4a4.W4a4;
+ 
+-fn int(x: usize) c_int { return @intCast(x); }
++fn int(x: usize) c_int {
++    return @intCast(x);
++}
+ 
+ /// Fused output gate (when gate != 0) + per-head 128-col two-term W4A4 o_proj; bit-exact across row counts.
+ pub fn oHead2(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, rows: usize) !void {
+@@ -23,7 +25,10 @@ pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: us
+     if (rows == 0) return null;
+     const pdl = rows <= 256;
+     var qa: Args = .{};
+-    qa.add(att); qa.add(gate); qa.add(int(gate_ld)); qa.add(int(w.k));
++    qa.add(att);
++    qa.add(gate);
++    qa.add(int(gate_ld));
++    qa.add(int(w.k));
+     for ([_]u64{ codes, sf, inv_head }) |v| qa.add(v);
+     const head_blocks = (w.k / 128 + 7) / 8;
+     try w4a4.goDep(q.gate_quant2_head128, s, .{ rows, head_blocks, 1 }, 256, 0, &qa, pdl);
+@@ -42,7 +47,9 @@ pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: us
+             const o_ptr = out + r0 * w.n * 2;
+             var ga: Args = .{};
+             for ([_]u64{ c_ptr, s_ptr, ih_ptr, w.codes, w.scales }) |v| ga.add(v);
+-            ga.add(w.scale); ga.add(o_ptr); ga.add(partials);
++            ga.add(w.scale);
++            ga.add(o_ptr);
++            ga.add(partials);
+             for ([_]usize{ n, w.n, w.k, z_col, splits }) |v| ga.add(int(v));
+             const use_16 = n <= 16;
+             const use_96 = n > 128 and n <= 192;
+@@ -57,7 +64,10 @@ pub fn oHead2SkDefer(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: us
+             try w4a4.goDep(f, s, .{ rows_t * (c0 + c1 * splits), 1, 1 }, thr, sm, &ga, true);
+             if (defer_now) return .{ .partials = partials, .inv = 0, .alpha = w.scale, .z_col = z_col, .splits = splits };
+             var fa: Args = .{};
+-            fa.add(partials); fa.add(@as(u64, 0)); fa.add(w.scale); fa.add(o_ptr);
++            fa.add(partials);
++            fa.add(@as(u64, 0));
++            fa.add(w.scale);
++            fa.add(o_ptr);
+             for ([_]usize{ n, w.n, z_col, splits }) |v| fa.add(int(v));
+             try w4a4.goDep(q.fixup_fsk, s, .{ (n * (split_w / 2) + 255) / 256, 1, 1 }, 256, 0, &fa, true);
+         }
+diff --git a/zig/src/families/muse_glimmer/cuda_q/w4a4_lm.zig b/zig/src/families/muse_glimmer/cuda_q/w4a4_lm.zig
+index f5049e76e3..f886f4171f 100644
+--- a/zig/src/families/muse_glimmer/cuda_q/w4a4_lm.zig
++++ b/zig/src/families/muse_glimmer/cuda_q/w4a4_lm.zig
+@@ -6,7 +6,9 @@ const Args = cuda.Args;
+ const Stream = cuda.Stream;
+ const W4a4 = w4a4.W4a4;
+ 
+-fn int(x: usize) c_int { return @intCast(x); }
++fn int(x: usize) c_int {
++    return @intCast(x);
++}
+ 
+ /// Fused lm_head + softcap + argmax on pre-quantized two-term rows into Pick[rows].
+ pub fn rows2ArgmaxSoftcapPre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, cap: f32, scratch_tp: u64, picks: u64, rows: usize) !void {
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index 4f13305ac4..48cf752b8f 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -108,6 +108,9 @@ pub const Engine = struct {
+         e.chunk = 0;
+         e.window = 0;
+         e.sized = false;
++        e.meta_done = .{ null, null };
++        e.meta_used = .{ false, false };
++        e.meta_idx = 0;
+         e.cache_bytes = 0;
+         e.cache_slots = 0;
+         e.budget = .{};
+diff --git a/zig/src/hip/launches/nvfp4_fp8.zig b/zig/src/hip/launches/nvfp4_fp8.zig
+index 1d07c00068..f80721fbbe 100644
+--- a/zig/src/hip/launches/nvfp4_fp8.zig
++++ b/zig/src/hip/launches/nvfp4_fp8.zig
+@@ -494,35 +494,36 @@ test "nvfp4_fp8 ABI matches quant/nvfp4_fp8.hpp" {
+ 
+ test "nvfp4_fp8 chooses pipelined A-in-LDS and LUT DTVB across all row counts" {
+     for ([_]struct { usize, Kind }{
+-        .{ 1, .f16 }, .{ 16, .f16 }, .{ 17, .f32 }, .{ 48, .f64_w128 }, .{ 96, .f128_w128 },
++        .{ 1, .f16 },         .{ 16, .f16 },            .{ 17, .f32 },            .{ 48, .f64_w128 },       .{ 96, .f128_w128 },
+         .{ 128, .f128_w128 }, .{ 160, .f256_w128_16w }, .{ 208, .f256_w128_16w }, .{ 240, .f256_w128_16w },
+     }) |c| try std.testing.expectEqual(c[1], choose(c[0], .bf16));
+     for ([_]struct { usize, Kind }{
+-        .{ 16, .f64_w128_16w_pair }, .{ 20, .f64_w128_16w_pair }, .{ 24, .f128_w128_16w_pair },
+-        .{ 32, .f128_w128_16w_pair }, .{ 48, .f64_w128_pair }, .{ 64, .f64_w128_pair },
+-        .{ 80, .f128_w128_16w_pair }, .{ 128, .f128_w128_16w_pair }, .{ 129, .f256_w128_16w_pair }, .{ 256, .f256_w128_16w_pair },
++        .{ 16, .f64_w128_16w_pair },   .{ 20, .f64_w128_16w_pair },   .{ 24, .f128_w128_16w_pair },
++        .{ 32, .f128_w128_16w_pair },  .{ 48, .f64_w128_pair },       .{ 64, .f64_w128_pair },
++        .{ 80, .f128_w128_16w_pair },  .{ 128, .f128_w128_16w_pair }, .{ 129, .f256_w128_16w_pair },
++        .{ 256, .f256_w128_16w_pair },
+     }) |c| try std.testing.expectEqual(c[1], choose(c[0], .swiglu));
+     for ([_]struct { usize, u32, usize, Kind }{
+-        .{ 16, 384, 6656, .f16 }, .{ 32, 384, 6656, .f64_w32 }, .{ 64, 384, 6656, .f64_w32 },
++        .{ 16, 384, 6656, .f16 },              .{ 32, 384, 6656, .f64_w32 },          .{ 64, 384, 6656, .f64_w32 },
+         .{ 128, 384, 6656, .f256_b96_16w_rr }, .{ 256, 384, 6656, .f256_b96_16w_rr }, .{ 320, 384, 6656, .f128_b96_8w },
+-        .{ 32, 416, 19968, .f32 }, .{ 64, 416, 19968, .f128_b112_16w }, .{ 96, 416, 19968, .f128_b112_16w },
+-        .{ 128, 416, 19968, .f224_b112_14w }, .{ 224, 416, 19968, .f224_b112_14w }, .{ 256, 416, 19968, .f256_b112_16w },
+-        .{ 64, 416, 4096, .f64_w32 }, .{ 96, 416, 4096, .f128_b112_16w }, .{ 128, 416, 4096, .f224_b112_14w }, .{ 256, 416, 4096, .f256_b112_16w },
++        .{ 32, 416, 19968, .f32 },             .{ 64, 416, 19968, .f128_b112_16w },   .{ 96, 416, 19968, .f128_b112_16w },
++        .{ 128, 416, 19968, .f224_b112_14w },  .{ 224, 416, 19968, .f224_b112_14w },  .{ 256, 416, 19968, .f256_b112_16w },
++        .{ 64, 416, 4096, .f64_w32 },          .{ 96, 416, 4096, .f128_b112_16w },    .{ 128, 416, 4096, .f224_b112_14w },
++        .{ 256, 416, 4096, .f256_b112_16w },
+     }) |c| try std.testing.expectEqual(c[3], chooseForK(c[0], .bf16, c[1], c[2]));
+     for ([_]struct { usize, u32, Kind }{
+-        .{ 16, 544, .f16 }, .{ 32, 544, .f32_b144_18w }, .{ 48, 544, .f96_b144_18w }, .{ 96, 544, .f96_b144_18w },
+-        .{ 112, 544, .f192_b96_12w }, .{ 128, 544, .f192_b96_12w }, .{ 160, 544, .f256_b96_16w_rr },
+-        .{ 192, 544, .f192_b96_12w }, .{ 224, 544, .f256_b96_16w_rr }, .{ 256, 544, .f256_b144_16w }, .{ 1024, 544, .f256_w128_16w },
+-        .{ 15, 5136, .f16 }, .{ 30, 5136, .f32 }, .{ 64, 5136, .f64_w128_16w }, .{ 160, 5136, .f256_w128_16w },
+-        .{ 192, 5136, .f192_b144_12w }, .{ 224, 5136, .f256_w128_16w }, .{ 240, 5136, .f256_b144_16w },
+-        .{ 16, 12628, .f128_w128_16w }, .{ 32, 12628, .f128_w128_16w }, .{ 64, 12628, .f128_w128 },
+-        .{ 192, 12628, .f192_b144_12w }, .{ 240, 12628, .f256_w128_16w }, .{ 256, 12628, .f256_b144_16w },
++        .{ 16, 544, .f16 },              .{ 32, 544, .f32_b144_18w },     .{ 48, 544, .f96_b144_18w },     .{ 96, 544, .f96_b144_18w },
++        .{ 112, 544, .f192_b96_12w },    .{ 128, 544, .f192_b96_12w },    .{ 160, 544, .f256_b96_16w_rr }, .{ 192, 544, .f192_b96_12w },
++        .{ 224, 544, .f256_b96_16w_rr }, .{ 256, 544, .f256_b144_16w },   .{ 1024, 544, .f256_w128_16w },  .{ 15, 5136, .f16 },
++        .{ 30, 5136, .f32 },             .{ 64, 5136, .f64_w128_16w },    .{ 160, 5136, .f256_w128_16w },  .{ 192, 5136, .f192_b144_12w },
++        .{ 224, 5136, .f256_w128_16w },  .{ 240, 5136, .f256_b144_16w },  .{ 16, 12628, .f128_w128_16w },  .{ 32, 12628, .f128_w128_16w },
++        .{ 64, 12628, .f128_w128 },      .{ 192, 12628, .f192_b144_12w }, .{ 240, 12628, .f256_w128_16w }, .{ 256, 12628, .f256_b144_16w },
+     }) |c| try std.testing.expectEqual(c[2], chooseFor(c[0], .bf16, c[1]));
+     for ([_]struct { usize, usize, Kind }{
+-        .{ 16, 19968, .f16_b256 }, .{ 32, 19968, .f64_w128_16w_b256 }, .{ 48, 19968, .f224_b112_14w_b256 },
++        .{ 16, 19968, .f16_b256 },           .{ 32, 19968, .f64_w128_16w_b256 },   .{ 48, 19968, .f224_b112_14w_b256 },
+         .{ 64, 19968, .f224_b112_14w_b256 }, .{ 224, 19968, .f224_b112_14w_b256 }, .{ 256, 19968, .f256_b112_16w_b256 },
+-        .{ 16, 4096, .f16_b256 }, .{ 64, 4096, .f64_w128_16w_b256 }, .{ 65, 4096, .f224_b112_14w_b256 },
+-        .{ 224, 4096, .f224_b112_14w_b256 }, .{ 256, 4096, .f256_b112_16w_b256 }, .{ 2048, 4096, .f64_b256 },
++        .{ 16, 4096, .f16_b256 },            .{ 64, 4096, .f64_w128_16w_b256 },    .{ 65, 4096, .f224_b112_14w_b256 },
++        .{ 224, 4096, .f224_b112_14w_b256 }, .{ 256, 4096, .f256_b112_16w_b256 },  .{ 2048, 4096, .f64_b256 },
+     }) |c| try std.testing.expectEqual(c[2], chooseBlk256For(c[0], c[1]));
+ }
+ 
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index da4dc751b7..902c0baffe 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -383,8 +383,16 @@ pub const Draft = struct {
+         if (narrow) d.times.narrow_frames += 1 else d.times.wide_frames += 1;
+         const chain_gpu = select_pool.canGpuChain(d.tree_nodes, d.t.act, d.w.predecessor_dev, d.w.successor_dev, c.topk, c.rank, items);
+         const out = try frame.dispatch(&d.graphs, d.t.graphs, &d.queued, .{
+-            .stream = d.t.stream, .arena = &d.arena, .ops = d.t.ops(&d.arena), .net = d.net(), .layout = l,
+-            .dev = d.scalars_dev.base(), .streams = items.len, .block = block, .narrow = narrow, .chain_gpu = chain_gpu,
++            .stream = d.t.stream,
++            .arena = &d.arena,
++            .ops = d.t.ops(&d.arena),
++            .net = d.net(),
++            .layout = l,
++            .dev = d.scalars_dev.base(),
++            .streams = items.len,
++            .block = block,
++            .narrow = narrow,
++            .chain_gpu = chain_gpu,
+         });
+         if (out.chain_bytes > 0 and l.top_ids + out.chain_bytes <= st.len) {
+             try d.fetch(l.top_ids, out.chain_dev, out.chain_bytes);
+diff --git a/zig/tests/cuda/contract_muse_glimmer_dfuse.zig b/zig/tests/cuda/contract_muse_glimmer_dfuse.zig
+index 885cdee079..14aca973d9 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_dfuse.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_dfuse.zig
+@@ -9,9 +9,15 @@ const quant = @import("contract_muse_glimmer_quant.zig");
+ const c = core.contract.spec;
+ const g = core.contract.gates;
+ 
+-fn noSums(_: c.Shape) usize { return 0; }
+-fn int(v: usize) c_int { return @intCast(v); }
+-fn ceil(n: usize, d: usize) u32 { return @intCast((n + d - 1) / d); }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++fn int(v: usize) c_int {
++    return @intCast(v);
++}
++fn ceil(n: usize, d: usize) u32 {
++    return @intCast((n + d - 1) / d);
++}
+ 
+ fn fillBf16(rng: std.Random, buf: []u16, scale: f32) void {
+     for (buf) |*x| x.* = c.toBf16(rng.floatNorm(f32) * scale);
+@@ -83,9 +89,16 @@ pub const DraftConvQuant1Case = struct {
+     control: bool = false,
+     shape: c.Shape = undefined,
+     side: usize = 0,
+-    dev_x: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0,
+-    dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
+-    dev_xc: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
++    dev_x: u64 = 0,
++    dev_d: u64 = 0,
++    dev_base: u64 = 0,
++    dev_codes: u64 = 0,
++    dev_sf: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_xc: u64 = 0,
++    dev_ref_c: u64 = 0,
++    dev_ref_s: u64 = 0,
++    dev_ref_i: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(DraftConvQuant1Case);
+@@ -107,7 +120,9 @@ pub const DraftConvQuant1Case = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *DraftConvQuant1Case) void { self.rig.deinit(); }
++    pub fn deinit(self: *DraftConvQuant1Case) void {
++        self.rig.deinit();
++    }
+ 
+     fn outSizes(self: *const DraftConvQuant1Case) [3]usize {
+         const p = quant.padRows(self.shape.rows);
+@@ -119,7 +134,10 @@ pub const DraftConvQuant1Case = struct {
+         return sz[0] + sz[1] + sz[2];
+     }
+ 
+-    pub fn reference(_: *DraftConvQuant1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn reference(_: *DraftConvQuant1Case, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *DraftConvQuant1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
+@@ -201,9 +219,21 @@ pub const DraftConvAddNormQuant1Case = struct {
+     with_q: bool = true,
+     eps: f32 = 1e-6,
+     r_init: []u16 = &.{},
+-    dev_r: u64 = 0, dev_y: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0, dev_w: u64 = 0, dev_x: u64 = 0,
+-    dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
+-    dev_ref_r: u64 = 0, dev_ref_yc: u64 = 0, dev_ref_x: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
++    dev_r: u64 = 0,
++    dev_y: u64 = 0,
++    dev_d: u64 = 0,
++    dev_base: u64 = 0,
++    dev_w: u64 = 0,
++    dev_x: u64 = 0,
++    dev_codes: u64 = 0,
++    dev_sf: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_ref_r: u64 = 0,
++    dev_ref_yc: u64 = 0,
++    dev_ref_x: u64 = 0,
++    dev_ref_c: u64 = 0,
++    dev_ref_s: u64 = 0,
++    dev_ref_i: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(DraftConvAddNormQuant1Case);
+@@ -241,7 +271,10 @@ pub const DraftConvAddNormQuant1Case = struct {
+         return sz[0] + sz[1] + sz[2] + sz[3] + sz[4];
+     }
+ 
+-    pub fn reference(_: *DraftConvAddNormQuant1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn reference(_: *DraftConvAddNormQuant1Case, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *DraftConvAddNormQuant1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
+@@ -338,7 +371,9 @@ pub const DraftConvAddNormQuant1Case = struct {
+         if (std.mem.indexOfDiff(u8, got_r, ref_r)) |pos| return try std.fmt.bufPrint(&self.msg, "R byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got_r[pos], ref_r[pos] });
+         if (std.mem.indexOfDiff(u8, got_x, ref_x)) |pos| return try std.fmt.bufPrint(&self.msg, "X byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got_x[pos], ref_x[pos] });
+         var nans: usize = 0;
+-        for (std.mem.bytesAsSlice(u16, got_x)) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
++        for (std.mem.bytesAsSlice(u16, got_x)) |h| if (std.math.isNan(c.fromBf16(h))) {
++            nans += 1;
++        };
+         if (self.with_q) {
+             const o2 = sz[0] + sz[1];
+             if (try checkQuant1(&self.rig, x, got[o2..][0..sz[2]], got[o2 + sz[2] ..][0..sz[3]], got[o2 + sz[2] + sz[3] ..][0..sz[4]], self.dev_ref_c, self.dev_ref_s, self.dev_ref_i, &nans, &self.msg)) |e| return e;
+@@ -364,10 +399,25 @@ pub const DraftTailDualNormQuant1Case = struct {
+     shape: c.Shape = undefined,
+     eps: f32 = 1e-5,
+     r_init: []u16 = &.{},
+-    dev_r: u64 = 0, dev_y: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0, dev_ws: u64 = 0, dev_wh: u64 = 0,
+-    dev_sel: u64 = 0, dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
+-    dev_ref_r: u64 = 0, dev_ref_yc: u64 = 0, dev_ref_x: u64 = 0, dev_ref_yh: u64 = 0,
+-    dev_ref_sel: u64 = 0, dev_ref_head: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
++    dev_r: u64 = 0,
++    dev_y: u64 = 0,
++    dev_d: u64 = 0,
++    dev_base: u64 = 0,
++    dev_ws: u64 = 0,
++    dev_wh: u64 = 0,
++    dev_sel: u64 = 0,
++    dev_codes: u64 = 0,
++    dev_sf: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_ref_r: u64 = 0,
++    dev_ref_yc: u64 = 0,
++    dev_ref_x: u64 = 0,
++    dev_ref_yh: u64 = 0,
++    dev_ref_sel: u64 = 0,
++    dev_ref_head: u64 = 0,
++    dev_ref_c: u64 = 0,
++    dev_ref_s: u64 = 0,
++    dev_ref_i: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(DraftTailDualNormQuant1Case);
+@@ -394,8 +444,12 @@ pub const DraftTailDualNormQuant1Case = struct {
+         self.rig.deinit();
+     }
+ 
+-    fn inRows(self: *const DraftTailDualNormQuant1Case) usize { return self.shape.rows * 16; }
+-    fn n1(self: *const DraftTailDualNormQuant1Case) usize { return self.shape.rows * 15; }
++    fn inRows(self: *const DraftTailDualNormQuant1Case) usize {
++        return self.shape.rows * 16;
++    }
++    fn n1(self: *const DraftTailDualNormQuant1Case) usize {
++        return self.shape.rows * 15;
++    }
+ 
+     fn outSizes(self: *const DraftTailDualNormQuant1Case) [4]usize {
+         const m = self.n1();
+@@ -408,7 +462,10 @@ pub const DraftTailDualNormQuant1Case = struct {
+         return sz[0] + sz[1] + sz[2] + sz[3];
+     }
+ 
+-    pub fn reference(_: *DraftTailDualNormQuant1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn reference(_: *DraftTailDualNormQuant1Case, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *DraftTailDualNormQuant1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.rows > 32 or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
+@@ -515,7 +572,9 @@ pub const DraftTailDualNormQuant1Case = struct {
+         defer gpa.free(ref_sel);
+         if (std.mem.indexOfDiff(u8, got_sel, ref_sel)) |pos| return try std.fmt.bufPrint(&self.msg, "sel byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got_sel[pos], ref_sel[pos] });
+         var nans: usize = 0;
+-        for (std.mem.bytesAsSlice(u16, got_sel)) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
++        for (std.mem.bytesAsSlice(u16, got_sel)) |h| if (std.math.isNan(c.fromBf16(h))) {
++            nans += 1;
++        };
+         if (try checkQuant1(&self.rig, qx, got[sz[0]..][0..sz[1]], got[sz[0] + sz[1] ..][0..sz[2]], got[sz[0] + sz[1] + sz[2] ..][0..sz[3]], self.dev_ref_c, self.dev_ref_s, self.dev_ref_i, &nans, &self.msg)) |e| return e;
+         if (at == .nonfinite and nans == 0) return try std.fmt.bufPrint(&self.msg, "no NaN propagated", .{});
+         return null;
+diff --git a/zig/tests/cuda/contract_muse_glimmer_dfuse2.zig b/zig/tests/cuda/contract_muse_glimmer_dfuse2.zig
+index f3c12e70f6..6e501523dc 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_dfuse2.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_dfuse2.zig
+@@ -9,9 +9,15 @@ const quant = @import("contract_muse_glimmer_quant.zig");
+ const c = core.contract.spec;
+ const g = core.contract.gates;
+ 
+-fn noSums(_: c.Shape) usize { return 0; }
+-fn int(v: usize) c_int { return @intCast(v); }
+-fn ceil(n: usize, d: usize) u32 { return @intCast((n + d - 1) / d); }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++fn int(v: usize) c_int {
++    return @intCast(v);
++}
++fn ceil(n: usize, d: usize) u32 {
++    return @intCast((n + d - 1) / d);
++}
+ 
+ fn fillBf16(rng: std.Random, buf: []u16, scale: f32) void {
+     for (buf) |*x| x.* = c.toBf16(rng.floatNorm(f32) * scale);
+@@ -62,10 +68,25 @@ pub const DraftFuse2Case = struct {
+     shape: c.Shape = undefined,
+     eps: f32 = 1e-5,
+     r_init: []u16 = &.{},
+-    dev_r: u64 = 0, dev_y: u64 = 0, dev_d: u64 = 0, dev_base: u64 = 0, dev_ws: u64 = 0, dev_wh: u64 = 0,
+-    dev_extra: u64 = 0, dev_codes: u64 = 0, dev_sf: u64 = 0, dev_inv: u64 = 0,
+-    dev_ref_r: u64 = 0, dev_ref_yc: u64 = 0, dev_ref_x: u64 = 0, dev_ref_yh: u64 = 0,
+-    dev_ref_extra: u64 = 0, dev_ref_head: u64 = 0, dev_ref_c: u64 = 0, dev_ref_s: u64 = 0, dev_ref_i: u64 = 0,
++    dev_r: u64 = 0,
++    dev_y: u64 = 0,
++    dev_d: u64 = 0,
++    dev_base: u64 = 0,
++    dev_ws: u64 = 0,
++    dev_wh: u64 = 0,
++    dev_extra: u64 = 0,
++    dev_codes: u64 = 0,
++    dev_sf: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_ref_r: u64 = 0,
++    dev_ref_yc: u64 = 0,
++    dev_ref_x: u64 = 0,
++    dev_ref_yh: u64 = 0,
++    dev_ref_extra: u64 = 0,
++    dev_ref_head: u64 = 0,
++    dev_ref_c: u64 = 0,
++    dev_ref_s: u64 = 0,
++    dev_ref_i: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(DraftFuse2Case);
+@@ -78,7 +99,7 @@ pub const DraftFuse2Case = struct {
+         };
+         return .{
+             .spec = .{
+-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
++                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
+                 .accum = .none,
+                 .depth = noSums,
+                 .out = .raw,
+@@ -97,23 +118,40 @@ pub const DraftFuse2Case = struct {
+         self.rig.deinit();
+     }
+ 
+-    fn inRows(self: *const DraftFuse2Case) usize { return if (self.kind == .tail) self.shape.rows * 16 else self.shape.rows; }
+-    fn qRows(self: *const DraftFuse2Case) usize { return if (self.kind == .tail) self.shape.rows * 15 else self.shape.rows; }
+-    fn rOutBytes(self: *const DraftFuse2Case) usize { return if (self.kind == .conv_an) self.inRows() * self.shape.n * 2 else 0; }
+-    fn extraBytes(self: *const DraftFuse2Case) usize { return if (self.kind == .conv) 0 else self.qRows() * self.shape.n * 2; }
++    fn inRows(self: *const DraftFuse2Case) usize {
++        return if (self.kind == .tail) self.shape.rows * 16 else self.shape.rows;
++    }
++    fn qRows(self: *const DraftFuse2Case) usize {
++        return if (self.kind == .tail) self.shape.rows * 15 else self.shape.rows;
++    }
++    fn rOutBytes(self: *const DraftFuse2Case) usize {
++        return if (self.kind == .conv_an) self.inRows() * self.shape.n * 2 else 0;
++    }
++    fn extraBytes(self: *const DraftFuse2Case) usize {
++        return if (self.kind == .conv) 0 else self.qRows() * self.shape.n * 2;
++    }
+     fn outSizes(self: *const DraftFuse2Case) [5]usize {
+         const m = self.qRows();
+         const p = quant.padRows(m);
+         return .{ self.rOutBytes(), self.extraBytes(), p * self.shape.n, p * self.shape.n / 8, m * 4 };
+     }
+-    pub fn count(self: *const DraftFuse2Case) usize { const sz = self.outSizes(); return sz[0] + sz[1] + sz[2] + sz[3] + sz[4]; }
+-    pub fn reference(_: *DraftFuse2Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn count(self: *const DraftFuse2Case) usize {
++        const sz = self.outSizes();
++        return sz[0] + sz[1] + sz[2] + sz[3] + sz[4];
++    }
++    pub fn reference(_: *DraftFuse2Case, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *DraftFuse2Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or (self.kind == .tail and shape.rows > 8) or shape.n < 64 or shape.n % 64 != 0 or shape.n > 8192) return false;
+         self.rig.reset();
+         const a = self.rig.gpu.gpa;
+-        if (self.r_init.len > 0) { a.free(self.r_init); self.r_init = &.{}; }
++        if (self.r_init.len > 0) {
++            a.free(self.r_init);
++            self.r_init = &.{};
++        }
+         self.shape = shape;
+         const rows = self.inRows();
+         const groups = shape.n / 16;
+@@ -135,7 +173,11 @@ pub const DraftFuse2Case = struct {
+         fillBf16(rng, y, sc);
+         fillBf16(rng, d, 0.5);
+         fillBf16(rng, base, 0.5);
+-        for (ws, wh) |*v, *f| { const wv = 0.5 + rng.float(f32); v.* = c.toBf16(wv); f.* = c.fromBf16(v.*) * 0.75; }
++        for (ws, wh) |*v, *f| {
++            const wv = 0.5 + rng.float(f32);
++            v.* = c.toBf16(wv);
++            f.* = c.fromBf16(v.*) * 0.75;
++        }
+         if (fill == .nonfinite) {
+             if (rows > 1) self.r_init[shape.n] = c.toBf16(std.math.nan(f32)) else self.r_init[0] = c.toBf16(std.math.nan(f32));
+             y[0] = c.toBf16(std.math.nan(f32));
+@@ -246,14 +288,18 @@ pub const DraftFuse2Case = struct {
+             const ref_r = try gpa.dupe(u8, try self.rig.bytes(self.dev_ref_r, sz[0]));
+             defer gpa.free(ref_r);
+             if (std.mem.indexOfDiff(u8, got[0..sz[0]], ref_r)) |pos| return try std.fmt.bufPrint(&self.msg, "r byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got[pos], ref_r[pos] });
+-            for (std.mem.bytesAsSlice(u16, got[0..sz[0]])) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
++            for (std.mem.bytesAsSlice(u16, got[0..sz[0]])) |h| if (std.math.isNan(c.fromBf16(h))) {
++                nans += 1;
++            };
+             off += sz[0];
+         }
+         if (sz[1] > 0) {
+             const ref_e = try gpa.dupe(u8, try self.rig.bytes(self.dev_ref_extra, sz[1]));
+             defer gpa.free(ref_e);
+             if (std.mem.indexOfDiff(u8, got[off..][0..sz[1]], ref_e)) |pos| return try std.fmt.bufPrint(&self.msg, "extra byte {d}: 0x{x:0>2} vs 0x{x:0>2}", .{ pos, got[off + pos], ref_e[pos] });
+-            for (std.mem.bytesAsSlice(u16, got[off..][0..sz[1]])) |h| if (std.math.isNan(c.fromBf16(h))) { nans += 1; };
++            for (std.mem.bytesAsSlice(u16, got[off..][0..sz[1]])) |h| if (std.math.isNan(c.fromBf16(h))) {
++                nans += 1;
++            };
+             off += sz[1];
+         }
+         if (try checkQuant2(&self.rig, self.qRows(), x.n, got[off..][0..sz[2]], got[off + sz[2] ..][0..sz[3]], got[off + sz[2] + sz[3] ..][0..sz[4]], self.dev_ref_c, self.dev_ref_s, self.dev_ref_i, &nans, &self.msg)) |e| return e;
+@@ -287,7 +333,7 @@ pub const Set = struct {
+             try m.function("tf_mg4_draft_tail_dual_norm_quant2"),
+         };
+         for (0..6) |i| {
+-            const k: Fuse2Kind = @enumFromInt(i / 2);
++            const k: Fuse2Kind = @fromBackingInt(@intCast(i / 2));
+             self.f2[i] = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f2_fns[i / 2], .ref_conv_f = f_conv, .ref_an_f = f_an, .ref_rms_f = f_rms, .ref_q2_f = f_q2, .kind = k, .control = i % 2 == 1 };
+             try kernels.append(gpu.gpa, self.f2[i].kernel());
+         }
+diff --git a/zig/tests/cuda/contract_muse_glimmer_fsk.zig b/zig/tests/cuda/contract_muse_glimmer_fsk.zig
+index 4f02099469..c037b75654 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_fsk.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_fsk.zig
+@@ -16,12 +16,41 @@ const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -
+ 
+ pub const FskKind = enum { d16, d64, d64_cl, d192, pair2 };
+ 
+-fn fskBm(kind: FskKind) usize { return switch (kind) { .d16 => 16, .d64, .d64_cl => 64, .d192 => 192, .pair2 => 128 }; }
+-fn fskBn(kind: FskKind) usize { return if (kind == .d16 or kind == .d64) 64 else 128; }
+-fn fskThreads(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 128, .d64_cl => 256, .pair2 => 288, .d192 => 416 }; }
+-fn fskSmem(kind: FskKind) u32 { return switch (kind) { .d16, .d64 => 27712, .d64_cl => 36928, .d192 => 92240, .pair2 => 41520 }; }
++fn fskBm(kind: FskKind) usize {
++    return switch (kind) {
++        .d16 => 16,
++        .d64, .d64_cl => 64,
++        .d192 => 192,
++        .pair2 => 128,
++    };
++}
++fn fskBn(kind: FskKind) usize {
++    return if (kind == .d16 or kind == .d64) 64 else 128;
++}
++fn fskThreads(kind: FskKind) u32 {
++    return switch (kind) {
++        .d16, .d64 => 128,
++        .d64_cl => 256,
++        .pair2 => 288,
++        .d192 => 416,
++    };
++}
++fn fskSmem(kind: FskKind) u32 {
++    return switch (kind) {
++        .d16, .d64 => 27712,
++        .d64_cl => 36928,
++        .d192 => 92240,
++        .pair2 => 41520,
++    };
++}
+ fn fskSymbol(kind: FskKind) [:0]const u8 {
+-    return switch (kind) { .d16 => "tf_mg4_gemm2_d16_fsk", .d64 => "tf_mg4_gemm2_d64_fsk", .d64_cl => "tf_mg4_gemm2_d64_fsk_cl", .d192 => "tf_mg4_gemm2_d192_fsk", .pair2 => "tf_mg4_gemm2_fsk" };
++    return switch (kind) {
++        .d16 => "tf_mg4_gemm2_d16_fsk",
++        .d64 => "tf_mg4_gemm2_d64_fsk",
++        .d64_cl => "tf_mg4_gemm2_d64_fsk_cl",
++        .d192 => "tf_mg4_gemm2_d192_fsk",
++        .pair2 => "tf_mg4_gemm2_fsk",
++    };
+ }
+ 
+ const FskPlan = struct { z_col: usize, splits: usize };
+@@ -124,13 +153,25 @@ pub const FskCase = struct {
+         const base_name = if (self.kind == .pair2) "tf_mg4_gemm2_d64_fsk (cross-tile batch invariance)" else "tf_mg4_gemm2_fsk (cross-tile batch invariance)";
+         return .{
+             .spec = .{
+-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
+-                .accum = .f32, .depth = stepDepthFsk, .ops = 2, .out = .bf16, .nan = .{ .stated = fsk_rule },
++                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
++                .accum = .f32,
++                .depth = stepDepthFsk,
++                .ops = 2,
++                .out = .bf16,
++                .nan = .{ .stated = fsk_rule },
+                 .replaces = if (self.control) null else base_name,
+                 .tiles = .{ .{ .size = fskBm(self.kind) }, .{ .size = fskBn(self.kind), .step = 64, .min = 64 }, .{ .size = 256, .step = 256, .min = 256 } },
+-                .served = switch (self.kind) { .d16 => &fsk_d16_served, .d64 => &fsk_d64_served, .d64_cl => &fsk_d64_cl_served, .d192 => &fsk_d192_served, .pair2 => &fsk_p2_served },
++                .served = switch (self.kind) {
++                    .d16 => &fsk_d16_served,
++                    .d64 => &fsk_d64_served,
++                    .d64_cl => &fsk_d64_cl_served,
++                    .d192 => &fsk_d192_served,
++                    .pair2 => &fsk_p2_served,
++                },
+             },
+-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
+         };
+     }
+ 
+@@ -254,7 +295,9 @@ pub const FskCase = struct {
+         const c1 = (x.n - self.plan.z_col + bn_t - 1) / bn_t;
+         var a: cuda.Args = .{};
+         for ([_]u64{ self.dev_xc, self.dev_xs, self.dev_inv, self.dev_w, self.dev_ws }) |p| a.add(p);
+-        a.add(self.alpha); a.add(out); a.add(self.dev_part);
++        a.add(self.alpha);
++        a.add(out);
++        a.add(self.dev_part);
+         for ([_]usize{ x.rows, x.n, x.k, self.plan.z_col, self.plan.splits }) |v| a.add(@as(c_int, @intCast(v)));
+         if (kind == .d64_cl) {
+             const rt_pairs = (rows_t + 1) / 2;
+@@ -538,7 +581,7 @@ pub const Set = struct {
+         try p2_f.allowDynamicShared(41520);
+         try d64_f.allowDynamicShared(27712);
+         for (&self.fsk, 0..) |*x, i| {
+-            const kind: FskKind = @enumFromInt(i / 2);
++            const kind: FskKind = @fromBackingInt(@intCast(i / 2));
+             const f = try m.function(fskSymbol(kind));
+             try f.allowDynamicShared(fskSmem(kind));
+             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = if (kind == .pair2) d64_f else p2_f, .fixup_f = fixup_f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
+@@ -548,7 +591,7 @@ pub const Set = struct {
+         try h64_f.allowDynamicShared(27712);
+         try h128_f.allowDynamicShared(46144);
+         for (&self.head_fsk, 0..) |*x, i| {
+-            const kind: head_fsk.HeadFskKind = @enumFromInt(i / 2);
++            const kind: head_fsk.HeadFskKind = @fromBackingInt(@intCast(i / 2));
+             const f = try m.function(head_fsk.headSymbol(kind));
+             try f.allowDynamicShared(head_fsk.headSmem(kind));
+             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = if (kind == .h128) h64_f else h128_f, .fixup_f = fixup_f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
+diff --git a/zig/tests/cuda/contract_muse_glimmer_fuse.zig b/zig/tests/cuda/contract_muse_glimmer_fuse.zig
+index 9a94ef0f4d..110aa7366f 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_fuse.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_fuse.zig
+@@ -240,9 +240,14 @@ pub const Fuse = struct {
+             const z_col = fskZCol(n);
+             const split_w = n - z_col;
+             var fa: cuda.Args = .{};
+-            fa.add(self.dev[10]); fa.add(self.dev[11]); fa.add(fsk_alpha); fa.add(self.dev[12]);
+-            fa.add(@as(c_int, @intCast(rows))); fa.add(@as(c_int, @intCast(n)));
+-            fa.add(@as(c_int, @intCast(z_col))); fa.add(@as(c_int, @intCast(fsk_splits)));
++            fa.add(self.dev[10]);
++            fa.add(self.dev[11]);
++            fa.add(fsk_alpha);
++            fa.add(self.dev[12]);
++            fa.add(@as(c_int, @intCast(rows)));
++            fa.add(@as(c_int, @intCast(n)));
++            fa.add(@as(c_int, @intCast(z_col)));
++            fa.add(@as(c_int, @intCast(fsk_splits)));
+             try cuda.launch.launch(self.fixup.?, .{ .grid = .{ .x = @intCast((rows * (split_w / 2) + 255) / 256) }, .block = .{ .x = 256 } }, self.rig.s, &fa);
+             x_in = self.dev[12];
+         }
+diff --git a/zig/tests/cuda/contract_muse_glimmer_gemm.zig b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+index 7415d4ff1c..60391460b3 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_gemm.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_gemm.zig
+@@ -467,9 +467,9 @@ pub const Set = struct {
+         }
+         self.norms = try cuda.norms.Norms.load(gpu.d);
+         const plants = [10]struct { fuse.Kind, fuse.Plant, bool, bool }{
+-            .{ .stored, .none, false, false }, .{ .served, .none, false, false }, .{ .served, .narrow, false, false },
+-            .{ .stored, .short, false, false }, .{ .stored, .none, true, false }, .{ .served, .none, true, false },
+-            .{ .served, .narrow, true, false }, .{ .stored, .none, true, true }, .{ .served, .none, true, true },
++            .{ .stored, .none, false, false },  .{ .served, .none, false, false }, .{ .served, .narrow, false, false },
++            .{ .stored, .short, false, false }, .{ .stored, .none, true, false },  .{ .served, .none, true, false },
++            .{ .served, .narrow, true, false }, .{ .stored, .none, true, true },   .{ .served, .none, true, true },
+             .{ .served, .narrow, true, true },
+         };
+         const fixup = try m.function("tf_mg4_fixup_fsk");
+diff --git a/zig/tests/cuda/contract_muse_glimmer_head_fsk.zig b/zig/tests/cuda/contract_muse_glimmer_head_fsk.zig
+index 4eab22871f..e2f6936962 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_head_fsk.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_head_fsk.zig
+@@ -150,7 +150,7 @@ pub const HeadFskCase = struct {
+         const bn = headBn(self.kind);
+         return .{
+             .spec = .{
+-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
++                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
+                 .accum = .f32,
+                 .depth = stepDepthHead,
+                 .ops = 2,
+diff --git a/zig/tests/cuda/contract_muse_glimmer_lm.zig b/zig/tests/cuda/contract_muse_glimmer_lm.zig
+index 7d2c72c9e3..1951727b79 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_lm.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_lm.zig
+@@ -16,7 +16,9 @@ const d64_cl_served = [_]c.Shape{ .{ .rows = 65, .n = 4096, .k = 6656 }, .{ .row
+ const d96_served = [_]c.Shape{ .{ .rows = 129, .n = 4096, .k = 6656 }, .{ .rows = 160, .n = 8192, .k = 6656 }, .{ .rows = 192, .n = 16384, .k = 6656 } };
+ const p2_cl_served = [_]c.Shape{ .{ .rows = 193, .n = 4096, .k = 6656 }, .{ .rows = 224, .n = 8192, .k = 6656 }, .{ .rows = 256, .n = 16384, .k = 6656 } };
+ 
+-fn noSums(_: c.Shape) usize { return 0; }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
+ 
+ const LmKind = enum { d64, d64_cl, d96, p2_cl };
+ 
+@@ -256,7 +258,7 @@ pub const Set = struct {
+         const ref_f = try m.function("tf_mg4_gemm2");
+         try ref_f.allowDynamicShared(41520);
+         for (&self.cases, 0..) |*x, i| {
+-            const kind: LmKind = @enumFromInt(i / 2);
++            const kind: LmKind = @fromBackingInt(@intCast(i / 2));
+             const f = try m.function(lmSymbol(kind));
+             try f.allowDynamicShared(lmSmem(kind));
+             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .fused_f = f, .merge_f = merge_f, .ref_gemm_f = ref_f, .round_k = &self.round_k.?, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
+diff --git a/zig/tests/cuda/contract_muse_glimmer_m8d.zig b/zig/tests/cuda/contract_muse_glimmer_m8d.zig
+index c1d47475b2..023d182f81 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_m8d.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_m8d.zig
+@@ -10,9 +10,15 @@ const c = core.contract.spec;
+ const g = core.contract.gates;
+ 
+ const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
+-fn noSums(_: c.Shape) usize { return 0; }
+-fn int(v: usize) c_int { return @intCast(v); }
+-fn ceil(n: usize, d: usize) u32 { return @intCast((n + d - 1) / d); }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++fn int(v: usize) c_int {
++    return @intCast(v);
++}
++fn ceil(n: usize, d: usize) u32 {
++    return @intCast((n + d - 1) / d);
++}
+ 
+ fn packAct(a: std.mem.Allocator, xc: []const u8, xs: []const u8, rows: usize, pk: usize) !struct { c: []u8, s: []u8 } {
+     const p = quant.padRows(rows);
+@@ -59,8 +65,13 @@ pub const P1Ks2PersClCase = struct {
+     control: bool = false,
+     shape: c.Shape = undefined,
+     alpha: f32 = 0.05,
+-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
+-    dev_out: u64 = 0, dev_ref: u64 = 0,
++    dev_xc: u64 = 0,
++    dev_xs: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_w: u64 = 0,
++    dev_ws: u64 = 0,
++    dev_out: u64 = 0,
++    dev_ref: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(P1Ks2PersClCase);
+@@ -82,9 +93,16 @@ pub const P1Ks2PersClCase = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *P1Ks2PersClCase) void { self.rig.deinit(); }
+-    pub fn count(self: *const P1Ks2PersClCase) usize { return self.shape.rows * self.shape.n * 2; }
+-    pub fn reference(_: *P1Ks2PersClCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn deinit(self: *P1Ks2PersClCase) void {
++        self.rig.deinit();
++    }
++    pub fn count(self: *const P1Ks2PersClCase) usize {
++        return self.shape.rows * self.shape.n * 2;
++    }
++    pub fn reference(_: *P1Ks2PersClCase, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *P1Ks2PersClCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.rows > 256 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
+@@ -116,7 +134,10 @@ pub const P1Ks2PersClCase = struct {
+             xs[3 * shape.k / 16 + 2] = 0x7f;
+         }
+         const pa = try packAct(a, xc, xs, shape.rows, shape.k);
+-        defer { a.free(pa.c); a.free(pa.s); }
++        defer {
++            a.free(pa.c);
++            a.free(pa.s);
++        }
+         self.dev_xc = try self.rig.input(pa.c);
+         self.dev_xs = try self.rig.input(pa.s);
+         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
+@@ -184,8 +205,17 @@ pub const LmD16Topk16Case = struct {
+     control: bool = false,
+     shape: c.Shape = undefined,
+     alpha: f32 = 0.05,
+-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
+-    dev_pv: u64 = 0, dev_pi: u64 = 0, dev_pbad: u64 = 0, dev_logits: u64 = 0, dev_out: u64 = 0, dev_ref: u64 = 0,
++    dev_xc: u64 = 0,
++    dev_xs: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_w: u64 = 0,
++    dev_ws: u64 = 0,
++    dev_pv: u64 = 0,
++    dev_pi: u64 = 0,
++    dev_pbad: u64 = 0,
++    dev_logits: u64 = 0,
++    dev_out: u64 = 0,
++    dev_ref: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(LmD16Topk16Case);
+@@ -213,9 +243,16 @@ pub const LmD16Topk16Case = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *LmD16Topk16Case) void { self.rig.deinit(); }
+-    pub fn count(self: *const LmD16Topk16Case) usize { return self.shape.rows * 16 * 8; }
+-    pub fn reference(_: *LmD16Topk16Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn deinit(self: *LmD16Topk16Case) void {
++        self.rig.deinit();
++    }
++    pub fn count(self: *const LmD16Topk16Case) usize {
++        return self.shape.rows * 16 * 8;
++    }
++    pub fn reference(_: *LmD16Topk16Case, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *LmD16Topk16Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.rows > 16 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
+@@ -252,7 +289,10 @@ pub const LmD16Topk16Case = struct {
+             xs[3 * pk / 16 + 2] = 0x7f;
+         }
+         const pa = try packAct(a, xc, xs, shape.rows, pk);
+-        defer { a.free(pa.c); a.free(pa.s); }
++        defer {
++            a.free(pa.c);
++            a.free(pa.s);
++        }
+         self.dev_xc = try self.rig.input(pa.c);
+         self.dev_xs = try self.rig.input(pa.s);
+         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
+diff --git a/zig/tests/cuda/contract_muse_glimmer_p1.zig b/zig/tests/cuda/contract_muse_glimmer_p1.zig
+index b6be54397e..3fb668ee26 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_p1.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_p1.zig
+@@ -10,11 +10,20 @@ const c = core.contract.spec;
+ const g = core.contract.gates;
+ const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+ 
+-fn noSums(_: c.Shape) usize { return 0; }
+-fn stepDepthP1(s: c.Shape) usize { return s.k / 64 + 72; }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++fn stepDepthP1(s: c.Shape) usize {
++    return s.k / 64 + 72;
++}
+ 
+-fn fillE4m3Lut(lut: *[256]f32) void { for (lut, 0..) |*v, i| v.* = @floatCast(core.quant.fp8.e4m3(@intCast(i))); }
+-fn putNibble(codes: []u8, i: usize, v: u8) void { const b = &codes[i / 2]; b.* = if (i % 2 == 0) (b.* & 0xf0) | v else (b.* & 0x0f) | (v << 4); }
++fn fillE4m3Lut(lut: *[256]f32) void {
++    for (lut, 0..) |*v, i| v.* = @floatCast(core.quant.fp8.e4m3(@intCast(i)));
++}
++fn putNibble(codes: []u8, i: usize, v: u8) void {
++    const b = &codes[i / 2];
++    b.* = if (i % 2 == 0) (b.* & 0xf0) | v else (b.* & 0x0f) | (v << 4);
++}
+ 
+ fn packAct1(a: std.mem.Allocator, xc: []const u8, xs: []const u8, rows: usize, k: usize) !struct { c: []u8, s: []u8 } {
+     const p = quant.padRows(rows);
+@@ -87,9 +96,16 @@ pub const SwigluP1Case = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *SwigluP1Case) void { self.rig.deinit(); }
+-    pub fn count(self: *const SwigluP1Case) usize { return self.shape.rows * self.shape.n * 2; }
+-    pub fn reference(_: *SwigluP1Case, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn deinit(self: *SwigluP1Case) void {
++        self.rig.deinit();
++    }
++    pub fn count(self: *const SwigluP1Case) usize {
++        return self.shape.rows * self.shape.n * 2;
++    }
++    pub fn reference(_: *SwigluP1Case, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *SwigluP1Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.n < 128 or shape.n % 128 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
+@@ -115,7 +131,10 @@ pub const SwigluP1Case = struct {
+             xs[3 * shape.k / 16 + 2] = 0x7f;
+         }
+         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
+-        defer { a.free(pa.c); a.free(pa.s); }
++        defer {
++            a.free(pa.c);
++            a.free(pa.s);
++        }
+         self.dev_xc = try self.rig.input(pa.c);
+         self.dev_xs = try self.rig.input(pa.s);
+         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
+@@ -230,7 +249,9 @@ pub const P1FskCase = struct {
+         self.rig.deinit();
+     }
+ 
+-    pub fn count(self: *const P1FskCase) usize { return self.shape.rows * self.shape.n; }
++    pub fn count(self: *const P1FskCase) usize {
++        return self.shape.rows * self.shape.n;
++    }
+ 
+     pub fn prepare(self: *P1FskCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.rows > 256 or shape.n < 256 or shape.n % 128 != 0 or shape.k < 256 or shape.k % 128 != 0) return false;
+@@ -289,7 +310,10 @@ pub const P1FskCase = struct {
+             self.ws[self.z_col * (shape.k / 16) + 1] = 0x7f;
+         }
+         const pa = try packAct1(a, self.xc, self.xs, shape.rows, shape.k);
+-        defer { a.free(pa.c); a.free(pa.s); }
++        defer {
++            a.free(pa.c);
++            a.free(pa.s);
++        }
+         self.dev_xc = try self.rig.input(pa.c);
+         self.dev_xs = try self.rig.input(pa.s);
+         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(self.inv));
+@@ -325,8 +349,12 @@ pub const P1FskCase = struct {
+         try self.rig.s.synchronize();
+     }
+ 
+-    pub fn reference(self: *P1FskCase, want: []f64, mag: []f64) !void { return self.eval(null, want, mag); }
+-    pub fn simulate(self: *P1FskCase, acc: c.Accum, order: g.Order, out: []f64) !void { return self.eval(.{ .acc = acc, .order = order }, out, &.{}); }
++    pub fn reference(self: *P1FskCase, want: []f64, mag: []f64) !void {
++        return self.eval(null, want, mag);
++    }
++    pub fn simulate(self: *P1FskCase, acc: c.Accum, order: g.Order, out: []f64) !void {
++        return self.eval(.{ .acc = acc, .order = order }, out, &.{});
++    }
+ 
+     fn eval(self: *P1FskCase, sim: ?struct { acc: c.Accum, order: g.Order }, out: []f64, mag: []f64) !void {
+         const a = self.rig.gpu.gpa;
+@@ -364,7 +392,11 @@ pub const P1FskCase = struct {
+                 } else {
+                     var sum: f64 = 0;
+                     var m: f64 = 0;
+-                    for (0..k) |t| { const p = x_deq[r * k + t] * col[t]; sum += p; m += @abs(p); }
++                    for (0..k) |t| {
++                        const p = x_deq[r * k + t] * col[t];
++                        sum += p;
++                        m += @abs(p);
++                    }
+                     out[r * n + j] = sum * sc;
+                     mag[r * n + j] = m * @abs(sc);
+                 }
+@@ -390,8 +422,17 @@ pub const P1TopkCase = struct {
+     control: bool = false,
+     shape: c.Shape = undefined,
+     alpha: f32 = 0.05,
+-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
+-    dev_pv: u64 = 0, dev_pi: u64 = 0, dev_pbad: u64 = 0, dev_logits: u64 = 0, dev_out: u64 = 0, dev_ref: u64 = 0,
++    dev_xc: u64 = 0,
++    dev_xs: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_w: u64 = 0,
++    dev_ws: u64 = 0,
++    dev_pv: u64 = 0,
++    dev_pi: u64 = 0,
++    dev_pbad: u64 = 0,
++    dev_logits: u64 = 0,
++    dev_out: u64 = 0,
++    dev_ref: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(P1TopkCase);
+@@ -419,9 +460,16 @@ pub const P1TopkCase = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *P1TopkCase) void { self.rig.deinit(); }
+-    pub fn count(self: *const P1TopkCase) usize { return self.shape.rows * 16 * 8; }
+-    pub fn reference(_: *P1TopkCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn deinit(self: *P1TopkCase) void {
++        self.rig.deinit();
++    }
++    pub fn count(self: *const P1TopkCase) usize {
++        return self.shape.rows * 16 * 8;
++    }
++    pub fn reference(_: *P1TopkCase, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *P1TopkCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
+@@ -458,7 +506,10 @@ pub const P1TopkCase = struct {
+             xs[3 * shape.k / 16 + 2] = 0x7f;
+         }
+         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
+-        defer { a.free(pa.c); a.free(pa.s); }
++        defer {
++            a.free(pa.c);
++            a.free(pa.s);
++        }
+         self.dev_xc = try self.rig.input(pa.c);
+         self.dev_xs = try self.rig.input(pa.s);
+         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
+diff --git a/zig/tests/cuda/contract_muse_glimmer_p1p.zig b/zig/tests/cuda/contract_muse_glimmer_p1p.zig
+index 4585fff7bb..2f73466a12 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_p1p.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_p1p.zig
+@@ -9,7 +9,9 @@ const quant = @import("contract_muse_glimmer_quant.zig");
+ const c = core.contract.spec;
+ const g = core.contract.gates;
+ 
+-fn noSums(_: c.Shape) usize { return 0; }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
+ 
+ fn packAct1(a: std.mem.Allocator, xc: []const u8, xs: []const u8, rows: usize, k: usize) !struct { c: []u8, s: []u8 } {
+     const p = quant.padRows(rows);
+@@ -45,8 +47,18 @@ fn packWeight(rig: *rig_.Rig, pack: *const cuda.modelopt.Packer, wc: []const u8,
+ 
+ pub const Kind = enum { d64, d64_cl, d128_cl };
+ 
+-fn bmOf(k: Kind) usize { return switch (k) { .d64, .d64_cl => 64, .d128_cl => 128 }; }
+-fn smemOf(k: Kind) u32 { return switch (k) { .d64, .d64_cl => 97920, .d128_cl => 94304 }; }
++fn bmOf(k: Kind) usize {
++    return switch (k) {
++        .d64, .d64_cl => 64,
++        .d128_cl => 128,
++    };
++}
++fn smemOf(k: Kind) u32 {
++    return switch (k) {
++        .d64, .d64_cl => 97920,
++        .d128_cl => 94304,
++    };
++}
+ fn symOf(k: Kind) [:0]const u8 {
+     return switch (k) {
+         .d64 => "tf_mg4_gemm_swiglu_p1_d64_amax",
+@@ -69,9 +81,14 @@ pub const SwigluP1AmaxCase = struct {
+     control: bool = false,
+     shape: c.Shape = undefined,
+     alpha: [2]f32 = .{ 0.02, 0.025 },
+-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0,
+-    dev_w: [2]u64 = .{ 0, 0 }, dev_ws: [2]u64 = .{ 0, 0 },
+-    dev_out: u64 = 0, dev_amax: u64 = 0, dev_ref_y: u64 = 0,
++    dev_xc: u64 = 0,
++    dev_xs: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_w: [2]u64 = .{ 0, 0 },
++    dev_ws: [2]u64 = .{ 0, 0 },
++    dev_out: u64 = 0,
++    dev_amax: u64 = 0,
++    dev_ref_y: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(SwigluP1AmaxCase);
+@@ -84,13 +101,17 @@ pub const SwigluP1AmaxCase = struct {
+         };
+         return .{
+             .spec = .{
+-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
++                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
+                 .accum = .none,
+                 .depth = noSums,
+                 .out = .raw,
+                 .nan = .{ .stated = swi_rule },
+                 .tiles = .{ .{ .size = bmOf(self.kind) }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 128, .step = 128, .min = 128 } },
+-                .served = switch (self.kind) { .d64 => &d64_served, .d64_cl => &d64_cl_served, .d128_cl => &d128_cl_served },
++                .served = switch (self.kind) {
++                    .d64 => &d64_served,
++                    .d64_cl => &d64_cl_served,
++                    .d128_cl => &d128_cl_served,
++                },
+             },
+             .ctx = self,
+             .vt = &vt,
+@@ -98,13 +119,18 @@ pub const SwigluP1AmaxCase = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *SwigluP1AmaxCase) void { self.rig.deinit(); }
++    pub fn deinit(self: *SwigluP1AmaxCase) void {
++        self.rig.deinit();
++    }
+ 
+     pub fn count(self: *const SwigluP1AmaxCase) usize {
+         return self.shape.rows * self.shape.n * 2 + self.shape.rows * 4;
+     }
+ 
+-    pub fn reference(_: *SwigluP1AmaxCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn reference(_: *SwigluP1AmaxCase, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *SwigluP1AmaxCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
+@@ -130,7 +156,10 @@ pub const SwigluP1AmaxCase = struct {
+             xs[3 * shape.k / 16 + 2] = 0x7f;
+         }
+         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
+-        defer { a.free(pa.c); a.free(pa.s); }
++        defer {
++            a.free(pa.c);
++            a.free(pa.s);
++        }
+         self.dev_xc = try self.rig.input(pa.c);
+         self.dev_xs = try self.rig.input(pa.s);
+         self.dev_inv = if (fill == .nonfinite or shape.rows % 2 == 1) try self.rig.input(std.mem.sliceAsBytes(inv)) else 0;
+@@ -254,8 +283,17 @@ pub const P1TopkKs2ClCase = struct {
+     control: bool = false,
+     shape: c.Shape = undefined,
+     alpha: f32 = 0.05,
+-    dev_xc: u64 = 0, dev_xs: u64 = 0, dev_inv: u64 = 0, dev_w: u64 = 0, dev_ws: u64 = 0,
+-    dev_pv: u64 = 0, dev_pi: u64 = 0, dev_pbad: u64 = 0, dev_logits: u64 = 0, dev_out: u64 = 0, dev_ref: u64 = 0,
++    dev_xc: u64 = 0,
++    dev_xs: u64 = 0,
++    dev_inv: u64 = 0,
++    dev_w: u64 = 0,
++    dev_ws: u64 = 0,
++    dev_pv: u64 = 0,
++    dev_pi: u64 = 0,
++    dev_pbad: u64 = 0,
++    dev_logits: u64 = 0,
++    dev_out: u64 = 0,
++    dev_ref: u64 = 0,
+     msg: [240]u8 = undefined,
+ 
+     const vt = g.hooks(P1TopkKs2ClCase);
+@@ -283,9 +321,16 @@ pub const P1TopkKs2ClCase = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *P1TopkKs2ClCase) void { self.rig.deinit(); }
+-    pub fn count(self: *const P1TopkKs2ClCase) usize { return self.shape.rows * 16 * 8; }
+-    pub fn reference(_: *P1TopkKs2ClCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn deinit(self: *P1TopkKs2ClCase) void {
++        self.rig.deinit();
++    }
++    pub fn count(self: *const P1TopkKs2ClCase) usize {
++        return self.shape.rows * 16 * 8;
++    }
++    pub fn reference(_: *P1TopkKs2ClCase, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *P1TopkKs2ClCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.n < 64 or shape.n % 64 != 0 or shape.k < 128 or shape.k % 128 != 0) return false;
+@@ -321,7 +366,10 @@ pub const P1TopkKs2ClCase = struct {
+             xs[3 * shape.k / 16 + 2] = 0x7f;
+         }
+         const pa = try packAct1(a, xc, xs, shape.rows, shape.k);
+-        defer { a.free(pa.c); a.free(pa.s); }
++        defer {
++            a.free(pa.c);
++            a.free(pa.s);
++        }
+         self.dev_xc = try self.rig.input(pa.c);
+         self.dev_xs = try self.rig.input(pa.s);
+         self.dev_inv = try self.rig.input(std.mem.sliceAsBytes(inv));
+@@ -425,7 +473,7 @@ pub const Set = struct {
+         try topk_cl_f.allowDynamicShared(96272);
+         try p1_f.allowDynamicShared(46160);
+         for (&self.swi, 0..) |*x, i| {
+-            const kind: Kind = @enumFromInt(i / 2);
++            const kind: Kind = @fromBackingInt(@intCast(i / 2));
+             const f = try m.function(symOf(kind));
+             try f.allowDynamicShared(smemOf(kind));
+             x.* = .{
+diff --git a/zig/tests/cuda/contract_muse_glimmer_q2.zig b/zig/tests/cuda/contract_muse_glimmer_q2.zig
+index 8b3024e7b4..fe2024bd80 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_q2.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_q2.zig
+@@ -11,9 +11,31 @@ const g = core.contract.gates;
+ 
+ pub const Kind = enum { d16, d64, d64_pers, d64_cl, d96, pair2 };
+ 
+-fn bmOf(k: Kind) usize { return switch (k) { .d16 => 16, .d64, .d64_pers, .d64_cl => 64, .d96 => 96, .pair2 => 128 }; }
+-fn thrOf(k: Kind) u32 { return switch (k) { .d16 => 128, .d64 => 256, .d64_pers, .d64_cl, .d96, .pair2 => 288 }; }
+-fn smemOf(k: Kind) u32 { return switch (k) { .d16 => 46144, .d64 => 46160, .d64_pers => 97888, .d64_cl => 96864, .d96 => 100176, .pair2 => 41520 }; }
++fn bmOf(k: Kind) usize {
++    return switch (k) {
++        .d16 => 16,
++        .d64, .d64_pers, .d64_cl => 64,
++        .d96 => 96,
++        .pair2 => 128,
++    };
++}
++fn thrOf(k: Kind) u32 {
++    return switch (k) {
++        .d16 => 128,
++        .d64 => 256,
++        .d64_pers, .d64_cl, .d96, .pair2 => 288,
++    };
++}
++fn smemOf(k: Kind) u32 {
++    return switch (k) {
++        .d16 => 46144,
++        .d64 => 46160,
++        .d64_pers => 97888,
++        .d64_cl => 96864,
++        .d96 => 100176,
++        .pair2 => 41520,
++    };
++}
+ fn symOf(k: Kind) [:0]const u8 {
+     return switch (k) {
+         .d16 => "tf_mg4_gemm2_swiglu_d16_q2",
+@@ -25,7 +47,9 @@ fn symOf(k: Kind) [:0]const u8 {
+     };
+ }
+ 
+-fn noSums(_: c.Shape) usize { return 0; }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
+ 
+ const rule = "bit-equal codes and scales to tf_mg4_gemm2_swiglu + tf_mg4_quant_row2_amax(g = g_out); NaN propagates to 0x7f";
+ const d16_served = [_]c.Shape{ .{ .rows = 1, .n = 256, .k = 256 }, .{ .rows = 16, .n = 512, .k = 256 } };
+@@ -75,13 +99,20 @@ pub const SwigluQ2Case = struct {
+         };
+         return .{
+             .spec = .{
+-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
++                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
+                 .accum = .none,
+                 .depth = noSums,
+                 .out = .raw,
+                 .nan = .{ .stated = rule },
+                 .tiles = .{ .{ .size = bmOf(self.kind) }, .{ .size = 64, .step = 64, .min = 64 }, .{ .size = 128, .step = 128, .min = 128 } },
+-                .served = switch (self.kind) { .d16 => &d16_served, .d64 => &d64_served, .d64_pers => &d64_pers_served, .d64_cl => &d64_cl_served, .d96 => &d96_served, .pair2 => &p2_served },
++                .served = switch (self.kind) {
++                    .d16 => &d16_served,
++                    .d64 => &d64_served,
++                    .d64_pers => &d64_pers_served,
++                    .d64_cl => &d64_cl_served,
++                    .d96 => &d96_served,
++                    .pair2 => &p2_served,
++                },
+             },
+             .ctx = self,
+             .vt = &vt,
+@@ -89,7 +120,9 @@ pub const SwigluQ2Case = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *SwigluQ2Case) void { self.rig.deinit(); }
++    pub fn deinit(self: *SwigluQ2Case) void {
++        self.rig.deinit();
++    }
+ 
+     fn outSizes(self: *const SwigluQ2Case) [2]usize {
+         const p = quant.padRows(self.shape.rows);
+@@ -324,17 +357,26 @@ pub const GemmScCase = struct {
+             .{ "cuda muse_glimmer tf_mg4_gemm2_d64_pers_cl_sc (fused lm_head + softcap 64x128 cl2)", "control: muse_glimmer tf_mg4_gemm2_d64_pers_cl_sc wrong cap" },
+             .{ "cuda muse_glimmer tf_mg4_gemm2_d96_sc (fused lm_head + softcap 96x128)", "control: muse_glimmer tf_mg4_gemm2_d96_sc wrong cap" },
+         };
+-        const bm_t: usize = switch (self.kind) { .pair2 => 128, .d64_pers, .d64_cl => 64, .d96 => 96 };
++        const bm_t: usize = switch (self.kind) {
++            .pair2 => 128,
++            .d64_pers, .d64_cl => 64,
++            .d96 => 96,
++        };
+         const kstep: usize = if (self.kind == .pair2) 64 else 128;
+         return .{
+             .spec = .{
+-                .name = names[@intFromEnum(self.kind)][@intFromBool(self.control)],
++                .name = names[@backingInt(self.kind)][@intFromBool(self.control)],
+                 .accum = .none,
+                 .depth = noSums,
+                 .out = .raw,
+                 .nan = .{ .stated = sc_rule },
+                 .tiles = .{ .{ .size = bm_t }, .{ .size = 128, .step = 64, .min = 64 }, .{ .size = kstep, .step = kstep, .min = kstep } },
+-                .served = switch (self.kind) { .pair2 => &sc_p2_served, .d64_pers => &sc_d64_served, .d64_cl => &sc_d64_cl_served, .d96 => &sc_d96_served },
++                .served = switch (self.kind) {
++                    .pair2 => &sc_p2_served,
++                    .d64_pers => &sc_d64_served,
++                    .d64_cl => &sc_d64_cl_served,
++                    .d96 => &sc_d96_served,
++                },
+             },
+             .ctx = self,
+             .vt = &vt,
+@@ -342,7 +384,9 @@ pub const GemmScCase = struct {
+         };
+     }
+ 
+-    pub fn deinit(self: *GemmScCase) void { self.rig.deinit(); }
++    pub fn deinit(self: *GemmScCase) void {
++        self.rig.deinit();
++    }
+ 
+     pub fn prepare(self: *GemmScCase, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         const kstep: usize = if (self.kind == .pair2) 64 else 128;
+@@ -413,7 +457,11 @@ pub const GemmScCase = struct {
+ 
+     pub fn run(self: *GemmScCase) !void {
+         const x = self.shape;
+-        const bm_t: usize = switch (self.kind) { .pair2 => 128, .d64_pers, .d64_cl => 64, .d96 => 96 };
++        const bm_t: usize = switch (self.kind) {
++            .pair2 => 128,
++            .d64_pers, .d64_cl => 64,
++            .d96 => 96,
++        };
+         const rows_t = (x.rows + bm_t - 1) / bm_t;
+         const n_tiles = (x.n + 127) / 128;
+         var a: cuda.Args = .{};
+@@ -441,8 +489,13 @@ pub const GemmScCase = struct {
+         try self.rig.s.synchronize();
+     }
+ 
+-    pub fn count(self: *GemmScCase) usize { return self.shape.rows * self.shape.n; }
+-    pub fn reference(_: *GemmScCase, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    pub fn count(self: *GemmScCase) usize {
++        return self.shape.rows * self.shape.n;
++    }
++    pub fn reference(_: *GemmScCase, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn check(self: *GemmScCase, at: g.Gate) !?[]const u8 {
+         const x = self.shape;
+@@ -512,7 +565,7 @@ pub const Set = struct {
+         try ref_swi_f.allowDynamicShared(41520);
+         try ref_gemm_f.allowDynamicShared(41520);
+         for (&self.cases, 0..) |*x, i| {
+-            const kind: Kind = @enumFromInt(i / 2);
++            const kind: Kind = @fromBackingInt(@intCast(i / 2));
+             const f = try m.function(symOf(kind));
+             try f.allowDynamicShared(smemOf(kind));
+             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .ref_swi_f = ref_swi_f, .ref_q2_f = ref_q2_f, .pack = &self.pack.?, .silu_lut = self.silu_lut.?.ptr, .kind = kind, .control = i % 2 == 1 };
+@@ -520,9 +573,9 @@ pub const Set = struct {
+         const sc_syms = [4][:0]const u8{ "tf_mg4_gemm2_sc", "tf_mg4_gemm2_d64_pers_sc", "tf_mg4_gemm2_d64_pers_cl_sc", "tf_mg4_gemm2_d96_sc" };
+         const sc_smem = [4]u32{ 41520, 92256, 92256, 92224 };
+         for (&self.sc_cases, 0..) |*x, i| {
+-            const kind: ScKind = @enumFromInt(i / 2);
+-            const f = try m.function(sc_syms[@intFromEnum(kind)]);
+-            try f.allowDynamicShared(sc_smem[@intFromEnum(kind)]);
++            const kind: ScKind = @fromBackingInt(@intCast(i / 2));
++            const f = try m.function(sc_syms[@backingInt(kind)]);
++            try f.allowDynamicShared(sc_smem[@backingInt(kind)]);
+             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .ref_gemm_f = ref_gemm_f, .act = &self.act.?, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
+         }
+         self.used = true;
+diff --git a/zig/tests/cuda/contract_muse_glimmer_qkvg.zig b/zig/tests/cuda/contract_muse_glimmer_qkvg.zig
+index 7b7df869c6..c74f339734 100644
+--- a/zig/tests/cuda/contract_muse_glimmer_qkvg.zig
++++ b/zig/tests/cuda/contract_muse_glimmer_qkvg.zig
+@@ -17,8 +17,12 @@ const smem2: u32 = 41520;
+ const threads2: u32 = 288;
+ const qk_eps: f32 = 1e-6;
+ 
+-fn noSums(_: c.Shape) usize { return 0; }
+-fn qkDepth(_: c.Shape) usize { return head_dim; }
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++fn qkDepth(_: c.Shape) usize {
++    return head_dim;
++}
+ 
+ /// Contract for `tf_mg4_rope_cs` (precomputed prompt RoPE cos/sin table) + planted shifted-p0 red control.
+ pub const RopeCs = struct {
+@@ -40,16 +44,27 @@ pub const RopeCs = struct {
+         return .{
+             .spec = .{
+                 .name = if (self.control) "control: muse_glimmer tf_mg4_rope_cs shifted p0" else "cuda muse_glimmer tf_mg4_rope_cs",
+-                .accum = .none, .depth = noSums, .ops = 4, .out = .f32,
++                .accum = .none,
++                .depth = noSums,
++                .ops = 4,
++                .out = .f32,
+                 .tiles = .{ .{ .size = 4 }, .{}, .{ .size = 64 } },
+                 .served = &served,
+             },
+-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
+         };
+     }
+ 
+-    pub fn deinit(self: *RopeCs) void { self.rig.gpu.gpa.free(self.inv); self.inv = &.{}; self.rig.deinit(); }
+-    pub fn count(self: *const RopeCs) usize { return 2 * self.shape.rows * 64; }
++    pub fn deinit(self: *RopeCs) void {
++        self.rig.gpu.gpa.free(self.inv);
++        self.inv = &.{};
++        self.rig.deinit();
++    }
++    pub fn count(self: *const RopeCs) usize {
++        return 2 * self.shape.rows * 64;
++    }
+ 
+     pub fn prepare(self: *RopeCs, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.rows > 512 or shape.n != 64) return false;
+@@ -226,16 +241,24 @@ pub const QkvgSliding = struct {
+         return .{
+             .spec = .{
+                 .name = if (self.control) "control: muse_glimmer tf_mg4_gemm2_qkvg_sliding told one row fewer" else "cuda muse_glimmer tf_mg4_gemm2_qkvg_sliding",
+-                .accum = .f32, .depth = qkDepth, .ops = 8, .out = .bf16,
++                .accum = .f32,
++                .depth = qkDepth,
++                .ops = 8,
++                .out = .bf16,
+                 .sums = .{ .bf16 = 0, .why = "bf16 output follows ss^-1/2 so a bf16 sum error is a few output ulps", .exact = false },
+                 .tiles = .{ .{ .size = bm }, .{ .size = 4, .step = 4, .min = 4 }, .{ .size = 128, .step = 128, .min = 128 } },
+                 .served = &served,
+             },
+-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
+         };
+     }
+ 
+-    pub fn deinit(self: *QkvgSliding) void { self.freeHost(); self.rig.deinit(); }
++    pub fn deinit(self: *QkvgSliding) void {
++        self.freeHost();
++        self.rig.deinit();
++    }
+ 
+     fn freeHost(self: *QkvgSliding) void {
+         const a = self.rig.gpu.gpa;
+@@ -358,7 +381,15 @@ pub const QkvgSliding = struct {
+ };
+ 
+ const AttnSegsI8 = extern struct {
+-    kc: [8]u64, vc: [8]u64, ks: [8]u64, vs: [8]u64, meta: [8]u64, pt: [8]u64, ps: i64, row0: [8]c_int, n: c_int,
++    kc: [8]u64,
++    vc: [8]u64,
++    ks: [8]u64,
++    vs: [8]u64,
++    meta: [8]u64,
++    pt: [8]u64,
++    ps: i64,
++    row0: [8]c_int,
++    n: c_int,
+ };
+ const QkW = extern struct { q: u64, k: u64, bf16: i32 };
+ 
+@@ -392,13 +423,17 @@ pub const QkvgFull = struct {
+         return .{
+             .spec = .{
+                 .name = if (self.control) "control: muse_glimmer tf_mg4_gemm2_qkvg_full told one row fewer" else "cuda muse_glimmer tf_mg4_gemm2_qkvg_full (frag bit-exact)",
+-                .accum = .none, .depth = noSums, .out = .raw,
++                .accum = .none,
++                .depth = noSums,
++                .out = .raw,
+                 .replaces = "tf_mg4_gemm2 then tf_mg_qk_kv_fp8_wht",
+                 .nan = .{ .stated = "NaN/+Inf/-Inf inv and 0x7f e4m3 weight scale match unfused gemm2 + qk_kv_fp8_wht bytes" },
+                 .tiles = .{ .{ .size = bm }, .{ .size = 4, .step = 4, .min = 4 }, .{ .size = 128, .step = 128, .min = 128 } },
+                 .served = &served,
+             },
+-            .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null,
++            .ctx = self,
++            .vt = &vt,
++            .control = if (self.control) .shapes else null,
+         };
+     }
+ 
+@@ -411,9 +446,16 @@ pub const QkvgFull = struct {
+         self.rig.deinit();
+     }
+ 
+-    fn arenaBytes(self: *const QkvgFull) usize { return self.np * fp8_ref.fp8_layer_page_bytes; }
+-    pub fn count(self: *const QkvgFull) usize { return 2 * self.shape.rows * self.shape.n * head_dim * 2 + self.arenaBytes(); }
+-    pub fn reference(_: *QkvgFull, want: []f64, mag: []f64) !void { @memset(want, 0); @memset(mag, 0); }
++    fn arenaBytes(self: *const QkvgFull) usize {
++        return self.np * fp8_ref.fp8_layer_page_bytes;
++    }
++    pub fn count(self: *const QkvgFull) usize {
++        return 2 * self.shape.rows * self.shape.n * head_dim * 2 + self.arenaBytes();
++    }
++    pub fn reference(_: *QkvgFull, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
+ 
+     pub fn prepare(self: *QkvgFull, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.rows == 0 or shape.rows > 320 or shape.n < 4 or shape.n > 32 or shape.n % 4 != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
+@@ -480,9 +522,15 @@ pub const QkvgFull = struct {
+         try self.rig.zero(self.base_arena, self.arenaBytes());
+         const cb = fp8_ref.page_tokens * fp8_ref.kv_width;
+         const src: cuda.qk_rows.Src = .{
+-            .q = self.dev[8], .q_ld = @intCast(n), .q_hs = head_dim,
+-            .k = self.dev[8] + 2 * qw * 2, .k_ld = @intCast(n), .k_hs = head_dim,
+-            .v = self.dev[8] + (2 * qw + kvw) * 2, .v_ld = @intCast(n), .v_hs = head_dim,
++            .q = self.dev[8],
++            .q_ld = @intCast(n),
++            .q_hs = head_dim,
++            .k = self.dev[8] + 2 * qw * 2,
++            .k_ld = @intCast(n),
++            .k_hs = head_dim,
++            .v = self.dev[8] + (2 * qw + kvw) * 2,
++            .v_ld = @intCast(n),
++            .v_hs = head_dim,
+         };
+         const nw: QkW = .{ .q = self.dev[7], .k = self.dev[7] + head_dim * 4, .bf16 = 0 };
+         var sg = std.mem.zeroes(AttnSegsI8);

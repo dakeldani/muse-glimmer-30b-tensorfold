@@ -2,70 +2,70 @@
   "schema": 1,
   "kind": "opencode_cache_vision_torture",
   "hardware": "gb10x1",
-  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
-  "engine_commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
+  "engine_tree": "",
+  "engine_commit": "",
   "model": "muse-glimmer",
   "verdict": "PASS",
-  "live_duration_s": 166.226,
-  "cold_restart_nvme_duration_s": 8.906,
+  "live_duration_s": 177.39,
+  "cold_restart_nvme_duration_s": 5.576,
   "suites": {
     "agentic_6turn_loop": {
       "passed": true,
-      "duration_s": 11.359,
+      "duration_s": 9.185,
       "turns_completed": 6,
       "turns": [
         {
           "step": "turn1_read",
           "ok": true,
           "finish_reason": "tool_calls",
-          "prompt_tokens": 8996,
-          "completion_tokens": 83,
-          "ttft_s": 3.7812,
+          "prompt_tokens": 9105,
+          "completion_tokens": 90,
+          "ttft_s": 3.6831,
           "n_tools": 1
         },
         {
           "step": "turn2_grep",
           "ok": true,
           "finish_reason": "tool_calls",
-          "prompt_tokens": 9162,
-          "completion_tokens": 96,
-          "ttft_s": 0.3402,
+          "prompt_tokens": 9219,
+          "completion_tokens": 74,
+          "ttft_s": 0.3262,
           "n_tools": 1
         },
         {
           "step": "turn3_parallel",
           "ok": true,
           "finish_reason": "tool_calls",
-          "prompt_tokens": 9322,
-          "completion_tokens": 131,
-          "ttft_s": 0.3434,
+          "prompt_tokens": 9359,
+          "completion_tokens": 129,
+          "ttft_s": 0.3394,
           "n_tools": 2
         },
         {
           "step": "turn4_edit",
           "ok": true,
           "finish_reason": "tool_calls",
-          "prompt_tokens": 9572,
-          "completion_tokens": 121,
-          "ttft_s": 0.3568,
+          "prompt_tokens": 9567,
+          "completion_tokens": 111,
+          "ttft_s": 0.3469,
           "n_tools": 1
         },
         {
           "step": "turn5_test",
           "ok": true,
           "finish_reason": "tool_calls",
-          "prompt_tokens": 9735,
-          "completion_tokens": 74,
-          "ttft_s": 0.3461,
+          "prompt_tokens": 9708,
+          "completion_tokens": 59,
+          "ttft_s": 0.4219,
           "n_tools": 1
         },
         {
           "step": "turn6_final",
           "ok": true,
           "finish_reason": "stop",
-          "prompt_tokens": 9885,
-          "completion_tokens": 121,
-          "ttft_s": 0.3466,
+          "prompt_tokens": 9812,
+          "completion_tokens": 49,
+          "ttft_s": 0.3276,
           "n_tools": 0
         }
       ],
@@ -73,7 +73,7 @@
     },
     "thinking_and_xgrammar": {
       "passed": true,
-      "duration_s": 6.851,
+      "duration_s": 8.464,
       "thinking_math_ok": true,
       "thinking_tool_ok": true,
       "xgrammar_json_ok": true,
@@ -83,7 +83,7 @@
     },
     "concurrent_opencode_4way": {
       "passed": true,
-      "duration_s": 11.565,
+      "duration_s": 10.665,
       "sessions": 4,
       "sessions_ok": 4,
       "details": [
@@ -92,8 +92,8 @@
           "marker_found": true,
           "tool_code_found": true,
           "leaked_other_markers": [],
-          "t1_ttft_s": 2.0033,
-          "t2_ttft_s": 1.2098,
+          "t1_ttft_s": 7.2286,
+          "t2_ttft_s": 0.4897,
           "error": null
         },
         {
@@ -101,8 +101,8 @@
           "marker_found": true,
           "tool_code_found": true,
           "leaked_other_markers": [],
-          "t1_ttft_s": 6.4323,
-          "t2_ttft_s": 0.6664,
+          "t1_ttft_s": 1.8002,
+          "t2_ttft_s": 1.0763,
           "error": null
         },
         {
@@ -110,8 +110,8 @@
           "marker_found": true,
           "tool_code_found": true,
           "leaked_other_markers": [],
-          "t1_ttft_s": 8.0926,
-          "t2_ttft_s": 0.5016,
+          "t1_ttft_s": 8.8462,
+          "t2_ttft_s": 0.4849,
           "error": null
         },
         {
@@ -119,8 +119,8 @@
           "marker_found": true,
           "tool_code_found": true,
           "leaked_other_markers": [],
-          "t1_ttft_s": 9.7831,
-          "t2_ttft_s": 0.502,
+          "t1_ttft_s": 5.625,
+          "t2_ttft_s": 0.6314,
           "error": null
         }
       ],
@@ -128,66 +128,66 @@
     },
     "prompt_cache_live": {
       "passed": true,
-      "duration_s": 104.28,
+      "duration_s": 106.765,
       "ram_hit": {
-        "cold_ttft_s": 6.5873,
-        "warm_ttft_s": 0.2151,
-        "prompt_tokens": 20064,
-        "speedup": 30.62,
+        "cold_ttft_s": 5.9751,
+        "warm_ttft_s": 0.1946,
+        "prompt_tokens": 20164,
+        "speedup": 30.7,
         "sha_match": true
       },
       "divergence": {
-        "a_ttft_s": 6.8376,
-        "b_ttft_s": 2.7224,
+        "a_ttft_s": 5.5356,
+        "b_ttft_s": 5.7259,
         "a_ok": true,
         "b_ok": true
       },
       "eviction_replay": {
-        "first_ttft_s": 8.5617,
-        "replay_ttft_s": 0.2153,
+        "first_ttft_s": 7.4711,
+        "replay_ttft_s": 0.2583,
         "sha_match": true
       },
       "concurrent_6way": [
         {
           "label": "shared_0",
           "ok": true,
-          "ttft_s": 10.9719,
-          "prompt_tokens": 16082,
+          "ttft_s": 25.0185,
+          "prompt_tokens": 15166,
           "error": null
         },
         {
           "label": "shared_1",
           "ok": true,
-          "ttft_s": 8.2913,
-          "prompt_tokens": 16082,
+          "ttft_s": 4.7707,
+          "prompt_tokens": 15166,
           "error": null
         },
         {
           "label": "shared_2",
           "ok": true,
-          "ttft_s": 5.2632,
-          "prompt_tokens": 16082,
+          "ttft_s": 34.9004,
+          "prompt_tokens": 15166,
           "error": null
         },
         {
           "label": "unique_0",
           "ok": true,
-          "ttft_s": 20.2056,
-          "prompt_tokens": 16408,
+          "ttft_s": 34.7044,
+          "prompt_tokens": 16926,
           "error": null
         },
         {
           "label": "unique_1",
           "ok": true,
-          "ttft_s": 28.6583,
-          "prompt_tokens": 16408,
+          "ttft_s": 18.2785,
+          "prompt_tokens": 16926,
           "error": null
         },
         {
           "label": "unique_2",
           "ok": true,
-          "ttft_s": 24.3813,
-          "prompt_tokens": 16408,
+          "ttft_s": 18.4698,
+          "prompt_tokens": 16926,
           "error": null
         }
       ],
@@ -195,37 +195,37 @@
     },
     "vision_torture": {
       "passed": true,
-      "duration_s": 32.171,
+      "duration_s": 32.274,
       "repeat_5x": {
         "count": 5,
         "unique_shas": 1,
         "ttfts_s": [
-          0.638,
-          0.1656,
-          0.1667,
-          0.167,
-          0.1689
+          0.608,
+          0.1619,
+          0.1617,
+          0.1647,
+          0.1613
         ],
-        "sample": "There is a red square, a blue square, and a green oval."
+        "sample": "- Red square\n- Blue square\n- Green oval"
       },
       "distinct_images": {
         "red_box": {
           "ok": true,
-          "ttft_s": 0.2683,
-          "prompt_tokens": 185,
-          "snippet": "The main color is red, forming a solid square."
+          "ttft_s": 0.2629,
+          "prompt_tokens": 180,
+          "snippet": "The image is a solid red square."
         },
         "blue_yellow_stripes": {
           "ok": true,
-          "ttft_s": 0.2929,
-          "prompt_tokens": 219,
-          "snippet": "The image features alternating vertical blue and yellow stripes."
+          "ttft_s": 0.2566,
+          "prompt_tokens": 183,
+          "snippet": "The image features vertical alternating stripes of blue and yellow."
         },
         "green_checker": {
           "ok": true,
-          "ttft_s": 0.2742,
-          "prompt_tokens": 205,
-          "snippet": "The image shows a green and black checkerboard pattern."
+          "ttft_s": 0.2672,
+          "prompt_tokens": 188,
+          "snippet": "The image shows a 5\u00d75 checkerboard pattern of alternating bright green and black squares."
         }
       },
       "two_image_turn_ok": true,
@@ -234,31 +234,31 @@
         {
           "kind": "vision_red",
           "ok": true,
-          "ttft_s": 0.5329,
-          "snippet": "red"
+          "ttft_s": 0.9926,
+          "snippet": "Red"
         },
         {
           "kind": "vision_green",
           "ok": true,
-          "ttft_s": 0.5331,
-          "snippet": "Green"
+          "ttft_s": 0.9924,
+          "snippet": "green"
         },
         {
           "kind": "text_4k",
           "ok": true,
-          "ttft_s": 3.417,
-          "snippet": "MIX-TEXT-6621"
+          "ttft_s": 2.6234,
+          "snippet": "MIX-TEXT-6621 does not appear in the pro"
         },
         {
           "kind": "text_tool",
           "ok": true,
-          "ttft_s": 2.4702,
+          "ttft_s": 3.7699,
           "n_tools": 1
         }
       ],
       "vision_prompt_cache": {
-        "first_ttft_s": 1.3594,
-        "second_ttft_s": 0.1871,
+        "first_ttft_s": 1.2899,
+        "second_ttft_s": 0.1804,
         "followup_ok": true
       },
       "failures": []
@@ -270,7 +270,7 @@
     "passed": true,
     "tool_events": 2,
     "file_created": true,
-    "content": "OPENCODE-SPARK-V2-OK"
+    "content": "OPENCODE-SPARK-V3-OK"
   },
   "cold_restart_nvme_restore": {
     "passed": true,
@@ -278,36 +278,39 @@
       {
         "name": "text_10k_coding",
         "ok": true,
-        "prompt_tokens": 21633,
-        "pre_ttft_s": 6.7634,
-        "post_ttft_s": 2.6023,
-        "speedup": 2.6,
+        "prompt_tokens": 20164,
+        "cached_tokens": 20162,
+        "pre_ttft_s": 6.1032,
+        "post_ttft_s": 1.5715,
+        "speedup": 3.88,
         "parity_exact": true
       },
       {
         "name": "tool_8k_agentic",
         "ok": true,
-        "prompt_tokens": 18157,
-        "pre_ttft_s": 5.8364,
-        "post_ttft_s": 2.2121,
-        "speedup": 2.64,
+        "prompt_tokens": 17665,
+        "cached_tokens": 17663,
+        "pre_ttft_s": 5.9797,
+        "post_ttft_s": 2.2023,
+        "speedup": 2.72,
         "parity_exact": true
       },
       {
         "name": "vision_plus_text_2k",
         "ok": true,
-        "prompt_tokens": 4507,
-        "pre_ttft_s": 2.0161,
-        "post_ttft_s": 1.9436,
-        "speedup": 1.04,
+        "prompt_tokens": 4216,
+        "cached_tokens": 149,
+        "pre_ttft_s": 1.6966,
+        "post_ttft_s": 1.8026,
+        "speedup": 0.94,
         "parity_exact": true
       }
     ],
     "metrics_cache_lines": [
-      "tensorfold:prompt_tokens_total 44297",
+      "tensorfold:prompt_tokens_total 42045",
       "tensorfold:prompt_cache_states 4",
-      "tensorfold:prompt_cache_bytes 969047040",
-      "tensorfold:prompt_tokens_cached_total 39935",
+      "tensorfold:prompt_cache_bytes 954057728",
+      "tensorfold:prompt_tokens_cached_total 37974",
       "tensorfold:prompt_cache_lookups_total{reason=\"none\"} 2",
       "tensorfold:prompt_cache_lookups_total{reason=\"cold\"} 0",
       "tensorfold:prompt_cache_lookups_total{reason=\"too_short\"} 0",
@@ -323,7 +326,27 @@
       "tensorfold:prompt_cache_lookups_total{reason=\"evicted\"} 0",
       "tensorfold:prompt_cache_lookups_total{reason=\"shed\"} 0",
       "tensorfold:prompt_cache_lookups_total{reason=\"expired\"} 0",
-      "tensorfold:prompt_cache_lookups_total{reason=\"cleared\"} 0"
+      "tensorfold:prompt_cache_lookups_total{reason=\"cleared\"} 0",
+      "tensorfold:prompt_cache_lookups_total{reason=\"not_kept\"} 0",
+      "tensorfold:prompt_cache_lookups_total{reason=\"restore_failed\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"none\"} 4",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"cold\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"too_short\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"bypass\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"prompt_changed\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"reply_changed\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"image_changed\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"frame_changed\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"rows_changed\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"ends_inside\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"off_grid\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"between_marks\"} 4067",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"evicted\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"shed\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"expired\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"cleared\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"not_kept\"} 0",
+      "tensorfold:prompt_cache_lost_tokens_total{reason=\"restore_failed\"} 0"
     ],
     "failures": []
   }

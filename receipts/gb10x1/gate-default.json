@@ -1,141 +1,114 @@
 {
-  "schema": 1,
-  "kind": "gate",
-  "testkit": "0.5.21",
-  "kit": "78c01df0ec660a4908b82c3f658a44ddd8cc770b",
-  "dev": false,
-  "recipe": "muse-glimmer-nvfp4",
-  "hardware": "gb10x1",
-  "machine": {
-    "gpu_sku": "NVIDIA GB10",
-    "gpu_count": 1,
-    "power_cap_w": null,
-    "card_topology": "single",
-    "tp": 1,
-    "pp": 1,
-    "arch": "aarch64",
-    "nvme_read_gbps": 0.8
+ "schema": 1,
+ "kind": "gate",
+ "testkit": "0.5.21",
+ "kit": "78c01df0ec660a4908b82c3f658a44ddd8cc770b",
+ "dev": false,
+ "recipe": "muse-glimmer-nvfp4",
+ "hardware": "gb10x1",
+ "machine": {
+  "gpu_sku": "NVIDIA GB10",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64",
+  "nvme_read_gbps": 0.8
+ },
+ "engine": {
+  "name": "cuda",
+  "rev": "c7c270d1652f30851310bdcef40ce1abda8afd3b",
+  "tree": "2bad793ef6de945f58e50a2d9ac04a915db95631",
+  "series": 159
+ },
+ "target": "default",
+ "written": "2026-12-27T06:43:07Z",
+ "mock": false,
+ "results": [
+  {
+   "gate": "conformance",
+   "passed": true,
+   "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
+   "skipped": false,
+   "seconds": 388.5496255320031,
+   "metrics": {}
   },
-  "engine": {
-    "name": "cuda",
-    "rev": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
-    "tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
-    "series": 151
+  {
+   "gate": "hashes",
+   "passed": true,
+   "line": "12/12 equal; red with every seed moved",
+   "skipped": false,
+   "seconds": 99.37662193202414,
+   "metrics": {}
   },
-  "target": "default",
-  "written": "2026-12-25T12:56:37Z",
-  "mock": false,
-  "results": [
-    {
-      "gate": "conformance",
-      "passed": true,
-      "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
-      "skipped": false,
-      "seconds": 392.3807143520098,
-      "metrics": {}
-    },
-    {
-      "gate": "hashes",
-      "passed": true,
-      "line": "12/12 equal; red with every seed moved",
-      "skipped": false,
-      "seconds": 102.31132936105132,
-      "metrics": {}
-    },
-    {
-      "gate": "cache_parity",
-      "passed": true,
-      "line": "resumed == fresh (37aee9b81b79, cached 236 tokens)",
-      "skipped": false,
-      "seconds": 2.0256851729936898,
-      "metrics": {}
-    },
-    {
-      "gate": "long_context",
-      "passed": true,
-      "line": "262144 (4b7a8eac3bc3), 460800 (83f3bac5c4ed)",
-      "skipped": false,
-      "seconds": 878.0818360489793,
-      "metrics": {}
-    },
-    {
-      "gate": "nondeterminism",
-      "passed": true,
-      "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
-      "skipped": false,
-      "seconds": 4.6660270490683615,
-      "metrics": {}
-    },
-    {
-      "gate": "canary",
-      "passed": true,
-      "line": "3/3 probes",
-      "skipped": false,
-      "seconds": 1.8901984269032255,
-      "metrics": {}
-    },
-    {
-      "gate": "mmlu",
-      "passed": true,
-      "line": "179/200 right (0.895, bar 0.7)",
-      "skipped": false,
-      "seconds": 393.0662038989831,
-      "metrics": {
-        "right": 179,
-        "total": 200
-      }
-    },
-    {
-      "gate": "grounded",
-      "passed": true,
-      "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
-      "skipped": false,
-      "seconds": 43.632082942989655,
-      "metrics": {
-        "right": 17,
-        "fabricated": 0,
-        "abstained": 0,
-        "answerable": 17,
-        "unanswerable": 13
-      }
-    },
-    {
-      "gate": "tools",
-      "passed": true,
-      "line": "8/8 chains",
-      "skipped": false,
-      "seconds": 29.923007728997618,
-      "metrics": {
-        "passed": 8,
-        "chains": 8
-      }
-    }
-  ],
-  "tested_engine": {
-    "branch": "fork/muse-glimmer/release-v2",
-    "commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
-    "tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
-    "binary_sha256": "a99db780498d16cc3a77efff61f01fe4353cf7304280060e68853ce2c0de469c",
-    "note": "Combined from two back-to-back kit gate runs against the same release-v2 binary (fast 8 gates + long_context 262K/460.8K); 9/9 gates passed."
+  {
+   "gate": "cache_parity",
+   "passed": true,
+   "line": "resumed == fresh (a852256714ee, cached 237 tokens)",
+   "skipped": false,
+   "seconds": 1.7556801110040396,
+   "metrics": {}
   },
-  "summary": {
-    "passed_gates": 9,
-    "total_gates": 9,
-    "skipped_gates": 0,
-    "total_seconds": 1847.98
+  {
+   "gate": "long_context",
+   "passed": true,
+   "line": "262144 (4b7a8eac3bc3), 460800 (83f3bac5c4ed)",
+   "skipped": false,
+   "seconds": 860.7209581030766,
+   "metrics": {}
   },
-  "long_context_rows": [
-    {
-      "size": 262144,
-      "fresh": "4b7a8eac3bc3",
-      "resumed": "4b7a8eac3bc3",
-      "cached_tokens": 261992
-    },
-    {
-      "size": 460800,
-      "fresh": "83f3bac5c4ed",
-      "resumed": "83f3bac5c4ed",
-      "cached_tokens": 460560
-    }
-  ]
+  {
+   "gate": "nondeterminism",
+   "passed": true,
+   "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
+   "skipped": false,
+   "seconds": 5.256670758011751,
+   "metrics": {}
+  },
+  {
+   "gate": "canary",
+   "passed": true,
+   "line": "3/3 probes",
+   "skipped": false,
+   "seconds": 1.7907439830014482,
+   "metrics": {}
+  },
+  {
+   "gate": "mmlu",
+   "passed": true,
+   "line": "182/200 right (0.910, bar 0.7)",
+   "skipped": false,
+   "seconds": 384.70665989094414,
+   "metrics": {
+    "right": 182,
+    "total": 200
+   }
+  },
+  {
+   "gate": "grounded",
+   "passed": true,
+   "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
+   "skipped": false,
+   "seconds": 43.36376603401732,
+   "metrics": {
+    "right": 17,
+    "fabricated": 0,
+    "abstained": 0,
+    "answerable": 17,
+    "unanswerable": 13
+   }
+  },
+  {
+   "gate": "tools",
+   "passed": true,
+   "line": "8/8 chains",
+   "skipped": false,
+   "seconds": 32.60251644405071,
+   "metrics": {
+    "passed": 8,
+    "chains": 8
+   }
+  }
+ ]
 }
