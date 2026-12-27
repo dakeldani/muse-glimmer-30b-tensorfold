@@ -1,7 +1,7 @@
 {
-  "release_branch": "fork/muse-glimmer/release-v2",
-  "engine_commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
-  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
+  "release_branch": "fork/muse-glimmer/release-v3",
+  "engine_commit": "059f31416041dbd3345baa8ebc8daa8bdd32d9f2",
+  "engine_tree": "2bad793ef6de945f58e50a2d9ac04a915db95631",
   "hardware": "gb10x1",
   "gpu_sku": "NVIDIA GB10",
   "sm": "sm_121",
@@ -10,8 +10,8 @@
   "model_rev": "10be8b0abc62ea899ac715f7d9ad29517b203604",
   "drafter": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
   "profile": "default",
-  "date": "2026-12-25",
-  "kind": "release_v2_spark_summary",
+  "date": "2026-12-27",
+  "kind": "release_v3_spark_summary",
   "overall_passed": true,
   "receipts": [
     "build.json",
@@ -27,15 +27,15 @@
     "quality_suite.json"
   ],
   "highlights": {
-    "tensorfold_native_sha256": "a99db780498d16cc3a77efff61f01fe4353cf7304280060e68853ce2c0de469c",
-    "tf_cuda_test_sha256": "840ed8104c238dc7274c112bb0fe0f5fdfb81334f94ea5c1b1a48cd6669e4eae",
+    "tensorfold_native_sha256": "f2193cbee5682c33b4b61c2be6dd46ed2d80f43ba32a0988db50c5850f862b6c",
+    "tf_cuda_test_sha256": "1898b749668863f962862ce2671b0ff3749f25fc243be02918a3569c7b32798c",
     "libtfgrammar_sha256": "ff7b3174e53261b19de764584902eb6f31d8896bb3de04f4b13d1ae70d63106b",
     "cuda_contracts": {
-      "total": "104/104 PASS, 94/94 controls red, 0 limit problems",
+      "total": "137/137 PASS, 122/122 controls red, 0 limit problems, 0 spills",
       "muse_glimmer_kv8": "14/14 PASS, 14/14 controls red, 0 limit problems",
-      "muse_glimmer": "78/78 PASS, 72/72 controls red, 0 limit problems",
-      "muse_glimmer_w4a4": "1/1 PASS, 1/1 control red, 0 limit problems",
-      "tree_round": "6/6 PASS, 0 limit problems",
+      "muse_glimmer": "111/111 PASS, 100/100 controls red, 0 limit problems",
+      "muse_glimmer_w4a4": "1/1 PASS, 1/1 controls red, 0 limit problems",
+      "tree_round": "6/6 PASS, 0/0 controls red, 0 limit problems",
       "tf_mg_draft": "5/5 PASS, 7/7 controls red, 0 limit problems"
     },
     "exactness": {
@@ -48,112 +48,119 @@
     "nvme_restore": {
       "chat_32k_multiturn": {
         "passed": true,
-        "cached_of_prompt": "32981/33003",
-        "ttft_speedup": 4.0,
-        "wall_speedup": 3.44,
-        "server_sha": "efde8cc30b83"
-      },
-      "chat_106k_multiturn": {
-        "passed": true,
-        "cached_of_prompt": "106147/106169",
-        "ttft_speedup": 9.32,
-        "wall_speedup": 8.08,
-        "server_sha": "f8646c3e9d50"
+        "cached_of_prompt": "32990/33020",
+        "ttft_speedup": 5.98,
+        "wall_speedup": 3.07,
+        "server_sha": "ede9e846c0a6"
       },
       "raw_32k_repeat": {
         "passed": true,
         "cached_of_prompt": "32822/32823",
-        "ttft_speedup": 5.11,
-        "wall_speedup": 3.8,
-        "server_sha": "53a7d6e92918"
+        "ttft_speedup": 6.44,
+        "wall_speedup": 4.29,
+        "server_sha": "9de75b3cfbf2"
+      },
+      "raw_106k_repeat": {
+        "passed": true,
+        "cached_of_prompt": "105989/105990",
+        "ttft_speedup": 9.49,
+        "wall_speedup": 7.44,
+        "server_sha": "ecb9f17ce10e"
       }
     },
     "recipe_gate": {
       "passed": 9,
       "failed": 0,
       "skipped": 0,
-      "seconds": 1847.98,
+      "seconds": 1818.12,
       "hashes": "12/12 equal; red with every seed moved",
-      "mmlu": "179/200 (0.895)",
-      "grounded": "17/17 right, 0/13 fabricated, 0/17 abstained",
+      "mmlu": "182/200 right (0.910, bar 0.7)",
+      "grounded": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
       "tools": "8/8 chains",
-      "long_context": "262144 (4b7a8eac3bc3), 460800 (83f3bac5c4ed) PASS (878.08s)"
+      "long_context": "262144 (4b7a8eac3bc3), 460800 (83f3bac5c4ed) PASS (860.72s)"
     },
     "prefill_tok_s": {
       "4K": {
         "prompt_tokens": 4125,
-        "ttft_s": 1.241,
-        "pp_tok_s": 3323.9
+        "ttft_s": 1.182,
+        "pp_tok_s": 3489.8
       },
       "32K": {
         "prompt_tokens": 32823,
-        "ttft_s": 10.009,
-        "pp_tok_s": 3279.3
+        "ttft_s": 9.692,
+        "pp_tok_s": 3386.6
       },
       "106K": {
         "prompt_tokens": 105990,
-        "ttft_s": 42.197,
-        "pp_tok_s": 2511.8
+        "ttft_s": 38.078,
+        "pp_tok_s": 2783.5
       },
       "450K": {
         "prompt_tokens": 449777,
-        "ttft_s": 291.734,
-        "pp_tok_s": 1541.7
+        "ttft_s": 283.107,
+        "pp_tok_s": 1588.7
       }
     },
     "decode_tok_s": {
-      "code.x1": 103.92,
-      "chat.x1": 59.32,
-      "code.x16_greedy_agg": 1090.1,
-      "code.x16_greedy_steady": 1191.9,
-      "code.x16_sampled_agg": 613.09,
-      "chat.x16_greedy_agg": 694.2,
-      "chat.x16_greedy_steady": 684.1,
-      "chat.x16_sampled_agg_server": 456.6
+      "code.x1": 84.27,
+      "code.x1_round_gap_p50_ms": 77.778,
+      "chat.x1": 61.52,
+      "chat.x1_round_gap_p50_ms": 78.225,
+      "code.x16_greedy_agg": 927.1,
+      "code.x16_greedy_steady": 974.8,
+      "code.x16_greedy_round_gap_p50_ms": 98.249,
+      "code.x16_sampled_agg": 722.4,
+      "code.x16_sampled_steady": 849.7,
+      "chat.x16_greedy_agg": 742.8,
+      "chat.x16_greedy_steady": 716.1,
+      "chat.x16_greedy_round_gap_p50_ms": 97.967,
+      "chat.x16_sampled_agg": 563.4,
+      "chat.x16_sampled_steady": 693.2,
+      "trajectory_note": "Per-round latency improved across every cell vs release-v2 (-1.8% x1, -5.1% code x16, -4.1% chat x16); greedy fibonacci-raw branched from v2's 48a8c61cc83d (8.0 tok/rd) to 9304b6c5a325 (6.4 tok/rd)."
     },
     "recipe_soak": {
       "verdict": "STABLE",
-      "minutes": 30,
+      "minutes": 30.0,
       "workers": 4,
       "probes": 7,
-      "requests": 605,
+      "requests": 616,
       "errors": 0,
       "check_fails": 0,
-      "cancelled": 88,
+      "cancelled": 91,
       "hashes_constant": true,
       "drained": true,
       "canary": "391",
       "cache_parity_passed": true,
-      "memory_min_gib": 9.11,
-      "temp_max_c": 85.0
+      "memory_min_gib": 13.03,
+      "temp_max_c": 84.0
     },
     "coding_acceptance": {
       "verdict": "PASS",
-      "tool_calling": "PASS (5.61s, valid JSON, round-trip OK, 2 parallel calls)",
-      "multi_chat": "PASS (22.32s, 2/2 19K-tok needle recall, interleaved TTFT 0.443s @ 42.6 tok/s, disconnect recovery OK)",
-      "nvme_kv": "PASS (20.60s, sha_match=true, hot 3054.5/74.1 tok/s, tiered 95493.1/74.9 tok/s, 0.210s TTFT)",
+      "tool_calling": "PASS (5.399s, valid JSON, round-trip OK, 2 parallel calls)",
+      "multi_chat": "PASS (22.741s, 2/2 19K-tok needle recall, interleaved TTFT 0.4403s @ 45.75 tok/s, disconnect recovery OK)",
+      "nvme_kv": "PASS (18.902s, sha_match=True, hot 3365.57/76.05 tok/s, tiered 81486.34/80.19 tok/s, 0.2458s TTFT)",
       "observability": "PASS (/health 200, /v1/models 200, /metrics 274 tensorfold: series)"
     },
     "opencode_cache_vision_torture": {
       "verdict": "PASS",
-      "agentic_6turn_loop": "PASS (11.36s, 6 streaming tool turns, cached TTFT ~0.35s)",
-      "thinking_and_xgrammar": "PASS (6.85s, thinking math+tool, json_schema, required & named tool_choice)",
-      "concurrent_opencode_4way": "PASS (11.57s, 4/4 isolated multi-turn sessions, 0 leaks)",
-      "opencode_cli_probe": "PASS (opencode CLI v1.18.31, 2+ tool events, wrote & verified hello.txt)",
-      "prompt_cache_live": "PASS (104.28s, 20K RAM hit 30.6x speedup + sha_match, divergence clean, 6x 24K eviction replay sha_match, 6-way concurrent 6/6)",
-      "cold_restart_nvme_restore": "PASS (8.91s, 39935/44297 tokens restored from NVMe across cold server restart, exact parity on coding/tool/vision cases)",
-      "vision_torture": "PASS (32.17s, 5x shapes.png bit-identical SHA, 3 multi-res PNGs + 2-image turn, mixed image+tool+role=tool+2nd-image, 4-way concurrent vision+text, vision+cache 7.3x speedup + follow-up)"
+      "agentic_6turn_loop": "PASS (9.185s, 6 streaming tool turns)",
+      "thinking_and_xgrammar": "PASS (8.464s, thinking math+tool, json_schema, required & named tool_choice)",
+      "concurrent_opencode_4way": "PASS (10.665s, 4/4 isolated multi-turn sessions, 0 leaks)",
+      "opencode_cli_probe": "PASS (opencode CLI v1.18.31, file_created=True)",
+      "prompt_cache_live": "PASS (106.765s, 20K RAM hit 30.7x speedup + sha_match, divergence clean, 6x 24K eviction replay sha_match, 6-way concurrent 6/6)",
+      "cold_restart_nvme_restore": "PASS (5.576s, 37974/42045 tokens restored from NVMe across cold server restart, exact parity on coding/tool/vision cases)",
+      "vision_torture": "PASS (32.274s, 5x shapes.png bit-identical SHA, 3 multi-res PNGs + 2-image turn, mixed image+tool+role=tool+2nd-image, 4-way concurrent vision+text, vision+cache 7.2x speedup + follow-up)"
     },
     "quality_suite": {
       "overall": {
         "items": 228,
-        "passed": 207,
+        "passed": 209,
         "unscored": 0
       },
       "categories": {
         "gsm8k": {
           "items": 100,
-          "passed": 95
+          "passed": 96
         },
         "mmlu": {
           "items": 100,
@@ -161,7 +168,7 @@
         },
         "instructions": {
           "items": 20,
-          "passed": 19
+          "passed": 20
         },
         "long_context": {
           "items": 8,

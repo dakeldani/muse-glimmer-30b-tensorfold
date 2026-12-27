@@ -1,7 +1,7 @@
 {
-  "release_branch": "fork/muse-glimmer/release-v2",
-  "engine_commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
-  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
+  "release_branch": "fork/muse-glimmer/release-v3",
+  "engine_commit": "059f31416041dbd3345baa8ebc8daa8bdd32d9f2",
+  "engine_tree": "2bad793ef6de945f58e50a2d9ac04a915db95631",
   "hardware": "gb10x1",
   "gpu_sku": "NVIDIA GB10",
   "sm": "sm_121",
@@ -10,15 +10,16 @@
   "model_rev": "10be8b0abc62ea899ac715f7d9ad29517b203604",
   "drafter": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
   "profile": "default",
-  "date": "2026-12-25",
+  "date": "2026-12-27",
   "kind": "cuda_kernel_contracts",
   "passed": true,
   "totals": {
-    "kernels_passed": 104,
-    "kernels_total": 104,
-    "controls_red": 94,
-    "controls_total": 94,
-    "limit_problems": 0
+    "kernels_passed": 137,
+    "kernels_total": 137,
+    "controls_red": 122,
+    "controls_total": 122,
+    "limit_problems": 0,
+    "scratch_spills": 0
   },
   "suites": {
     "muse_glimmer_kv8": {
@@ -29,17 +30,19 @@
       "controls_red": 14,
       "controls_total": 14,
       "limit_problems": 0,
-      "gates_ms": 65115
+      "gates_ms": 65159,
+      "limits_ms": 3
     },
     "muse_glimmer": {
       "passed": true,
       "rc": 0,
-      "kernels_passed": 78,
-      "kernels_total": 78,
-      "controls_red": 72,
-      "controls_total": 72,
+      "kernels_passed": 111,
+      "kernels_total": 111,
+      "controls_red": 100,
+      "controls_total": 100,
       "limit_problems": 0,
-      "gates_ms": 791988
+      "gates_ms": 844760,
+      "limits_ms": 184
     },
     "muse_glimmer_w4a4": {
       "passed": true,
@@ -49,7 +52,8 @@
       "controls_red": 1,
       "controls_total": 1,
       "limit_problems": 0,
-      "gates_ms": 1649
+      "gates_ms": 1673,
+      "limits_ms": 167
     },
     "tree_round": {
       "passed": true,
@@ -59,7 +63,8 @@
       "controls_red": 0,
       "controls_total": 0,
       "limit_problems": 0,
-      "gates_ms": 1332
+      "gates_ms": 1352,
+      "limits_ms": 1
     },
     "tf_mg_draft": {
       "passed": true,
@@ -69,7 +74,8 @@
       "controls_red": 7,
       "controls_total": 7,
       "limit_problems": 0,
-      "gates_ms": 32820
+      "gates_ms": 32894,
+      "limits_ms": 1
     }
   }
 }

@@ -1,7 +1,7 @@
 {
-  "release_branch": "fork/muse-glimmer/release-v2",
-  "engine_commit": "fe8ac543d3baa79e9c943d96d92d98f8cb6a9692",
-  "engine_tree": "05f5c7163d7abebfc2f2e3addbdb4168c531fa81",
+  "release_branch": "fork/muse-glimmer/release-v3",
+  "engine_commit": "059f31416041dbd3345baa8ebc8daa8bdd32d9f2",
+  "engine_tree": "2bad793ef6de945f58e50a2d9ac04a915db95631",
   "hardware": "gb10x1",
   "gpu_sku": "NVIDIA GB10",
   "sm": "sm_121",
@@ -10,7 +10,7 @@
   "model_rev": "10be8b0abc62ea899ac715f7d9ad29517b203604",
   "drafter": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
   "profile": "default",
-  "date": "2026-12-25",
+  "date": "2026-12-27",
   "kind": "exactness_and_features",
   "passed": true,
   "drafted_vs_plain": {
@@ -20,41 +20,37 @@
     "prompts": {
       "code": {
         "equal": true,
-        "two_boot_equal": true,
-        "drafted_sha12": "eb630d42bfca",
-        "plain_sha12": "eb630d42bfca",
-        "drafted_wall_s": 1.864,
-        "plain_wall_s": 8.702,
+        "drafted_sha12": "08e87433be17",
+        "plain_sha12": "08e87433be17",
+        "drafted_wall_s": 1.804,
+        "plain_wall_s": 8.427,
         "prompt_tokens": 14,
         "completion_tokens": 128
       },
       "prose": {
         "equal": true,
-        "two_boot_equal": true,
-        "drafted_sha12": "030a6cb017a7",
-        "plain_sha12": "030a6cb017a7",
-        "drafted_wall_s": 2.461,
-        "plain_wall_s": 5.315,
+        "drafted_sha12": "9d9b9617b124",
+        "plain_sha12": "9d9b9617b124",
+        "drafted_wall_s": 2.801,
+        "plain_wall_s": 8.395,
         "prompt_tokens": 8,
         "completion_tokens": 128
       },
       "chat_nothink": {
         "equal": true,
-        "two_boot_equal": true,
-        "drafted_sha12": "9993bc5c7408",
-        "plain_sha12": "9993bc5c7408",
-        "drafted_wall_s": 2.708,
-        "plain_wall_s": 8.388,
+        "drafted_sha12": "e3b0c44298fc",
+        "plain_sha12": "e3b0c44298fc",
+        "drafted_wall_s": 2.211,
+        "plain_wall_s": 8.466,
         "prompt_tokens": 170,
         "completion_tokens": 128
       },
       "math_nothink": {
         "equal": true,
-        "two_boot_equal": true,
         "drafted_sha12": "cb99d3f70d09",
         "plain_sha12": "cb99d3f70d09",
-        "drafted_wall_s": 1.7,
-        "plain_wall_s": 8.25,
+        "drafted_wall_s": 1.663,
+        "plain_wall_s": 8.454,
         "prompt_tokens": 173,
         "completion_tokens": 128
       }
@@ -64,13 +60,13 @@
     "passed": true,
     "prompts": {
       "code": {
-        "solo_sha12": "007b77e93b99",
+        "solo_sha12": "b527aa616493",
         "equal": 16,
         "total": 16,
         "first_diff_chars": []
       },
       "prose": {
-        "solo_sha12": "a60100593fb1",
+        "solo_sha12": "41289ec28a58",
         "equal": 16,
         "total": 16,
         "first_diff_chars": []
@@ -78,62 +74,76 @@
     }
   },
   "features": {
+    "passed": false,
     "vision": {
       "passed": true,
-      "sha12_run1": "8b479d1edfe9",
-      "sha12_run2": "8b479d1edfe9",
+      "sha12_run1": "f36061fef73b",
+      "sha12_run2": "f36061fef73b",
       "repeatable": true,
       "wall_s": [
-        2.872,
-        2.223
+        2.163,
+        1.78
       ],
-      "preview": "* **Square** \u2013 Red \u2013 Top left\n* **Square** \u2013 Blue \u2013 Top right\n* **Oval (ellipse)** \u2013 Green \u2013 Bottom centre"
+      "preview": "* **Red square** \u2013 top left\n* **Blue square** \u2013 top right\n* **Green oval (ellipse)** \u2013 bottom centre"
     },
     "structured_output": {
       "passed": true,
-      "wall_s": 1.352,
+      "wall_s": 1.126,
       "parsed": {
         "capital": "Paris",
         "population_millions": 68.0
       }
     },
-    "thinking_off_note": {
-      "observed_behavior": "Muse-Glimmer thinking-off (chat_template_kwargs.enable_thinking=False) emits a brief plan in reasoning_content before content (matching recipe.toml 'thinking-off plans as reasoning').",
-      "standalone_32tok_probe": {
-        "passed": false,
-        "wall_s": 0.496,
-        "content": "",
-        "reasoning_content": "What is 17 * 23? Reply with number only.\n\nWe need output number only. 17*23 = 391.\n\nProbably just"
-      },
-      "verified_end_to_end": {
-        "drafted_vs_plain_chat_nothink_128tok": true,
-        "drafted_vs_plain_math_nothink_128tok": true,
-        "quality_suite_228_prompts_thinking_off": "207/228 passed, 0 unscored",
-        "recipe_gate_gpu_chat_no_think_hash": "501fa60145f9"
-      }
+    "thinking_off": {
+      "passed": false,
+      "wall_s": 0.495,
+      "content": "",
+      "reasoning_content": "What is 17 * 23? Reply with number only.\n\nWe need output number only. 17*23 = 391.\n\nProbably just"
     }
   },
   "two_boot_token_hashes": {
     "boot1_equals_boot2": true,
-    "release_v2_hashes": {
+    "release_v3_hashes": {
       "fibonacci-raw": {
-        "greedy": "48a8c61cc83d",
+        "greedy": "9304b6c5a325",
         "sampled": [
-          "41291deaf5dd",
-          "55a701572cca",
+          "6e57e0497510",
+          "7a0caead8df2",
           "63b9c2a088f5",
           "f6020560f968",
           "b446dc7fba65"
         ]
       },
       "gpu-chat-no-think": {
-        "greedy": "501fa60145f9",
+        "greedy": "423ee4167591",
         "sampled": [
-          "2324811e3edc",
-          "2f894746e51b",
-          "8817c7badc19",
-          "88fbeb0f3e0d",
-          "5297718d7662"
+          "f7ba2946bda8",
+          "bea4d4f678f4",
+          "73a67b048d7f",
+          "9805b5d29322",
+          "1b11b6bde787"
+        ]
+      }
+    },
+    "w4a16_arm_hashes": {
+      "fibonacci-raw": {
+        "greedy": "5331079cc7b7",
+        "sampled": [
+          "41291deaf5dd",
+          "590295f3098f",
+          "63b9c2a088f5",
+          "b921783b0f80",
+          "b446dc7fba65"
+        ]
+      },
+      "gpu-chat-no-think": {
+        "greedy": "659450c9f7bd",
+        "sampled": [
+          "fb0838ac97b0",
+          "5d2a41c7e5d4",
+          "afc5afb491fb",
+          "afd4c53d89eb",
+          "158748267476"
         ]
       }
     }

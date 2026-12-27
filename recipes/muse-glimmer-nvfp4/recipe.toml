@@ -16,16 +16,17 @@ rev = "78c01df0ec660a4908b82c3f658a44ddd8cc770b"
 testkit = ">=0.1,<1"
 schema = 2
 
-# Unified release-v2 engine tree (151 linear patches over upstream main c7c270d165).
+# Unified release-v3 engine tree (159 linear patches over upstream main c7c270d165).
 # CUDA (sm_121 / DGX Spark): ModelOpt NVFP4 family, image tower, raw-prompt & NVMe disk cache,
-# DFlash-2 x16 tree-verify drafter with M32 draft kernels & CUDA graph precapture, fused QKVG +
-# two-term W4A4 FFN/lm_head with Pair2+Last-K norm, 4,096-row prompt passes, FP8 WHT-128 Q2
-# global KV prefill/decode/tree attention (fp8_wht default on sm_89+), FSK + head2 decode,
-# grammar-masked structured output, thinking-off recipient replies, and decode sharing.
+# DFlash-2 x16 tree-verify drafter with M32 draft kernels, shared-KV multi-stream decode/verify
+# & CUDA graph precapture, fused QKVG + two-term W4A4 FFN/lm_head with Pair2+Last-K norm,
+# 4,096-row prompt passes, FP8 WHT-128 Q2 global KV prefill/decode/tree attention (fp8_wht
+# default on sm_89+), FSK + head2 decode, grammar-masked structured output, thinking-off
+# recipient replies, and decode sharing.
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "c7c270d1652f30851310bdcef40ce1abda8afd3b"
-tree = "05f5c7163d7abebfc2f2e3addbdb4168c531fa81"
+tree = "2bad793ef6de945f58e50a2d9ac04a915db95631"
 series = ["patches"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
@@ -47,22 +48,22 @@ commit = "97787376faee5ed8466cfad57c99855e4ce2f6aa"
 steps = [["zig", "build", "grammar", "-Dxgrammar={XGRAMMAR}"]]
 outputs = ["zig-out/native/lib/libtfgrammar.so"]
 
-# HIP (gfx1201 / Radeon AI PRO R9700): builds from the same unified release-v2 engine tree.
+# HIP (gfx1201 / Radeon AI PRO R9700): builds from the same unified release-v3 engine tree.
 # Native HIP muse_glimmer family with vision tower, FP8/INT8 W4A8 WMMA prompt GEMMs (0-spill SWA,
-# lazy wide ring), M32 decode/verify + BLK256 FP8 WMMA + verifyQ8/mergeQ8 + staged snap, DFlash-2
-# drafter with batched absorb & HIP graph precapture, shared WHT-128 INT8 global KV pool (i8_wht),
-# and pinned host RAM + NVMe prompt cache.
+# 0-spill fused SwiGLU+FP8 quant, lazy wide ring), M32 decode/verify + BLK256 FP8 WMMA +
+# verifyQ8/mergeQ8 + staged snap, DFlash-2 drafter with batched absorb & HIP graph precapture,
+# shared WHT-128 INT8 global KV pool (i8_wht), and pinned host RAM + NVMe prompt cache.
 [engine.hip]
 inherits = "cuda"
 backend = "hip"
 hardware = "r9700x1"
-tree = "05f5c7163d7abebfc2f2e3addbdb4168c531fa81"
+tree = "2bad793ef6de945f58e50a2d9ac04a915db95631"
 series = ["patches"]
 
 [engine.hip.build]
 vars = { HIPCC = "/opt/rocm/bin/hipcc", GPU = "gfx1201", HIP_DEVICE_LIB = "/opt/rocm/lib/llvm/amdgcn/bitcode" }
 executables = ["HIPCC"]
-steps = [["zig", "build", "native-hip", "-Dhip=true", "-Doptimize=ReleaseFast", "-Dhipcc={HIPCC}", "-Dhip-arch={GPU}", "-Dhip-device-lib={HIP_DEVICE_LIB}"]]
+steps = [["zig", "build", "-Dgpu={GPU}", "-Dhipcc={HIPCC}", "-Dhip-device-lib={HIP_DEVICE_LIB}", "-Doptimize=ReleaseFast"]]
 outputs = ["zig-out/native-hip/bin/tensorfold-native"]
 
 [[engine.hip.build.addon]]
