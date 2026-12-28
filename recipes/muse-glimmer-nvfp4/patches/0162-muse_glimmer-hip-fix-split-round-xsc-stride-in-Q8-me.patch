@@ -1,0 +1,242 @@
+From 2f3cf39f60dd95c8792b8257a8d7e80da3bb3e47 Mon Sep 17 00:00:00 2001
+From: Ruud Seydel <468526+ruuts@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:27:08 +0100
+Subject: [PATCH] muse_glimmer hip: fix split-round xsc stride in Q8 merge and
+ decode/verify
+
+When a decode/verify round exceeds Scratch.units(window) (e.g. >32,768 tokens with long copy-drafter chains >=253 rows, or >=131K tokens with 64-row trees), engine.zig splits attend() into row parts p.r0..p.r1.
+
+The Q8 attention kernels (merge256_q8, store_q8_1chunk, decode_4c_q8, decode_pc5_q8_qk, decode_4c_q8_qk) write o_proj's per-256-K E4M3 scales in transposed [16][rows] layout (xsc[blk * a.rows + row]), while engine.zig passed part rows (p.r1 - p.r0) as a.rows and a row-major offset d.xsc + p.r0 * (q_width / 256) * 4. This scrambled FP8 scales for blocks 1..15 across all 52 layers, corrupting even greedy row 0 outputs once e.round.split engaged.
+
+Add explicit xsc_ld (defaulting to a.rows when 0) to MergeQ8Args (72 B) and DecodeQ8Args (128 B) across all 5 HIP Q8 write sites and Zig launchers, and pass .xsc = d.xsc + p.r0 * 4 and .xsc_ld = rows32 in engine.zig.
+---
+ zig/kernels/hip/muse_glimmer/attention_abi.hpp     |  6 ++++--
+ .../hip/muse_glimmer/attention_merge_q8.hpp        |  3 ++-
+ zig/kernels/hip/muse_glimmer/attention_pc5.hpp     |  3 ++-
+ zig/kernels/hip/muse_glimmer/attention_q8.hpp      |  6 ++++--
+ zig/kernels/hip/muse_glimmer/attention_qk.hpp      |  3 ++-
+ zig/src/families/muse_glimmer/hip/engine.zig       |  2 +-
+ zig/src/hip/launches/mg_attention.zig              | 14 ++++++++------
+ zig/src/hip/launches/mg_attention_q8.zig           | 11 +++++++++--
+ zig/src/hip/launches/mg_attention_qk.zig           |  1 +
+ 9 files changed, 33 insertions(+), 16 deletions(-)
+
+diff --git a/zig/kernels/hip/muse_glimmer/attention_abi.hpp b/zig/kernels/hip/muse_glimmer/attention_abi.hpp
+index 0807548a2..808ec079b 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_abi.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_abi.hpp
+@@ -77,8 +77,9 @@ struct MergeQ8Args {
+     const RowMeta* meta;
+     const __bf16* gate;  // optional [rows][g_ld]
+     uint8_t* xq;         // [rows][4096] e4m3
+-    float* xsc;          // [16][rows] f32 block-256 scales
++    float* xsc;          // [16][xsc_ld] f32 block-256 scales (xsc_ld == 0 -> rows)
+     int g_ld, window, max_chunks, rows;
++    int xsc_ld, pad;     // stride between block-256 scale rows (0: rows; split rounds pass total round rows)
+ };
+ 
+ struct DecodeQ8Args {
+@@ -92,11 +93,12 @@ struct DecodeQ8Args {
+     const int2* groups;      // verify: (first row, rows) of consecutive rows of one sequence, at most 16
+     const __bf16* gate;      // optional [rows][g_ld]
+     uint8_t* xq;             // [rows][4096] e4m3
+-    float* xsc;              // [16][rows] f32 block-256 scales
++    float* xsc;              // [16][xsc_ld] f32 block-256 scales (xsc_ld == 0 -> rows)
+     int q_ld, g_ld, table_ld, wrap;
+     unsigned count;
+     int window, rows;
+     float scale_log2;
++    int xsc_ld, pad;         // stride between block-256 scale rows (0: rows; split rounds pass total round rows)
+ };
+ 
+ struct KvWriteArgs {
+diff --git a/zig/kernels/hip/muse_glimmer/attention_merge_q8.hpp b/zig/kernels/hip/muse_glimmer/attention_merge_q8.hpp
+index 3e6478e2a..fe7bf06f4 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_merge_q8.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_merge_q8.hpp
+@@ -123,7 +123,8 @@ __device__ __forceinline__ void merge256_q8(const MergeQ8Args& a) {
+     const float m = fmaxf(smax[0], smax[1]);
+     const float s = m > 0.f ? m / 448.f : 1.f;
+     const float inv_s = 1.f / s;
+-    if (threadIdx.x == 0) a.xsc[static_cast<long long>(blk) * a.rows + row] = s;
++    const int xsc_ld = a.xsc_ld ? a.xsc_ld : a.rows;
++    if (threadIdx.x == 0) a.xsc[static_cast<long long>(blk) * xsc_ld + row] = s;
+     unsigned p = __builtin_amdgcn_cvt_pk_fp8_f32(v[0] * inv_s, v[1] * inv_s, 0, false);
+     p = __builtin_amdgcn_cvt_pk_fp8_f32(v[2] * inv_s, v[3] * inv_s, p, true);
+     *reinterpret_cast<uint32_t*>(a.xq + static_cast<long long>(row) * (kHeads * kD) + blk * 256 + hl * kD + d0) = p;
+diff --git a/zig/kernels/hip/muse_glimmer/attention_pc5.hpp b/zig/kernels/hip/muse_glimmer/attention_pc5.hpp
+index 02f074862..d23136f43 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_pc5.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_pc5.hpp
+@@ -298,7 +298,8 @@ __device__ __forceinline__ void decode_pc5_q8_qk(const DecodeQ8Args& a, const Qk
+             const float s = amax > 0.f ? amax / 448.f : 1.f;
+             const float inv_s = 1.f / s;
+             const int blk = kvh * 8 + half * 4 + hwave;
+-            if (lane == 0) a.xsc[static_cast<long long>(blk) * a.rows + row] = s;
++            const int xsc_ld = a.xsc_ld ? a.xsc_ld : a.rows;
++            if (lane == 0) a.xsc[static_cast<long long>(blk) * xsc_ld + row] = s;
+             uint8_t* xq_blk = a.xq + static_cast<long long>(row) * (kHeads * kD) + blk * 256;
+             unsigned p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[0] * inv_s, v0[1] * inv_s, 0, false);
+             p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[2] * inv_s, v0[3] * inv_s, p0, true);
+diff --git a/zig/kernels/hip/muse_glimmer/attention_q8.hpp b/zig/kernels/hip/muse_glimmer/attention_q8.hpp
+index 45ad23d60..a594ca042 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_q8.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_q8.hpp
+@@ -103,7 +103,8 @@ __device__ __forceinline__ void store_q8_1chunk(const DecodeQ8Args& a, int row,
+     const float s = amax > 0.f ? amax / 448.f : 1.f;
+     const float inv_s = 1.f / s;
+     const int blk = kvh * 8 + (c16 >> 1);
+-    if (hi == 0 && (c16 & 1) == 0) a.xsc[static_cast<long long>(blk) * a.rows + row] = s;
++    const int xsc_ld = a.xsc_ld ? a.xsc_ld : a.rows;
++    if (hi == 0 && (c16 & 1) == 0) a.xsc[static_cast<long long>(blk) * xsc_ld + row] = s;
+     uint8_t* xqr = a.xq + static_cast<long long>(row) * (kHeads * kD) + h * kD + 8 * hi;
+ #pragma unroll
+     for (int j = 0; j < 8; ++j) {
+@@ -407,7 +408,8 @@ __device__ __forceinline__ void decode_4c_q8(const DecodeQ8Args& a) {
+         const float s = amax > 0.f ? amax / 448.f : 1.f;
+         const float inv_s = 1.f / s;
+         const int blk = kvh * 8 + half * 4 + wave;
+-        if (lane == 0) a.xsc[static_cast<long long>(blk) * a.rows + row] = s;
++        const int xsc_ld = a.xsc_ld ? a.xsc_ld : a.rows;
++        if (lane == 0) a.xsc[static_cast<long long>(blk) * xsc_ld + row] = s;
+         uint8_t* xq_blk = a.xq + static_cast<long long>(row) * (kHeads * kD) + blk * 256;
+         unsigned p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[0] * inv_s, v0[1] * inv_s, 0, false);
+         p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[2] * inv_s, v0[3] * inv_s, p0, true);
+diff --git a/zig/kernels/hip/muse_glimmer/attention_qk.hpp b/zig/kernels/hip/muse_glimmer/attention_qk.hpp
+index 882ebf4ef..c95a431b4 100644
+--- a/zig/kernels/hip/muse_glimmer/attention_qk.hpp
++++ b/zig/kernels/hip/muse_glimmer/attention_qk.hpp
+@@ -312,7 +312,8 @@ __device__ __forceinline__ void decode_4c_q8_qk(const DecodeQ8Args& a, const QkP
+         const float s = amax > 0.f ? amax / 448.f : 1.f;
+         const float inv_s = 1.f / s;
+         const int blk = kvh * 8 + half * 4 + wave;
+-        if (lane == 0) a.xsc[static_cast<long long>(blk) * a.rows + row] = s;
++        const int xsc_ld = a.xsc_ld ? a.xsc_ld : a.rows;
++        if (lane == 0) a.xsc[static_cast<long long>(blk) * xsc_ld + row] = s;
+         uint8_t* xq_blk = a.xq + static_cast<long long>(row) * (kHeads * kD) + blk * 256;
+         unsigned p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[0] * inv_s, v0[1] * inv_s, 0, false);
+         p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v0[2] * inv_s, v0[3] * inv_s, p0, true);
+diff --git a/zig/src/families/muse_glimmer/hip/engine.zig b/zig/src/families/muse_glimmer/hip/engine.zig
+index 787af6653..cbcb1aaa2 100644
+--- a/zig/src/families/muse_glimmer/hip/engine.zig
++++ b/zig/src/families/muse_glimmer/hip/engine.zig
+@@ -509,7 +509,7 @@ pub const Engine = struct {
+         for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
+             const q = @as(u64, p.r0) * c.q_width * 2;
+             const r: attn.Rows = .{ .q = q_src + q, .meta = ma.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
+-            const mq8: attn.MergeQ8 = .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * (c.q_width / 256) * 4 };
++            const mq8: attn.MergeQ8 = .{ .gate = d.g + q, .xq = d.xq + @as(u64, p.r0) * c.q_width, .xsc = d.xsc + @as(u64, p.r0) * 4, .xsc_ld = rows32 };
+             const is_verify = p.g1 - p.g0 < p.r1 - p.r0;
+             const can_q8 = (pool.cache == .bf16 or pool.cache == .i8_wht) and (window == 0 or window >= 256);
+             if (is_verify and p.chunks[k] == 1 and can_q8 and (pool.cache != .i8_wht or p.g1 - p.g0 > 8)) {
+diff --git a/zig/src/hip/launches/mg_attention.zig b/zig/src/hip/launches/mg_attention.zig
+index e4a38a70a..2c330583e 100644
+--- a/zig/src/hip/launches/mg_attention.zig
++++ b/zig/src/hip/launches/mg_attention.zig
+@@ -91,8 +91,8 @@ pub const DecodeArgs = extern struct {
+ /// attention_abi.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
+ pub const MergeArgs = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, out: u64, g_ld: c_int, o_ld: c_int, window: c_int, max_chunks: c_int };
+ 
+-/// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [16][rows].
+-pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int };
++/// attention_abi.hpp's MergeQ8Args: fused merge + per-256-K E4M3 quantization into xq [rows][4096], xsc [16][xsc_ld].
++pub const MergeQ8Args = extern struct { part_o: u64, part_ml: u64, meta: u64, gate: u64 = 0, xq: u64, xsc: u64, g_ld: c_int, window: c_int, max_chunks: c_int, rows: c_int, xsc_ld: c_int = 0, pad: c_int = 0 };
+ 
+ const q8 = @import("mg_attention_q8.zig");
+ const qk_mod = @import("mg_attention_qk.zig");
+@@ -129,7 +129,7 @@ comptime {
+     std.debug.assert(@sizeOf(PrefillArgs) == 112);
+     std.debug.assert(@sizeOf(DecodeArgs) == 112);
+     std.debug.assert(@sizeOf(MergeArgs) == 56);
+-    std.debug.assert(@sizeOf(MergeQ8Args) == 64);
++    std.debug.assert(@sizeOf(MergeQ8Args) == 72);
+     std.debug.assert(@sizeOf(KvWriteArgs) == 88);
+     std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
+     std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96 and @offsetOf(PrefillArgs, "p0_dev") == 104);
+@@ -527,8 +527,8 @@ pub fn mergeFor(l: *const Launcher, cache: Cache, r: Rows, m: Merge, s: S) Error
+     try mergeWithBlock(l, f, 32, r, m, s);
+ }
+ 
+-/// Fused merge + per-256-K E4M3 quantization for `o_proj`: xq [rows][4096] u8, xsc [rows][16] f32.
+-pub const MergeQ8 = struct { gate: u64 = 0, g_ld: u32 = q_width, xq: u64, xsc: u64 };
++/// Fused merge + per-256-K E4M3 quantization for `o_proj`: xq [rows][4096] u8, xsc [16][xsc_ld] f32 (0: rows).
++pub const MergeQ8 = struct { gate: u64 = 0, g_ld: u32 = q_width, xq: u64, xsc: u64, xsc_ld: u32 = 0 };
+ 
+ fn mergeRowsOk(r: Rows) bool {
+     return r.rows > 0 and r.rows <= 65535 and r.max_chunks > 0 and r.max_chunks <= std.math.maxInt(c_int) and
+@@ -538,9 +538,11 @@ fn mergeRowsOk(r: Rows) bool {
+ pub fn mergeQ8For(l: *const Launcher, cache: Cache, r: Rows, m: MergeQ8, s: S) Error!void {
+     if (!l.mg_attention.served or !mergeRowsOk(r)) return invalid("mg_attention merge_q8");
+     if (!aligned(m.xq, 16) or !aligned(m.xsc, 4) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge_q8");
++    if (m.xsc_ld != 0 and (m.xsc_ld < r.rows or m.xsc_ld > std.math.maxInt(c_int))) return invalid("mg_attention merge_q8");
+     const f = if (cache == .i8_wht) l.mg_attention.merge256_q8_wht else l.mg_attention.merge256_q8;
++    const xsc_ld: c_int = @intCast(if (m.xsc_ld != 0) m.xsc_ld else r.rows);
+     var a: Args = .{};
+-    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks), .rows = @intCast(r.rows) });
++    try a.add(MergeQ8Args{ .part_o = r.part_o, .part_ml = r.part_ml, .meta = r.meta, .gate = m.gate, .xq = m.xq, .xsc = m.xsc, .g_ld = @intCast(m.g_ld), .window = @intCast(r.window), .max_chunks = @intCast(r.max_chunks), .rows = @intCast(r.rows), .xsc_ld = xsc_ld });
+     // Avoid gfx12 64-multiple gridDim.y workgroup distribution aliasing that spikes merge latency 2.5x.
+     const gy: u32 = if (r.rows >= 64 and r.rows % 64 == 0) r.rows + 1 else r.rows;
+     try l.go(f, dim(heads / 2, gy, 1), dim(64, 1, 1), 0, s, &a);
+diff --git a/zig/src/hip/launches/mg_attention_q8.zig b/zig/src/hip/launches/mg_attention_q8.zig
+index 80242f715..3e712336f 100644
+--- a/zig/src/hip/launches/mg_attention_q8.zig
++++ b/zig/src/hip/launches/mg_attention_q8.zig
+@@ -31,10 +31,12 @@ pub const DecodeQ8Args = extern struct {
+     window: c_int,
+     rows: c_int,
+     scale_log2: f32,
++    xsc_ld: c_int = 0,
++    pad: c_int = 0,
+ };
+ 
+ comptime {
+-    std.debug.assert(@sizeOf(DecodeQ8Args) == 120);
++    std.debug.assert(@sizeOf(DecodeQ8Args) == 128);
+     std.debug.assert(@offsetOf(DecodeQ8Args, "q_ld") == 88 and @offsetOf(DecodeQ8Args, "scale_log2") == 116);
+ }
+ 
+@@ -52,6 +54,7 @@ fn decodeQ8Ok(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, span: u32, max_chunks: u
+     if (r.window > std.math.maxInt(c_int) or r.table_ld == 0 or r.table_ld > std.math.maxInt(c_int)) return false;
+     if (!rowsOk(r.q, r.q_ld, mg.q_width) or !aligned(r.meta, 8) or !aligned(r.tables, 4)) return false;
+     if (!aligned(m.xq, 16) or !aligned(m.xsc, 4) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, mg.q_width))) return false;
++    if (m.xsc_ld != 0 and (m.xsc_ld < r.rows or m.xsc_ld > std.math.maxInt(c_int))) return false;
+     return mg.poolOk(pool, r.window, span);
+ }
+ 
+@@ -76,6 +79,7 @@ fn decodeQ8Args(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, scale: f3
+         .window = @intCast(r.window),
+         .rows = @intCast(r.rows),
+         .scale_log2 = mg.scaleLog2(scale),
++        .xsc_ld = @intCast(if (m.xsc_ld != 0) m.xsc_ld else r.rows),
+     };
+ }
+ 
+@@ -147,9 +151,12 @@ test "mg attention workspace and ring sizes" {
+ }
+ 
+ test "mg attention DecodeQ8Args ABI matches attention_abi.hpp" {
+-    try std.testing.expectEqual(@as(usize, 120), @sizeOf(DecodeQ8Args));
++    try std.testing.expectEqual(@as(usize, 128), @sizeOf(DecodeQ8Args));
+     try std.testing.expectEqual(@as(usize, 88), @offsetOf(DecodeQ8Args, "q_ld"));
+     try std.testing.expectEqual(@as(usize, 116), @offsetOf(DecodeQ8Args, "scale_log2"));
++    try std.testing.expectEqual(@as(usize, 120), @offsetOf(DecodeQ8Args, "xsc_ld"));
++    try std.testing.expectEqual(@as(usize, 72), @sizeOf(mg.MergeQ8Args));
++    try std.testing.expectEqual(@as(usize, 64), @offsetOf(mg.MergeQ8Args, "xsc_ld"));
+ }
+ 
+ test "mg attention chunks: 256 keys at fixed positions, 1,024 on full layers from 64K" {
+diff --git a/zig/src/hip/launches/mg_attention_qk.zig b/zig/src/hip/launches/mg_attention_qk.zig
+index 3bda47bc0..c6c768980 100644
+--- a/zig/src/hip/launches/mg_attention_qk.zig
++++ b/zig/src/hip/launches/mg_attention_qk.zig
+@@ -91,6 +91,7 @@ fn decodeQ8Args(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, scale: f3
+         .window = @intCast(r.window),
+         .rows = @intCast(r.rows),
+         .scale_log2 = mg.scaleLog2(scale),
++        .xsc_ld = @intCast(if (m.xsc_ld != 0) m.xsc_ld else r.rows),
+     };
+ }
+ 
+-- 
+2.56.1
+
