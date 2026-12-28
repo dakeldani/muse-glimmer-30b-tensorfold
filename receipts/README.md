@@ -1,8 +1,10 @@
-# Verification Receipts (`release-v3`)
+# Verification Receipts (`release-v3` + Cold-Start & 210W/300W Consistency)
 
-This directory holds sanitized `release-v3` verification receipt bundles for the unified TensorFold
-engine tree (`2bad793ef6de945f58e50a2d9ac04a915db95631`, commit `059f314160`, 159 linear patches over
-upstream `c7c270d1652f30851310bdcef40ce1abda8afd3b`) across both shipped targets:
+This directory holds sanitized verification receipt bundles for the unified TensorFold
+engine series (`release-v3` full gate/soak/prefill/decode verification at commit `059f314160`,
+tree `2bad793ef6de945f58e50a2d9ac04a915db95631`, plus cold-start speedup, calibration consistency,
+and 300W-vs-210W power-cap receipts for patches `0160`–`0161` at commit `4417d63e1f`, tree
+`4a4798f7abaf7c3dc33721b490588df9f4a873ea`) across both shipped targets:
 
 - [`gb10x1/`](gb10x1/) — 1x NVIDIA DGX Spark (`sm_121`, CUDA)
 - [`r9700x1/`](r9700x1/) — 1x AMD Radeon AI PRO R9700 (`gfx1201`, HIP)
@@ -32,5 +34,12 @@ restore, coding-workflow acceptance (`coding-acceptance.json`, Gates A–D), Ope
 clean cold prefill (`4K`/`32K`/`106K`/`450K–460K`), decode (`x1`/`x16` greedy + sampled), 228-item quality suite,
 and summary JSON receipts:
 
-- `gb10x1/`: `summary.json`, `build.json`, `contracts.json`, `exactness.json`, `nvme_restore.json`, `gate-default.json`, `soak.json`, `coding-acceptance.json`, `opencode-torture.json`, `prefill.json`, `decode.json`, `quality_suite.json`
-- `r9700x1/`: `summary.json`, `build-and-contracts.json`, `exactness-and-nvme.json`, `gate.json`, `soak.json`, `coding-acceptance.json`, `opencode-torture.json`, `prefill-clean.json`, `decode-clean.json`, `quality-suite.json`
+- `gb10x1/`: `summary.json`, `build.json`, `contracts.json`, `exactness.json`, `nvme_restore.json`, `gate-default.json`, `soak.json`, `coding-acceptance.json`, `opencode-torture.json`, `prefill.json`, `decode.json`, `quality_suite.json`, `coldstart.json`
+- `r9700x1/`: `summary.json`, `build-and-contracts.json`, `exactness-and-nvme.json`, `gate.json`, `soak.json`, `coding-acceptance.json`, `opencode-torture.json`, `prefill-clean.json`, `decode-clean.json`, `quality-suite.json`, `coldstart.json`, `coldstart-consistency.json`, `power-300w-vs-210w.json`
+
+## Cold-Start, Calibration Consistency & Power-Cap Receipts (`0160`–`0161`)
+
+- `gb10x1/coldstart.json` — DGX Spark cold (`54.73s -> 18.15s`, `3.02x`) and warm (`51.54s -> 10.88s`, `4.74x`) startup benchmark with bit-identical text/vision SHAs and post-boot prefill/decode parity.
+- `r9700x1/coldstart.json` — R9700 cold (`191.54s -> 9.38s`, `20.42x`) and warm (`201.01s -> 5.36s`, `37.48x`) startup benchmark with bit-identical text/vision SHAs.
+- `r9700x1/coldstart-consistency.json` — R9700 multi-trial startup consistency across `release-v3` (`0159`), cold-start opt (`0160`), and calibration consistency fix (`0161`, N=10 cold + N=3 warm each at `210W` and `300W`): `10.45s` median (CV `0.74%`, 0 inversions) at `210W` and `9.71s` median (CV `0.56%`, 0 inversions) at `300W`, all 100% bit-identical (`abfb63e8f3847b95`).
+- `r9700x1/power-300w-vs-210w.json` — Full same-GPU `300W` vs `210W` power-cap benchmark across 18 workloads (cold prefill `4K`–`460K`, `x1` decode, `x16` greedy/sampled decode) with power/clock/thermal telemetry and 100% `t=0` bit-exactness across all 8 deterministic cells.

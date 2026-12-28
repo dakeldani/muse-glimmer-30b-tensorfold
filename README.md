@@ -39,8 +39,8 @@ cd muse-glimmer-30b-tensorfold
 ```
 
 `./run.sh start` auto-detects NVIDIA CUDA (`spark`) or AMD ROCm/HIP (`r9700`), downloads and SHA-256-verifies both
-Hugging Face repositories into `$HOME/models`, clones and patches TensorFold to the verified `release-v3` tree
-(`2bad793ef6de`) in `$HOME/src/tensorfold-muse-glimmer`, compiles `tensorfold-native` + `libtfgrammar.so`, starts the
+Hugging Face repositories into `$HOME/models`, clones and patches TensorFold to the verified engine tree
+(`4a4798f7abaf`) in `$HOME/src/tensorfold-muse-glimmer`, compiles `tensorfold-native` + `libtfgrammar.so`, starts the
 OpenAI-compatible server on `http://127.0.0.1:8080/v1`, and waits until `/health` / `/v1/models` is ready.
 
 > **Prerequisites (Linux):** Zig `0.17.0` (`./setup.sh` prints the exact install snippet if missing), CUDA Toolkit
@@ -61,7 +61,7 @@ OpenAI-compatible server on `http://127.0.0.1:8080/v1`, and waits until `/health
 
 # Or run the individual stages manually
 ./fetch.sh "$HOME/models"                           # download & SHA-256 verify weights + DFlash-2 assistant
-./setup.sh --target auto "$HOME/src/tensorfold-muse-glimmer"  # clone, apply 159 patches, build engine + xgrammar
+./setup.sh --target auto "$HOME/src/tensorfold-muse-glimmer"  # clone, apply 161 patches, build engine + xgrammar
 ```
 
 Set `XGRAMMAR=none` when running `./setup.sh` or `./run.sh start` if you want to skip building `libtfgrammar.so`.
@@ -113,10 +113,10 @@ layers with window 2,048 + 13 global NoPE layers; 32 Q heads, 2 KV heads, head d
 202,048; ModelOpt mixed group-16 NVFP4 FFN + W4A16 NVFP4 attention/embeddings/LM head, `14.914 GB` active
 decode weight read per token).
 
-Both targets build from the exact same pinned `release-v3` TensorFold engine tree: upstream base
-`c7c270d1652f30851310bdcef40ce1abda8afd3b` + 159 linear patches in
+Both targets build from the exact same pinned TensorFold engine tree: upstream base
+`c7c270d1652f30851310bdcef40ce1abda8afd3b` + 161 linear patches in
 [`recipes/muse-glimmer-nvfp4/patches/`](recipes/muse-glimmer-nvfp4/patches/README.md) -> verified tree
-`2bad793ef6de945f58e50a2d9ac04a915db95631` (commit `059f314160`).
+`4a4798f7abaf7c3dc33721b490588df9f4a873ea` (commit `4417d63e1f`: `release-v3` `059f314160` + cold-start & HIP calibration consistency `0160`–`0161`).
 
 | Subsystem | 1x DGX Spark (`gb10x1`, CUDA `sm_121`) | 1x Radeon AI PRO R9700 (`r9700x1`, HIP `gfx1201`) |
 | --- | --- | --- |
@@ -151,8 +151,33 @@ Automated kit gate & soak summary (`recipe results receipts/*/gate*.json receipt
 
 Committed `release-v3` receipt bundles:
 
-- **1x DGX Spark (`gb10x1`)**: [`summary.json`](receipts/gb10x1/summary.json), [`build.json`](receipts/gb10x1/build.json), [`contracts.json`](receipts/gb10x1/contracts.json), [`exactness.json`](receipts/gb10x1/exactness.json), [`nvme_restore.json`](receipts/gb10x1/nvme_restore.json), [`gate-default.json`](receipts/gb10x1/gate-default.json), [`soak.json`](receipts/gb10x1/soak.json), [`coding-acceptance.json`](receipts/gb10x1/coding-acceptance.json), [`opencode-torture.json`](receipts/gb10x1/opencode-torture.json), [`prefill.json`](receipts/gb10x1/prefill.json), [`decode.json`](receipts/gb10x1/decode.json), [`quality_suite.json`](receipts/gb10x1/quality_suite.json)
-- **1x Radeon AI PRO R9700 (`r9700x1`)**: [`summary.json`](receipts/r9700x1/summary.json), [`build-and-contracts.json`](receipts/r9700x1/build-and-contracts.json), [`exactness-and-nvme.json`](receipts/r9700x1/exactness-and-nvme.json), [`gate.json`](receipts/r9700x1/gate.json), [`soak.json`](receipts/r9700x1/soak.json), [`coding-acceptance.json`](receipts/r9700x1/coding-acceptance.json), [`opencode-torture.json`](receipts/r9700x1/opencode-torture.json), [`prefill-clean.json`](receipts/r9700x1/prefill-clean.json), [`decode-clean.json`](receipts/r9700x1/decode-clean.json), [`quality-suite.json`](receipts/r9700x1/quality-suite.json)
+- **1x DGX Spark (`gb10x1`)**: [`summary.json`](receipts/gb10x1/summary.json), [`build.json`](receipts/gb10x1/build.json), [`contracts.json`](receipts/gb10x1/contracts.json), [`exactness.json`](receipts/gb10x1/exactness.json), [`nvme_restore.json`](receipts/gb10x1/nvme_restore.json), [`gate-default.json`](receipts/gb10x1/gate-default.json), [`soak.json`](receipts/gb10x1/soak.json), [`coding-acceptance.json`](receipts/gb10x1/coding-acceptance.json), [`opencode-torture.json`](receipts/gb10x1/opencode-torture.json), [`prefill.json`](receipts/gb10x1/prefill.json), [`decode.json`](receipts/gb10x1/decode.json), [`quality_suite.json`](receipts/gb10x1/quality_suite.json), [`coldstart.json`](receipts/gb10x1/coldstart.json)
+- **1x Radeon AI PRO R9700 (`r9700x1`)**: [`summary.json`](receipts/r9700x1/summary.json), [`build-and-contracts.json`](receipts/r9700x1/build-and-contracts.json), [`exactness-and-nvme.json`](receipts/r9700x1/exactness-and-nvme.json), [`gate.json`](receipts/r9700x1/gate.json), [`soak.json`](receipts/r9700x1/soak.json), [`coding-acceptance.json`](receipts/r9700x1/coding-acceptance.json), [`opencode-torture.json`](receipts/r9700x1/opencode-torture.json), [`prefill-clean.json`](receipts/r9700x1/prefill-clean.json), [`decode-clean.json`](receipts/r9700x1/decode-clean.json), [`quality-suite.json`](receipts/r9700x1/quality-suite.json), [`coldstart.json`](receipts/r9700x1/coldstart.json), [`coldstart-consistency.json`](receipts/r9700x1/coldstart-consistency.json), [`power-300w-vs-210w.json`](receipts/r9700x1/power-300w-vs-210w.json)
+
+### Cold-Start Speedup & 210W/300W Consistency (`0160`–`0161`)
+
+Patches `0160`–`0161` replace `mmap` weight loading with lazy header-only checkpoint opening, `(file_idx, offset)`-sorted
+parallel `pread`, double-buffered pinned host staging (with 64-byte aligned pageable fallback when pinned allocation is
+unavailable), async H2D + GPU NVFP4/vision packing, and GPU-event (`hip.Event.elapsedMs`) steady-state HIP calibration:
+
+| Target & Condition | `release-v3` (`0159`) | After (`0160`–`0161`) | Speedup / Stability | Exactness | Receipt |
+| --- | ---: | ---: | --- | --- | --- |
+| **DGX Spark (`gb10x1`)** — cold / warm boot | `54.73s` / `51.54s` | **`18.15s`** / **`10.88s`** | **`3.02x`** cold / **`4.74x`** warm | Bit-identical text & vision SHAs | [`coldstart.json`](receipts/gb10x1/coldstart.json) |
+| **R9700 (`r9700x1`, 300W)** — cold / warm boot | `191.54s` / `201.01s` | **`9.38s`** / **`5.36s`** | **`20.42x`** cold / **`37.48x`** warm | Bit-identical text & vision SHAs | [`coldstart.json`](receipts/r9700x1/coldstart.json) |
+| **R9700 (`r9700x1`, 300W)** — N=10 cold consistency | `176.9s`–`213.9s` | **`9.71s`** med (`9.69–9.88s`) | `0.19s` spread (CV **`0.56%`**), **0** cal inversions | 10/10 exact (`abfb63e8f3847b95`) | [`coldstart-consistency.json`](receipts/r9700x1/coldstart-consistency.json) |
+| **R9700 (`r9700x1`, 210W)** — N=10 cold consistency | `257.4s` / `>360s` timeout | **`10.45s`** med (`10.31–10.54s`) | `0.24s` spread (CV **`0.74%`**), **0** cal inversions | 10/10 exact (`abfb63e8f3847b95`) | [`coldstart-consistency.json`](receipts/r9700x1/coldstart-consistency.json) |
+
+### R9700 Power-Cap Scaling (`300W` vs `210W` PPT)
+
+Measured back-to-back on the same `r9700x1` GPU (`100%` bit-exact at `t=0` across all 8 deterministic decode and prefill cells;
+see [`power-300w-vs-210w.json`](receipts/r9700x1/power-300w-vs-210w.json)):
+
+| Workload | `300W` Cap | `210W` Cap | Perf Delta | Avg Power | Efficiency (`tok/s/W`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Single-Stream Decode (`x1` Code / Chat)** | `204.1` / `128.6 tok/s` | **`199.3`** / **`125.5 tok/s`** | **`-2.3%`** / **`-2.4%`** | `298W -> 210W` (`-30%`) | **`+38.3%`** / **`+39.6%`** |
+| **Concurrent Decode (`x16` Code / Chat Greedy Steady)** | `1,550.2` / `1,228.9 tok/s` | `1,259.5` / `1,020.0 tok/s` | `-18.8%` / `-17.0%` | `298W -> 210W` (`-30%`) | **`+14.8%`** / **`+18.6%`** |
+| **Concurrent Decode (`x16` Code / Chat Sampled Steady)** | `1,220.0` / `1,099.9 tok/s` | `1,036.5` / `880.6 tok/s` | `-15.0%` / `-19.9%` | `298W -> 210W` (`-30%`) | **`+20.6%`** / **`+14.4%`** |
+| **Cold Prefill (`4K` / `32K` / `106K` / `460K`)** | `3,007` / `3,158` / `2,754` / `1,670 tok/s` | `2,460` / `2,495` / `2,185` / `1,348 tok/s` | `-18.2%` to `-21.0%` | `299W -> 210W` (`-30%`) | **`+12.5%`** to **`+15.4%`** |
 
 ### `release-v3` Stability, Coding Acceptance (Gates A–D), OpenCode, Prompt-Cache & Vision Verification
 
@@ -171,6 +196,7 @@ See [receipts/README.md](receipts/README.md) for receipt structure and regenerat
 
 - **Ash Hart ([`ashhart`](https://github.com/ashhart))** — creator of [TensorFold](https://github.com/ashhart/TensorFold)
 - **Christopher Swenor** — initial CUDA `muse_glimmer` family scaffolding in TensorFold (PR #10478, Apache-2.0)
+- **Ruud Seydel ([`@ruuts`](https://github.com/ruuts))** — defensive `HostBuffer.alloc` pageable-staging fallback idea (from closed PR #7) and 210W/USB4 R9700 cold-start feedback
 - **Meta** — [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) and the paired DFlash-2 assistant [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
 - **MLC AI** — [`xgrammar`](https://github.com/mlc-ai/xgrammar) (`v0.2.8`) for grammar-constrained decoding
 
@@ -208,7 +234,7 @@ recipe soak --recipe recipes/muse-glimmer-nvfp4 --hardware gb10x1 default engine
 | --- | --- |
 | `run.sh`, `fetch.sh`, `setup.sh` | Self-contained one-command lifecycle CLI, SHA-256 weight fetcher, and CUDA/HIP patch+build script |
 | `recipes/muse-glimmer-nvfp4/recipe.toml` | Unified schema-2 recipe manifest (`gb10x1` CUDA + `r9700x1` HIP) |
-| `recipes/muse-glimmer-nvfp4/patches/` | 159 linear `release-v3` TensorFold patches (`c7c270d165` -> tree `2bad793ef6de`) |
+| `recipes/muse-glimmer-nvfp4/patches/` | 161 linear TensorFold patches (`c7c270d165` -> tree `4a4798f7abaf`) |
 | `recipes/muse-glimmer-nvfp4/gates/` | Conformance profile, deterministic token hashes, and vision test fixture |
 | `recipes/muse-glimmer-nvfp4/config/weights.sha256` | Verified SHA-256 manifest for `meta-models/Muse-Glimmer-1.5-30B-NVFP4` |
 | `recipes/muse-glimmer-nvfp4/bench/` | Coding-workflow acceptance harness (Gates A–D) |
