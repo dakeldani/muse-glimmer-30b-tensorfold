@@ -20,7 +20,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 SELF="scripts/check-public.sh"
 LOCAL_LIST=".check-public.local"
 ALLOW_LIST=".check-public.allow"
-ALLOWED_AUTHORS="${ALLOWED_AUTHORS:-58495321+jayleaton@users.noreply.github.com 647451+cswenor@users.noreply.github.com}"
+ALLOWED_AUTHORS="${ALLOWED_AUTHORS:-58495321+jayleaton@users.noreply.github.com 647451+cswenor@users.noreply.github.com 468526+ruuts@users.noreply.github.com}"
 ALLOWED_COMMITTERS="${ALLOWED_COMMITTERS:-$ALLOWED_AUTHORS noreply@github.com}"
 
 # Patterns use bracketed literals so this script never matches itself under external scanners.

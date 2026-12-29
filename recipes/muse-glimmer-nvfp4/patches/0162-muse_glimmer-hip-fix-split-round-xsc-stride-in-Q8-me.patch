@@ -1,25 +1,28 @@
-From 2f3cf39f60dd95c8792b8257a8d7e80da3bb3e47 Mon Sep 17 00:00:00 2001
+From 1c9b7e154dbeadfa41151a9eb548199a8daea99e Mon Sep 17 00:00:00 2001
 From: Ruud Seydel <468526+ruuts@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 15:27:08 +0100
 Subject: [PATCH] muse_glimmer hip: fix split-round xsc stride in Q8 merge and
  decode/verify
 
-When a decode/verify round exceeds Scratch.units(window) (e.g. >32,768 tokens with long copy-drafter chains >=253 rows, or >=131K tokens with 64-row trees), engine.zig splits attend() into row parts p.r0..p.r1.
+When a decode/verify round exceeds Scratch.units(window) (rows * max_chunks > 32,768: 32K-64K with >= 255 rows, >= 131K with >= 255 rows, two 64-row trees from ~262K, or one 64-row tree from ~512K), engine.zig splits attend() into row parts p.r0..p.r1.
 
 The Q8 attention kernels (merge256_q8, store_q8_1chunk, decode_4c_q8, decode_pc5_q8_qk, decode_4c_q8_qk) write o_proj's per-256-K E4M3 scales in transposed [16][rows] layout (xsc[blk * a.rows + row]), while engine.zig passed part rows (p.r1 - p.r0) as a.rows and a row-major offset d.xsc + p.r0 * (q_width / 256) * 4. This scrambled FP8 scales for blocks 1..15 across all 52 layers, corrupting even greedy row 0 outputs once e.round.split engaged.
 
-Add explicit xsc_ld (defaulting to a.rows when 0) to MergeQ8Args (72 B) and DecodeQ8Args (128 B) across all 5 HIP Q8 write sites and Zig launchers, and pass .xsc = d.xsc + p.r0 * 4 and .xsc_ld = rows32 in engine.zig.
+Add explicit xsc_ld (defaulting to a.rows when 0) to MergeQ8Args (72 B) and DecodeQ8Args (128 B) across all 5 HIP Q8 write sites and Zig launchers (including xsc_ld bounds guards in mergeQ8For, decodeQ8/verifyQ8, and decodeQ8Qk/verifyQ8Qk), pass .xsc = d.xsc + p.r0 * 4 and .xsc_ld = rows32 in engine.zig, and add split-round contract regression tests for mergeQ8For, decodeQ8, and verifyQ8 (including a rows * max_chunks > 32,768 case).
 ---
- zig/kernels/hip/muse_glimmer/attention_abi.hpp     |  6 ++++--
- .../hip/muse_glimmer/attention_merge_q8.hpp        |  3 ++-
- zig/kernels/hip/muse_glimmer/attention_pc5.hpp     |  3 ++-
- zig/kernels/hip/muse_glimmer/attention_q8.hpp      |  6 ++++--
- zig/kernels/hip/muse_glimmer/attention_qk.hpp      |  3 ++-
- zig/src/families/muse_glimmer/hip/engine.zig       |  2 +-
- zig/src/hip/launches/mg_attention.zig              | 14 ++++++++------
- zig/src/hip/launches/mg_attention_q8.zig           | 11 +++++++++--
- zig/src/hip/launches/mg_attention_qk.zig           |  1 +
- 9 files changed, 33 insertions(+), 16 deletions(-)
+ .../hip/muse_glimmer/attention_abi.hpp        |   6 +-
+ .../hip/muse_glimmer/attention_merge_q8.hpp   |   3 +-
+ .../hip/muse_glimmer/attention_pc5.hpp        |   3 +-
+ zig/kernels/hip/muse_glimmer/attention_q8.hpp |   6 +-
+ zig/kernels/hip/muse_glimmer/attention_qk.hpp |   3 +-
+ zig/src/families/muse_glimmer/hip/engine.zig  |   2 +-
+ zig/src/hip/launches/mg_attention.zig         |  14 +-
+ zig/src/hip/launches/mg_attention_q8.zig      |  11 +-
+ zig/src/hip/launches/mg_attention_qk.zig      |  18 +-
+ zig/tests/hip/contract_mg_attn.zig            |  17 +-
+ zig/tests/hip/contract_mg_attn_split.zig      | 317 ++++++++++++++++++
+ 11 files changed, 377 insertions(+), 23 deletions(-)
+ create mode 100644 zig/tests/hip/contract_mg_attn_split.zig
 
 diff --git a/zig/kernels/hip/muse_glimmer/attention_abi.hpp b/zig/kernels/hip/muse_glimmer/attention_abi.hpp
 index 0807548a2..808ec079b 100644
@@ -226,10 +229,21 @@ index 80242f715..3e712336f 100644
  
  test "mg attention chunks: 256 keys at fixed positions, 1,024 on full layers from 64K" {
 diff --git a/zig/src/hip/launches/mg_attention_qk.zig b/zig/src/hip/launches/mg_attention_qk.zig
-index 3bda47bc0..c6c768980 100644
+index 3bda47bc0..287c51b9b 100644
 --- a/zig/src/hip/launches/mg_attention_qk.zig
 +++ b/zig/src/hip/launches/mg_attention_qk.zig
-@@ -91,6 +91,7 @@ fn decodeQ8Args(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, scale: f3
+@@ -70,6 +70,10 @@ fn qkOk(qk: QkParams) bool {
+     return aligned(qk.k, 16) and aligned(qk.v, 16) and (qk.inv == 0 or aligned(qk.inv, 4));
+ }
+ 
++fn xscLdOk(r: mg.Rows, m: mg.MergeQ8) bool {
++    return m.xsc_ld == 0 or (m.xsc_ld >= r.rows and m.xsc_ld <= std.math.maxInt(c_int));
++}
++
+ fn decodeQ8Args(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, scale: f32) q8.DecodeQ8Args {
+     return .{
+         .q = r.q,
+@@ -91,6 +95,7 @@ fn decodeQ8Args(pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, groups: u64, scale: f3
          .window = @intCast(r.window),
          .rows = @intCast(r.rows),
          .scale_log2 = mg.scaleLog2(scale),
@@ -237,6 +251,411 @@ index 3bda47bc0..c6c768980 100644
      };
  }
  
+@@ -118,7 +123,7 @@ fn decodeArgs(pool: mg.Pool, r: mg.Rows, groups: u64, scale: f32) mg.DecodeArgs
+ 
+ /// Fused QK+KV+decode directly to E4M3 `(xq, xsc)` for 1-4 chunks (distinct sequences per row).
+ pub fn decodeQ8Qk(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, qk: QkParams, scale: f32, s: S) Error!void {
+-    if (!l.mg_attention.served or !qkOk(qk) or r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > 4 or !mg.poolOk(pool, r.window, 1))
++    if (!l.mg_attention.served or !qkOk(qk) or r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > 4 or !xscLdOk(r, m) or !mg.poolOk(pool, r.window, 1))
+         return invalid("mg_attention decode_q8_qk");
+     const k = l.mg_attention.qk;
+     const f, const threads: u32 = switch (pool.cache) {
+@@ -134,7 +139,7 @@ pub fn decodeQ8Qk(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8,
+ 
+ /// Fused QK+KV+verify directly to E4M3 `(xq, xsc)` for 1 chunk (distinct sequences per group).
+ pub fn verifyQ8Qk(l: *const Launcher, pool: mg.Pool, r: mg.Rows, m: mg.MergeQ8, qk: QkParams, groups: u64, group_count: u32, scale: f32, s: S) Error!void {
+-    if (!l.mg_attention.served or !qkOk(qk) or r.rows == 0 or r.rows > 65535 or r.max_chunks != 1 or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535 or !mg.poolOk(pool, r.window, mg.group_rows))
++    if (!l.mg_attention.served or !qkOk(qk) or r.rows == 0 or r.rows > 65535 or r.max_chunks != 1 or !xscLdOk(r, m) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535 or !mg.poolOk(pool, r.window, mg.group_rows))
+         return invalid("mg_attention verify_q8_qk");
+     const k = l.mg_attention.qk;
+     const f = switch (pool.cache) {
+@@ -191,3 +196,12 @@ test "mg attention QkParams ABI matches attention_abi.hpp" {
+     try std.testing.expectEqual(@as(usize, 24), @offsetOf(QkParams, "qk_scale"));
+     try std.testing.expectEqual(@as(usize, 28), @offsetOf(QkParams, "eps"));
+ }
++
++test "mg attention QK xsc_ld guard rejects short or overflowing strides" {
++    const r: mg.Rows = .{ .q = 16, .meta = 8, .tables = 4, .table_ld = 1, .rows = 16, .max_chunks = 1, .part_o = 0, .part_ml = 0 };
++    try std.testing.expect(xscLdOk(r, .{ .xq = 16, .xsc = 4, .xsc_ld = 0 }));
++    try std.testing.expect(xscLdOk(r, .{ .xq = 16, .xsc = 4, .xsc_ld = 16 }));
++    try std.testing.expect(xscLdOk(r, .{ .xq = 16, .xsc = 4, .xsc_ld = 256 }));
++    try std.testing.expect(!xscLdOk(r, .{ .xq = 16, .xsc = 4, .xsc_ld = 15 }));
++    try std.testing.expect(!xscLdOk(r, .{ .xq = 16, .xsc = 4, .xsc_ld = @as(u32, std.math.maxInt(c_int)) + 1 }));
++}
+diff --git a/zig/tests/hip/contract_mg_attn.zig b/zig/tests/hip/contract_mg_attn.zig
+index 2848e3d22..558124543 100644
+--- a/zig/tests/hip/contract_mg_attn.zig
++++ b/zig/tests/hip/contract_mg_attn.zig
+@@ -7,6 +7,7 @@ const rig_ = @import("contract_rig.zig");
+ const Profile = @import("contract_entry.zig").Profile;
+ const ref = @import("contract_mg_attn_ref.zig");
+ const fp8 = @import("contract_mg_attn_fp8.zig");
++const split = @import("contract_mg_attn_split.zig");
+ 
+ const c = core.contract.spec;
+ const g = core.contract.gates;
+@@ -450,27 +451,33 @@ const kv_plants = [_]struct { cache: mg.Cache, symbol: ?[:0]const u8 }{
+     .{ .cache = .fp8, .symbol = "tf_ctl_mg_kv_write_fp8_scale_ulp" },
+ };
+ 
+-/// Every case and kv_write registration, bound to the controls they plant.
++/// Every case, split-round Q8 regression, and kv_write registration, bound to the controls they plant.
+ pub const Suite = struct {
+     attn: [cases.len]Attn,
++    split_q8: [split.cases.len]split.SplitQ8,
+     kv: [kv_plants.len]KvWrite,
+ 
+     pub fn init(self: *Suite, a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher) void {
+         for (&self.attn, cases) |*x, case| x.* = .init(a, rt, s, l, case);
++        for (&self.split_q8, split.cases) |*x, case| x.* = .init(a, rt, s, l, case);
+         for (&self.kv, kv_plants) |*x, p| x.* = .init(a, rt, s, l, p.cache);
+     }
+ 
+     pub fn deinit(self: *Suite) void {
+         for (&self.attn) |*x| x.deinit();
++        for (&self.split_q8) |*x| x.deinit();
+         for (&self.kv) |*x| x.deinit();
+     }
+ 
+     /// Every registration on gfx12; elsewhere only kv_write_bf16, whose body is the same on every chip.
+     pub fn append(self: *Suite, a: std.mem.Allocator, ctl: hip.Module, list: *std.ArrayList(g.Kernel), gfx12: bool) !void {
+-        if (gfx12) for (&self.attn) |*x| {
+-            if (x.case.plant) |p| x.planted = try ctl.function(p.symbol);
+-            try list.append(a, x.kernel());
+-        };
++        if (gfx12) {
++            for (&self.attn) |*x| {
++                if (x.case.plant) |p| x.planted = try ctl.function(p.symbol);
++                try list.append(a, x.kernel());
++            }
++            for (&self.split_q8) |*x| try list.append(a, x.kernel());
++        }
+         for (&self.kv, kv_plants) |*x, p| if (gfx12 or p.cache == .bf16) {
+             if (p.symbol) |sym| x.planted = try ctl.function(sym);
+             try list.append(a, x.kernel());
+diff --git a/zig/tests/hip/contract_mg_attn_split.zig b/zig/tests/hip/contract_mg_attn_split.zig
+new file mode 100644
+index 000000000..dffd29942
+--- /dev/null
++++ b/zig/tests/hip/contract_mg_attn_split.zig
+@@ -0,0 +1,317 @@
++//! Split-round xsc_ld regression cases for Muse Glimmer Q8 attention (`mergeQ8For`, `decodeQ8`, `verifyQ8`).
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const rig_ = @import("contract_rig.zig");
++const ref = @import("contract_mg_attn_ref.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const mg = hip.mg_attention;
++
++const xsc_blocks: usize = mg.q_width / 256;
++/// Negative finite value that no Q8 absmax scale (s > 0 or NaN) can produce.
++const sentinel: f32 = -9876.5;
++const sentinel_bits: u32 = @bitCast(sentinel);
++const scratch_units: usize = 256 * 128;
++
++pub const Path = enum { merge_q8, decode_q8, verify_q8 };
++pub const Case = struct { name: []const u8, path: Path, cache: mg.Cache };
++
++pub const cases = [_]Case{
++    .{ .name = "hip mg_attn split mergeQ8 bf16 (full, gate)", .path = .merge_q8, .cache = .bf16 },
++    .{ .name = "hip mg_attn split mergeQ8 i8_wht (full, gate)", .path = .merge_q8, .cache = .i8_wht },
++    .{ .name = "hip mg_attn split decodeQ8 bf16 (full, gate)", .path = .decode_q8, .cache = .bf16 },
++    .{ .name = "hip mg_attn split decodeQ8 i8_wht (full, gate)", .path = .decode_q8, .cache = .i8_wht },
++    .{ .name = "hip mg_attn split verifyQ8 bf16 (full, gate)", .path = .verify_q8, .cache = .bf16 },
++    .{ .name = "hip mg_attn split verifyQ8 i8_wht (full, gate)", .path = .verify_q8, .cache = .i8_wht },
++};
++
++const merge_shapes = [_]c.Shape{
++    .{ .rows = 8, .n = 4, .k = 1500 },
++    .{ .rows = 12, .n = 4, .k = 1500 },
++    .{ .rows = 256, .n = 16, .k = 33023 },
++};
++const decode_shapes = [_]c.Shape{
++    .{ .rows = 8, .n = 1, .k = 200 },
++    .{ .rows = 12, .n = 1, .k = 700 },
++};
++const verify_shapes = [_]c.Shape{
++    .{ .rows = 8, .n = 4, .k = 200 },
++    .{ .rows = 12, .n = 4, .k = 220 },
++};
++
++fn none(_: c.Shape) usize {
++    return 0;
++}
++
++fn served(path: Path) []const c.Shape {
++    return switch (path) {
++        .merge_q8 => &merge_shapes,
++        .decode_q8 => &decode_shapes,
++        .verify_q8 => &verify_shapes,
++    };
++}
++
++pub fn spec(case: Case) c.Spec {
++    return .{
++        .name = case.name,
++        .accum = .none,
++        .depth = none,
++        .out = .raw,
++        .nan = .{ .stated = "part 0 preserves untouched xsc sentinel slots and split (xq, xsc) matches an unsplit launch bit-for-bit" },
++        .served = served(case.path),
++    };
++}
++
++const PartPlan = struct {
++    r0: u32 = 0,
++    rows: u32 = 0,
++    g0: u32 = 0,
++    gcount: u32 = 0,
++    chunks: u32 = 1,
++    supers: u32 = 1,
++    max_group: u32 = 1,
++};
++
++pub const SplitQ8 = struct {
++    rig: rig_.Rig,
++    l: *const hip.Launcher,
++    case: Case,
++    arena: std.heap.ArenaAllocator,
++    f: ref.Fixture = undefined,
++    pool: mg.Pool = undefined,
++    q: u64 = 0,
++    gate: u64 = 0,
++    meta_dev: u64 = 0,
++    tables: u64 = 0,
++    part_o: u64 = 0,
++    part_ml: u64 = 0,
++    groups_whole: u64 = 0,
++    groups_split: u64 = 0,
++    xq: u64 = 0,
++    xsc: u64 = 0,
++    ref_xq: u64 = 0,
++    ref_xsc: u64 = 0,
++    sentinel_buf: []f32 = &.{},
++    total_rows: u32 = 0,
++    whole: PartPlan = .{},
++    parts: [2]PartPlan = .{ .{}, .{} },
++    sentinel_ok: bool = false,
++    part0_wrote: bool = false,
++
++    pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher, case: Case) SplitQ8 {
++        return .{ .rig = .{ .a = a, .r = rt, .s = s }, .l = l, .case = case, .arena = .init(a) };
++    }
++
++    pub fn deinit(self: *SplitQ8) void {
++        self.arena.deinit();
++        self.rig.deinit();
++    }
++
++    pub fn kernel(self: *SplitQ8) g.Kernel {
++        return .{ .spec = spec(self.case), .ctx = self, .vt = &vt };
++    }
++
++    const vt = g.hooks(SplitQ8);
++
++    fn input(self: *SplitQ8, data: anytype) !u64 {
++        return self.rig.input(std.mem.sliceAsBytes(data));
++    }
++
++    fn makeMeta(a: std.mem.Allocator, path: Path, shape: c.Shape) ![]mg.RowMeta {
++        const meta = try a.alloc(mg.RowMeta, shape.rows);
++        if (path == .decode_q8) {
++            for (meta, 0..) |*m, i| m.* = .{ .pos = @intCast(shape.k - (i % 4) * 17), .seq = @intCast(i) };
++            return meta;
++        }
++        if (shape.rows > 32) {
++            for (meta, 0..) |*m, i| m.* = .{ .pos = @intCast(shape.k + 1 - shape.rows + i), .seq = 0 };
++            return meta;
++        }
++        for (meta, 0..) |*m, i| {
++            const s = i / shape.n;
++            const n = @min(shape.n, shape.rows - s * shape.n);
++            m.* = .{ .pos = @intCast(shape.k - s * 19 - (n - 1) + i % shape.n), .seq = @intCast(s) };
++        }
++        return meta;
++    }
++
++    pub fn prepare(self: *SplitQ8, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.rows < 2 or shape.rows > 65535 or shape.n == 0 or shape.n > mg.group_rows) return false;
++        self.rig.reset();
++        _ = self.arena.reset(.retain_capacity);
++        const a = self.arena.allocator();
++        const meta = try makeMeta(a, self.case.path, shape);
++        self.f = try ref.build(a, meta, 0, self.case.cache, .bf16, true, fill, seed);
++        const f = &self.f;
++        self.total_rows = @intCast(meta.len);
++        self.pool = if (f.cache == .bf16)
++            .{ .k = try self.input(f.kpool), .v = try self.input(f.vpool), .count = f.count, .wrap = f.wrap }
++        else
++            .{ .k = try self.input(f.kbytes), .v = try self.input(f.vbytes), .count = f.count, .wrap = f.wrap, .cache = f.cache, .kscale = try self.input(f.kscale), .vscale = try self.input(f.vscale) };
++        self.q = try self.input(f.q);
++        self.gate = try self.input(f.gate);
++        self.meta_dev = try self.input(meta);
++        self.tables = try self.input(f.tables);
++
++        const whole_chunks = mg.maxChunks(meta, 0);
++        if (self.case.path == .decode_q8) {
++            const r_mid: u32 = @intCast(shape.rows / 2 - @intFromBool(shape.rows >= 8));
++            self.whole = .{ .r0 = 0, .rows = self.total_rows, .chunks = whole_chunks };
++            self.parts = .{
++                .{ .r0 = 0, .rows = r_mid, .chunks = mg.maxChunks(meta[0..r_mid], 0) },
++                .{ .r0 = r_mid, .rows = self.total_rows - r_mid, .chunks = mg.maxChunks(meta[r_mid..], 0) },
++            };
++            self.groups_whole = 0;
++            self.groups_split = 0;
++            self.part_o = 0;
++            self.part_ml = 0;
++        } else {
++            const wg = try a.alloc(mg.Group, meta.len);
++            const gcount = try mg.buildGroups(meta, wg);
++            if (gcount < 2) return false;
++            var g_split: usize = if (gcount >= 3) 1 else gcount / 2;
++            if (meta.len * whole_chunks > scratch_units) {
++                g_split = 1;
++                while (g_split + 1 < gcount) : (g_split += 1) {
++                    const next_r1: usize = @intCast(wg[g_split].first + wg[g_split].rows);
++                    if (next_r1 * mg.maxChunks(meta[0..next_r1], 0) > scratch_units) break;
++                }
++            }
++            const r_mid: u32 = @intCast(wg[g_split].first);
++            const sg = try a.dupe(mg.Group, wg[0..gcount]);
++            for (sg[g_split..gcount]) |*gr| gr.first -= @intCast(r_mid);
++            self.whole = .{
++                .r0 = 0,
++                .rows = self.total_rows,
++                .g0 = 0,
++                .gcount = @intCast(gcount),
++                .chunks = whole_chunks,
++                .supers = mg.verifySupersForGroups(meta, wg[0..gcount], 0),
++                .max_group = mg.maxGroupRows(wg[0..gcount]),
++            };
++            self.parts = .{
++                .{
++                    .r0 = 0,
++                    .rows = r_mid,
++                    .g0 = 0,
++                    .gcount = @intCast(g_split),
++                    .chunks = mg.maxChunks(meta[0..r_mid], 0),
++                    .supers = mg.verifySupersForGroups(meta[0..r_mid], sg[0..g_split], 0),
++                    .max_group = mg.maxGroupRows(sg[0..g_split]),
++                },
++                .{
++                    .r0 = r_mid,
++                    .rows = self.total_rows - r_mid,
++                    .g0 = @intCast(g_split),
++                    .gcount = @intCast(gcount - g_split),
++                    .chunks = mg.maxChunks(meta[r_mid..], 0),
++                    .supers = mg.verifySupersForGroups(meta[r_mid..], sg[g_split..gcount], 0),
++                    .max_group = mg.maxGroupRows(sg[g_split..gcount]),
++                },
++            };
++            self.groups_whole = try self.input(wg[0..gcount]);
++            self.groups_split = try self.input(sg);
++            if (self.case.path == .merge_q8) {
++                self.part_o = try self.rig.scratch(mg.partOBytes(meta.len, whole_chunks));
++                self.part_ml = try self.rig.scratch(mg.partMlBytes(meta.len, whole_chunks));
++            } else {
++                self.part_o = 0;
++                self.part_ml = 0;
++            }
++        }
++
++        const xq_bytes = meta.len * mg.q_width;
++        const xsc_elems = xsc_blocks * meta.len;
++        const xsc_bytes = xsc_elems * @sizeOf(f32);
++        self.sentinel_buf = try a.alloc(f32, xsc_elems);
++        @memset(self.sentinel_buf, sentinel);
++        self.xq = try self.rig.output(xq_bytes);
++        self.xsc = try self.rig.output(xsc_bytes);
++        self.ref_xq = try self.rig.scratch(xq_bytes);
++        self.ref_xsc = try self.rig.scratch(xsc_bytes);
++        self.sentinel_ok = false;
++        self.part0_wrote = false;
++        return true;
++    }
++
++    fn launchPart(self: *const SplitQ8, p: PartPlan, groups_base: u64, xq_base: u64, xsc_base: u64, xsc_ld: u32) !void {
++        const st = self.rig.s.handle;
++        const q_off = @as(u64, p.r0) * mg.q_width * 2;
++        const r: mg.Rows = .{
++            .q = self.q + q_off,
++            .meta = self.meta_dev + @as(u64, p.r0) * @sizeOf(mg.RowMeta),
++            .tables = self.tables,
++            .table_ld = self.f.table_ld,
++            .rows = p.rows,
++            .window = 0,
++            .max_chunks = p.chunks,
++            .part_o = self.part_o,
++            .part_ml = self.part_ml,
++        };
++        const m: mg.MergeQ8 = .{
++            .gate = self.gate + q_off,
++            .xq = xq_base + @as(u64, p.r0) * mg.q_width,
++            .xsc = xsc_base + @as(u64, p.r0) * @sizeOf(f32),
++            .xsc_ld = xsc_ld,
++        };
++        const grp = groups_base + @as(u64, p.g0) * @sizeOf(mg.Group);
++        switch (self.case.path) {
++            .merge_q8 => {
++                try mg.verifyFor(self.l, self.pool, r, grp, p.gcount, p.supers, p.max_group, ref.scale, st);
++                try mg.mergeQ8For(self.l, self.pool.cache, r, m, st);
++            },
++            .decode_q8 => try mg.decodeQ8(self.l, self.pool, r, m, ref.scale, st),
++            .verify_q8 => try mg.verifyQ8(self.l, self.pool, r, m, grp, p.gcount, ref.scale, st),
++        }
++    }
++
++    pub fn run(self: *SplitQ8) !void {
++        try self.rig.put(self.xsc, std.mem.sliceAsBytes(self.sentinel_buf));
++        try self.launchPart(self.parts[0], self.groups_split, self.xq, self.xsc, self.total_rows);
++        const total: usize = self.total_rows;
++        const r_mid: usize = self.parts[0].rows;
++        const after_p0: []align(1) const u32 = std.mem.bytesAsSlice(u32, try self.rig.bytes(self.xsc, xsc_blocks * total * @sizeOf(u32)));
++        self.sentinel_ok = true;
++        self.part0_wrote = true;
++        for (0..xsc_blocks) |blk| {
++            const base = blk * total;
++            for (0..r_mid) |row| if (after_p0[base + row] == sentinel_bits) {
++                self.part0_wrote = false;
++            };
++            for (r_mid..total) |row| if (after_p0[base + row] != sentinel_bits) {
++                self.sentinel_ok = false;
++            };
++        }
++        try self.launchPart(self.parts[1], self.groups_split, self.xq, self.xsc, self.total_rows);
++        try self.rig.s.synchronize();
++    }
++
++    pub fn count(self: *SplitQ8) usize {
++        const total: usize = self.total_rows;
++        return total * mg.q_width + xsc_blocks * total * @sizeOf(f32);
++    }
++
++    pub fn reference(self: *SplitQ8, want: []f64, mag: []f64) !void {
++        _ = self;
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
++
++    pub fn check(self: *SplitQ8, _: g.Gate) !?[]const u8 {
++        if (!self.sentinel_ok) return "part 0 clobbered an untouched row's sentinel slot in xsc";
++        if (!self.part0_wrote) return "part 0 left one of its own xsc slots at the sentinel";
++        try self.launchPart(self.whole, self.groups_whole, self.ref_xq, self.ref_xsc, 0);
++        try self.rig.s.synchronize();
++        const total: usize = self.total_rows;
++        const xq_bytes = total * mg.q_width;
++        const xsc_bytes = xsc_blocks * total * @sizeOf(f32);
++        const got = try self.rig.outputBytes();
++        const want_xq = try self.rig.bytes(self.ref_xq, xq_bytes);
++        if (!std.mem.eql(u8, got[0..xq_bytes], want_xq)) return "split xq differs from unsplit launch";
++        const want_xsc = try self.rig.bytes(self.ref_xsc, xsc_bytes);
++        if (!std.mem.eql(u8, got[xq_bytes..][0..xsc_bytes], want_xsc)) return "split xsc differs from unsplit launch";
++        return null;
++    }
++};
 -- 
 2.56.1
 

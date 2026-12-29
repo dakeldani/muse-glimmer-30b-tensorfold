@@ -9,12 +9,12 @@ this single series onto the same pinned upstream base.
 - **Upstream repository:** `https://github.com/ashhart/TensorFold.git`
 - **Pinned base commit:** `c7c270d1652f30851310bdcef40ce1abda8afd3b`
 - **Patch count:** `162` (`0001`–`0162`)
-- **Verified tree SHA:** `3b61b9ad2aaf2e85450e1f9a24688641e3399efb`
+- **Verified tree SHA:** `c36a4eab611cdaa0c53b53aebe3221ede42aaa84`
 
 ## Highlights
 
 1. **HIP Split-Round `xsc` Stride Fix (`0162`):**
-   - `0162`: Adds an explicit `xsc_ld` leading dimension to `MergeQ8Args` and `DecodeQ8Args` so `merge256_q8`, `store_q8_1chunk`, `decode_4c_q8`, `decode_pc5_q8_qk`, and `decode_4c_q8_qk` write `o_proj`'s transposed `[16][xsc_ld]` FP8 activation scales with the full-round row stride (`n_rows`) during split rounds (`e.round.split = true`, context > 32K) instead of the part row count (`p.r1 - p.r0`), and fixes `engine.zig`'s split-part `d.xsc` offset to `+ p.r0 * 4`. Restores 100% bit-exact `draft=true == draft=false` output past 32K context on R9700 (`0 B` spills across all Q8 kernels).
+   - `0162`: Adds an explicit `xsc_ld` leading dimension (with bounds guards across `mergeQ8For`, `decodeQ8`/`verifyQ8`, and `decodeQ8Qk`/`verifyQ8Qk`) to `MergeQ8Args` and `DecodeQ8Args` so `merge256_q8`, `store_q8_1chunk`, `decode_4c_q8`, `decode_pc5_q8_qk`, and `decode_4c_q8_qk` write `o_proj`'s transposed `[16][xsc_ld]` FP8 activation scales with the full-round row stride (`n_rows`) during split rounds (`e.round.split = true`, `rows * max_chunks > 32,768`) instead of the part row count (`p.r1 - p.r0`), fixes `engine.zig`'s split-part `d.xsc` offset to `+ p.r0 * 4`, and adds split-round contract regression tests for `mergeQ8For`, `decodeQ8`, and `verifyQ8`. Restores 100% bit-exact `draft=true == draft=false` output past 32K context on R9700 (`0 B` spills across all Q8 kernels).
 2. **Cold-Start Speedup & 210W/300W Calibration Consistency (`0160`–`0161`):**
    - `0160` (`f5d15c5b0c`): Lazy header-only checkpoint opening (`openModelLazy` / `openModelLazyPrefixes`) and multi-threaded positional `pread` (`readParallel`) replacing `mmap` page-fault and `munmap`/TLB-shootdown storms. Adds double-buffered pinned host staging + async H2D + GPU NVFP4 packing and column-absmax kernels (`mg_nvfp4_col_amax` / `mg_nvfp4_col_amax_g128`) on HIP, reusable pinned `HostStage` + GPU MXFP8/NVFP4 vision weight decode kernels (`tf_mgv_mxfp8` / `tf_mgv_nvfp4`) on CUDA, zero-mmap DFlash-2 drafter loading, and anchor-based verify calibration. Cuts cold ready time from `191.5s -> 9.4s` (`20.4x`) / warm `201.0s -> 5.4s` (`37.5x`) on R9700 and `54.7s -> 18.2s` (`3.0x`) / warm `51.5s -> 10.9s` (`4.7x`) on DGX Spark with bit-identical outputs.
    - `0161` (`4417d63e1f`): Stabilizes HIP cold-start calibration and I/O across both 210W PPT throttling and 300W using GPU hardware events (`hip.Event.elapsedMs`), adaptive clock-ramp warmup (300–1000 ms), steady-state convergence sampling with inversion/spike re-measurement and backward-min monotonicity, `(file_idx, offset)`-sorted `pread` chunk ordering, bump-packed vision staging slots, and a defensive 64-byte aligned pageable-buffer fallback when `hipHostMalloc` pinned staging is unavailable on memory-constrained hosts (carrying over the fallback pattern suggested by [`@ruuts`](https://github.com/ruuts) in closed PR #7 alongside 210W/USB4 cold-start feedback). Eliminates calibration inversions (`0` across N=10 cold runs at both 210W and 300W) and tightens cold boot spread to `0.24s` (CV `0.74%`) at 210W and `0.19s` (CV `0.56%`) at 300W.
@@ -42,5 +42,5 @@ git clone --filter=blob:none https://github.com/ashhart/TensorFold.git tf-check
 git -C tf-check checkout --detach c7c270d1652f30851310bdcef40ce1abda8afd3b
 git -C tf-check am --whitespace=nowarn /path/to/recipes/muse-glimmer-nvfp4/patches/*.patch
 git -C tf-check rev-parse HEAD^{tree}
-# Expected: 3b61b9ad2aaf2e85450e1f9a24688641e3399efb
+# Expected: c36a4eab611cdaa0c53b53aebe3221ede42aaa84
 ```
