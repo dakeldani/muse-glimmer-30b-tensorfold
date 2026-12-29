@@ -20,6 +20,9 @@
 #   PARALLEL=16                             Max concurrent slots (default: 16)
 #   CACHE_DIR=./prompt-cache                NVMe prompt cache directory
 #   PROMPT_CACHE_GIB=16                     RAM prompt cache budget in GiB (default: 16)
+#   SPARK_LEARN_GIB=16                      Spark NVMe prompt cache cap in GiB (default: 16)
+#   SPARK_LEARN_MIN_FREE_GIB=20             Spark free-disk floor for learned states (default: 20)
+#   SPARK_LEARN_DAILY_GIB=8                 Spark daily NVMe cache write cap in GiB (default: 8)
 #   STATE_DIR=./.run                        PID and log directory (default: ./.run)
 #   STARTUP_TIMEOUT=300                     Seconds to wait for /health or /v1/models
 #   SKIP_FETCH=0                            Set to 1 to skip automatic fetch.sh
@@ -46,9 +49,9 @@ PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-16}"
 
 # Target-specific defaults from recipes/muse-glimmer-nvfp4/recipe.toml
 SPARK_SPILL_GIB="${SPARK_SPILL_GIB:-128}"
-SPARK_LEARN_GIB="${SPARK_LEARN_GIB:-128}"
-SPARK_LEARN_MIN_FREE_GIB="${SPARK_LEARN_MIN_FREE_GIB:-32}"
-SPARK_LEARN_DAILY_GIB="${SPARK_LEARN_DAILY_GIB:-512}"
+SPARK_LEARN_GIB="${SPARK_LEARN_GIB:-16}"
+SPARK_LEARN_MIN_FREE_GIB="${SPARK_LEARN_MIN_FREE_GIB:-20}"
+SPARK_LEARN_DAILY_GIB="${SPARK_LEARN_DAILY_GIB:-8}"
 R9700_CHECKPOINT_SLOTS="${R9700_CHECKPOINT_SLOTS:-64}"
 R9700_DECODE_SHARE="${R9700_DECODE_SHARE:-0.25}"
 R9700_LEARN_DAILY_GIB="${R9700_LEARN_DAILY_GIB:-300}"
@@ -388,8 +391,10 @@ cmd_start() {
     server_cmd+=(
       --spill-gib "$SPARK_SPILL_GIB"
       --learn-gib "$SPARK_LEARN_GIB"
+      --learn-reclaim-others
       --learn-min-free-gib "$SPARK_LEARN_MIN_FREE_GIB"
       --learn-daily-gib "$SPARK_LEARN_DAILY_GIB"
+      --spill-max-age 2
     )
   fi
 
