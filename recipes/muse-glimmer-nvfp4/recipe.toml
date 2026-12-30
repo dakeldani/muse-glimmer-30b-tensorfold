@@ -26,7 +26,7 @@ schema = 2
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "c7c270d1652f30851310bdcef40ce1abda8afd3b"
-tree = "a6bbd0da2f747e3ecc51514e04b4881decdf7674"
+tree = "83bfeb21daf837f411859b3151e4fb9c7146f780"
 series = ["patches"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
@@ -58,7 +58,7 @@ outputs = ["zig-out/native/lib/libtfgrammar.so"]
 inherits = "cuda"
 backend = "hip"
 hardware = "r9700x1"
-tree = "a6bbd0da2f747e3ecc51514e04b4881decdf7674"
+tree = "83bfeb21daf837f411859b3151e4fb9c7146f780"
 series = ["patches"]
 
 [engine.hip.build]
