@@ -8,7 +8,7 @@ against quoted markup and prose examples.
 
 ---
 diff --git a/zig/src/server/recipient_reply.zig b/zig/src/server/recipient_reply.zig
-index bcc589754..64e1cf017 100644
+index bcc589754..1d1c45bf8 100644
 --- a/zig/src/server/recipient_reply.zig
 +++ b/zig/src/server/recipient_reply.zig
 @@ -2,6 +2,7 @@
@@ -19,7 +19,7 @@ index bcc589754..64e1cf017 100644
  const tool_specs = @import("tool_specs.zig");
  const Allocator = std.mem.Allocator;
  const Value = json.Value;
-@@ -69,22 +70,259 @@ fn offered(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error
+@@ -69,22 +70,268 @@ fn offered(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error
          const spelled = try tool_specs.toolName(a, tool);
          if (spelled.len > 0 and std.ascii.eqlIgnoreCase(spelled, name)) return spelled;
      }
@@ -98,10 +98,17 @@ index bcc589754..64e1cf017 100644
 +    return out.items;
 +}
 +
++/// Whether `spelled` qualifies as a glued first parameter of the single offered tool.
++fn gluedName(a: Allocator, spelled: []const u8, tools: []const Value) Allocator.Error!bool {
++    if (tools.len != 1) return false;
++    return (try resolved(a, spelled, tools)) == null and
++        gluedParam(std.mem.trim(u8, spelled, " \t\r\n"), tools);
++}
++
 +/// The end of the `<atem:function_calls>` block whose opener precedes `from`. Only whitespace may
 +/// separate its top-level invokes and their closing tag; closed parameter values are stepped over so
 +/// `</atem:function_calls>` written as argument data is not the block's closer.
-+fn blockEnd(text: []const u8, from: usize) ?usize {
++fn blockEnd(a: Allocator, text: []const u8, from: usize, tools: []const Value) Allocator.Error!?usize {
 +    if (from > text.len) return null;
 +    var p = from;
 +    while (true) {
@@ -112,12 +119,18 @@ index bcc589754..64e1cf017 100644
 +        if (at == text.len) return null;
 +        if (at == c) return c + block_close.len;
 +        const iq = std.mem.indexOfPos(u8, text, at + invoke.len, "\">") orelse return null;
++        const glued_first = try gluedName(a, text[at + invoke.len .. iq], tools);
 +        p = iq + 2;
 +        var first = true;
 +        while (true) {
 +            const ps = findTag(text, p, parameter);
 +            const pc = findTag(text, p, parameter_close);
 +            const ic = findTag(text, p, invoke_close) orelse return null;
++            if (first and glued_first) if (pc) |pe| if (pe < ic and (ps == null or pe < ps.?)) {
++                p = pe + parameter_close.len;
++                first = false;
++                continue;
++            };
 +            if (ps) |s| if (s < ic) {
 +                if (std.mem.trim(u8, text[p..s], " \t\r\n").len != 0) return null;
 +                const pq = std.mem.indexOfPos(u8, text, s + parameter.len, "\">") orelse return null;
@@ -126,11 +139,6 @@ index bcc589754..64e1cf017 100644
 +                p = pe + parameter_close.len;
 +                first = false;
 +                continue;
-+            };
-+            if (first) if (pc) |pe| if (pe < ic) {
-+                if (std.mem.trim(u8, text[pe + parameter_close.len .. ic], " \t\r\n").len != 0) return null;
-+                p = ic + invoke_close.len;
-+                break;
 +            };
 +            if (std.mem.trim(u8, text[p..ic], " \t\r\n").len != 0) return null;
 +            p = ic + invoke_close.len;
@@ -142,7 +150,7 @@ index bcc589754..64e1cf017 100644
 +/// Whether the `<atem:function_calls>` at `at` really opens a block, not prose that names the tags:
 +/// it starts its line, only whitespace precedes its first `<atem:invoke name="...">`, and that
 +/// invoke's body opens a parameter or closes the invoke before any block closer.
-+fn blockOpener(text: []const u8, at: usize) bool {
++fn blockOpener(a: Allocator, text: []const u8, at: usize, tools: []const Value) Allocator.Error!bool {
 +    var line = at;
 +    while (line > 0 and text[line - 1] != '\n') line -= 1;
 +    if (line != at) return false; // no 4-space or tab indentation before an inline block
@@ -150,6 +158,7 @@ index bcc589754..64e1cf017 100644
 +    const s = findTag(text, after, invoke) orelse return false;
 +    if (std.mem.trim(u8, text[after..s], " \t\r\n").len != 0) return false;
 +    const q = std.mem.indexOfPos(u8, text, s + invoke.len, "\">") orelse return false;
++    const glued_first = try gluedName(a, text[s + invoke.len .. q], tools);
 +    const body = q + 2;
 +    const p = findTag(text, body, parameter);
 +    const pc = findTag(text, body, parameter_close);
@@ -160,7 +169,7 @@ index bcc589754..64e1cf017 100644
 +        @min(ic orelse text.len, next_invoke orelse text.len),
 +    );
 +
-+    const glued_close = if (pc) |c| ic == null or c < ic.? else false;
++    const glued_close = glued_first and pc != null and (p == null or pc.? < p.?) and (ic == null or pc.? < ic.?);
 +    if (p) |sp| if (!glued_close and std.mem.trim(u8, text[body..sp], " \t\r\n").len != 0) return false;
 +    if (findTag(text, body, block_close)) |b| if (b < stop and !glued_close) return false;
 +    return (p != null and p.? <= stop) or glued_close or (ic != null and ic.? <= stop);
@@ -180,13 +189,13 @@ index bcc589754..64e1cf017 100644
 +}
 +
 +/// The first `<atem:function_calls>` block outside Markdown code spans and fences; null: none (or only quoted).
-+fn findBlock(text: []const u8, finished: bool) ?usize {
++fn findBlock(a: Allocator, text: []const u8, finished: bool, tools: []const Value) Allocator.Error!?usize {
 +    var code: reply_code.Scanner = .{};
 +    var pos: usize = 0;
 +    while (findTag(text, pos, block)) |at| {
 +        switch (code.check(text, at, finished)) {
 +            .outside => {
-+                if (!blockOpener(text, at)) {
++                if (!(try blockOpener(a, text, at, tools))) {
 +                    pos = at + 1;
 +                    continue;
 +                }
@@ -212,7 +221,7 @@ index bcc589754..64e1cf017 100644
 +            while (findTag(tail, p, block)) |s| {
 +                switch (code.check(tail, s, true)) {
 +                    .outside => {
-+                        if (!blockOpener(tail, s)) {
++                        if (!(try blockOpener(a, tail, s, tools))) {
 +                            p = s + 1;
 +                            continue;
 +                        }
@@ -238,7 +247,7 @@ index bcc589754..64e1cf017 100644
 +            try out.appendSlice(a, between);
 +            has_prose = true;
 +        }
-+        const block_end = blockEnd(tail, s + block.len) orelse (if (as == .cut) tail.len else {
++        const block_end = (try blockEnd(a, tail, s + block.len, tools)) orelse (if (as == .cut) tail.len else {
 +            const raw = reply_text.pyStrip(tail[s..]);
 +            if (raw.len > 0) {
 +                if (has_prose) try out.appendSlice(a, "\n\n");
@@ -278,14 +287,14 @@ index bcc589754..64e1cf017 100644
 +    if (!std.mem.startsWith(u8, lead, block) and !partial_open) return null;
 +    if (recipient.len == 0 and lead.len < block.len) return null;
 +    const body = if (recipient.len == 0) blk: {
-+        const body_end = blockEnd(lead, block.len) orelse (if (cut) lead.len else return null);
-+        if (!cut and !blockOpener(lead[0..body_end], 0)) return null;
++        const body_end = (try blockEnd(a, lead, block.len, tools)) orelse (if (cut) lead.len else return null);
++        if (!cut and !(try blockOpener(a, lead[0..body_end], 0, tools))) return null;
 +        break :blk try normalizeGluedInvoke(a, lead[0..body_end], tools);
 +    } else try normalizeGluedInvoke(a, body0, tools);
      var out: std.ArrayList(u8) = .empty;
      var pos: usize = 0;
      while (findTag(body, pos, invoke)) |s| {
-@@ -118,7 +356,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
+@@ -118,7 +365,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
  }
  
  /// The open message of a reply being read: its kind, recipient and body start, how far it was scanned and sent.
@@ -294,7 +303,7 @@ index bcc589754..64e1cf017 100644
  
  /// The longest closer less a byte: a closer that began before a scan's end is found from this far back.
  const reach = blk: {
-@@ -238,20 +476,67 @@ pub const Reading = struct {
+@@ -238,11 +485,35 @@ pub const Reading = struct {
          return reply_text.pyStrip(p);
      }
  
@@ -302,7 +311,7 @@ index bcc589754..64e1cf017 100644
 +    fn answerBody(r: *Reading, a: Allocator, o: *Open, text: []const u8, done: bool, as: End) Allocator.Error!void {
 +        if (r.tools.len == 0) return grow(a, &r.st.answer, o, text);
 +        if (o.extracted) return;
-+        if (findBlock(text, done)) |at| {
++        if (try findBlock(a, text, done, r.tools)) |at| {
 +            try grow(a, &r.st.answer, o, text[0..at]);
 +            if (done) {
 +                if (try extractInline(a, text[at..], r.st.answer.items.len > 0, r.tools, as)) |rewritten| {
@@ -331,33 +340,24 @@ index bcc589754..64e1cf017 100644
              .call => if (done and !o.begun) try grow(a, &r.st.answer, o, (try calls(a, text, o.recipient, r.tools, as)) orelse text),
          }
      }
- 
-+    /// Whether the first non-blank line of a header-less reply is indented (a Markdown code block).
-+    fn indentedStart(reply: []const u8) bool {
-+        var p = reply;
-+        while (p.len > 0 and (p[0] == '\n' or p[0] == '\r')) p = p[1..];
-+        return p.len > 0 and (p[0] == ' ' or p[0] == '\t');
-+    }
-+
-     /// (reasoning, answer) so far; a stream holds back open headers, calls and partial markers, so each split grows.
+@@ -251,7 +522,22 @@ pub const Reading = struct {
      pub fn split(r: *Reading, a: Allocator, reply: []const u8, end: End) Allocator.Error!Split {
          if (!r.grew(reply)) try r.restart(a);
          defer r.mark(reply);
 -        if (r.plain(reply, end)) |p| return .{ .reasoning = "", .answer = p };
 +        if (r.plain(reply, end)) |p| {
 +            if (r.tools.len == 0) return .{ .reasoning = "", .answer = p };
-+            if (!indentedStart(reply)) {
-+                if (findBlock(p, end != .streaming)) |at| {
-+                    const head = reply_text.pyRstrip(p[0..at]);
-+                    if (end == .streaming) return .{ .reasoning = "", .answer = head };
-+                    if (try extractInline(a, p[at..], head.len > 0, r.tools, end)) |rewritten| {
-+                        const ans = if (head.len > 0) try std.mem.concat(a, u8, &.{ head, "\n\n", rewritten }) else rewritten;
-+                        return .{ .reasoning = "", .answer = ans };
-+                    }
-+                } else if (end == .streaming) {
-+                    const hold = firstTag(p, false) orelse (p.len - reply_text.partialTag(p, block));
-+                    return .{ .reasoning = "", .answer = reply_text.pyRstrip(p[0..hold]) };
++            const scan = if (p.len > 0) reply_text.pyRstrip(reply) else p;
++            if (try findBlock(a, scan, end != .streaming, r.tools)) |at| {
++                const head = reply_text.pyRstrip(scan[0..at]);
++                if (end == .streaming) return .{ .reasoning = "", .answer = head };
++                if (try extractInline(a, scan[at..], head.len > 0, r.tools, end)) |rewritten| {
++                    const ans = if (head.len > 0) try std.mem.concat(a, u8, &.{ head, rewritten }) else rewritten;
++                    return .{ .reasoning = "", .answer = ans };
 +                }
++            } else if (end == .streaming) {
++                const hold = firstTag(scan, false) orelse (scan.len - reply_text.partialTag(scan, block));
++                return .{ .reasoning = "", .answer = reply_text.pyRstrip(scan[0..hold]) };
 +            }
 +            return .{ .reasoning = "", .answer = p };
 +        }
@@ -365,10 +365,10 @@ index bcc589754..64e1cf017 100644
          while (true) {
              if (st.open == null) { // the next header, the lead before the reply's first
 diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
-index 11b06620c..8344ed4f1 100644
+index 11b06620c..bc4fcf6f9 100644
 --- a/zig/src/server/recipient_reply_test.zig
 +++ b/zig/src/server/recipient_reply_test.zig
-@@ -502,3 +502,181 @@ test "recipient replies: a call named in the template's tool.function form reach
+@@ -502,3 +502,222 @@ test "recipient replies: a call named in the template's tool.function form reach
          }
      }
  }
@@ -508,10 +508,11 @@ index 11b06620c..8344ed4f1 100644
 +    const prose_and_fence = "Some prose.\n\n```\n" ++ oslo ++ "\n```\n\n" ++ block_close;
 +    const body = block_open ++ "\n" ++ paris ++ "\n" ++ prose_and_fence;
 +    try expectExact(" to=user<|message|>" ++ body ++ "<|eot|>", bash_tool, 0, body);
-+    const unoffered = "<atem:invoke name=\"zzz\">x</atem:parameter></atem:invoke>\n```\n" ++ block_close ++ "\n";
-+    const body2 = block_open ++ "\n" ++ unoffered ++ "```\n" ++ block_open ++ "\n" ++
-+        "<atem:invoke name=\"bash\"><atem:parameter name=\"command\">id</atem:parameter></atem:invoke>\n" ++ block_close ++ "\n```";
-+    try expectExact(" to=user<|message|>" ++ body2 ++ "<|eot|>", bash_tool, 0, body2);
++    const in_fence = block_open ++ "\n<atem:invoke name=\"bash\"><atem:parameter name=\"command\">id";
++    const first = "<atem:invoke name=\"bash\"><atem:parameter name=\"command\">cat &lt;&lt;'EOF'\n```\n" ++
++        in_fence ++ "\n```\nEOF</atem:parameter></atem:invoke>";
++    const body2 = block_open ++ "\n" ++ first ++ "\n" ++ block_close ++ "\n\n" ++ block_open ++ "\n" ++ paris ++ "\n" ++ block_close;
++    try expectInline(" to=user<|message|>" ++ body2 ++ "<|eot|>", bash_tool, 2, null);
 +}
 +
 +test "recipient replies: an inline call right after a closing code fence separates cleanly" {
@@ -541,6 +542,46 @@ index 11b06620c..8344ed4f1 100644
 +    try expectExact("    " ++ call, bash_tool, 0, call);
 +    try expectExact("\t" ++ call, bash_tool, 0, call);
 +    try expectExact("\n    " ++ call, bash_tool, 0, call);
++}
++
++test "recipient replies: glued invokes with two parameters parse on answer and plain()" {
++    const glued_two = "<atem:invoke name=\"city\">Paris</atem:parameter>\n" ++
++        "<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>";
++    const block = block_open ++ "\n" ++ glued_two ++ "\n" ++ block_close;
++    const two_param_tool = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather.lookup\",\"parameters\":{\"type\":\"object\"," ++
++        "\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}}}}}]";
++    try expectInline(" to=user<|message|>" ++ block ++ "<|eot|>", two_param_tool, 1, "{\"city\":\"Paris\",\"days\":3}");
++    try expectExact(block, two_param_tool, 1, "");
++}
++
++test "recipient replies: an un-opened closing parameter tag needs a glued first parameter" {
++    const prose_fence = "Close parameters like this:\n```xml\n</atem:parameter></atem:invoke>" ++ block_close ++ "\n```";
++    const block = block_open ++ "\n<atem:invoke name=\"bash\">\n" ++ prose_fence;
++    try expectExact(" to=user<|message|>" ++ block ++ "<|eot|>", bash_tool, 0, block);
++    try expectExact(block, bash_tool, 0, block);
++    const one = bash_tool[",\"tools\":[".len .. bash_tool.len - 1];
++    const two_tools = ",\"tools\":[" ++ one ++ ",{\"type\":\"function\",\"function\":{\"name\":\"id\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
++    try expectExact(" to=user<|message|>" ++ block ++ "<|eot|>", two_tools, 0, block);
++    try expectExact(block, two_tools, 0, block);
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, bash_tool[",\"tools\":".len..])).ok.array;
++    var reading: recipient_reply.Reading = .{ .lead = "assistant", .tools = tools };
++    const cut = try reading.split(a, block, .cut);
++    try std.testing.expect(std.mem.indexOf(u8, cut.answer, "<tool_call>") == null);
++    try std.testing.expect(std.mem.indexOf(u8, cut.answer, "Close parameters like this:") != null);
++    const round3 = block_open ++ "\n<atem:invoke name=\"bash\">\nHere is how:\n```xml\n<atem:parameter name=\"command\">id";
++    var reading2: recipient_reply.Reading = .{ .lead = "assistant", .tools = tools };
++    const cut2 = try reading2.split(a, round3, .cut);
++    try std.testing.expect(std.mem.indexOf(u8, cut2.answer, "<tool_call>") == null);
++}
++
++test "recipient replies: leading whitespace in plain() does not disable inline extraction" {
++    const call = block_open ++ "\n<atem:invoke name=\"bash\"><atem:parameter name=\"command\">ls</atem:parameter></atem:invoke>\n" ++ block_close;
++    try expectExact(" Checking.\n\n" ++ call, bash_tool, 1, "Checking.");
++    try expectExact("   \n" ++ call, bash_tool, 1, "");
++    try expectExact("    " ++ call ++ "\n\n" ++ call, bash_tool, 1, call);
 +}
 +
 +test "recipient replies: calls() returns null on a partial opener without panicking" {
