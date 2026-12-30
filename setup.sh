@@ -22,7 +22,7 @@ patch_dir="$here/recipes/muse-glimmer-nvfp4/patches"
 
 tf_repo="https://github.com/ashhart/TensorFold.git"
 tf_rev="c7c270d1652f30851310bdcef40ce1abda8afd3b"
-patched_tree="c9754f16d062a1c020f3d6e0444a130b5974501f"
+patched_tree="a6bbd0da2f747e3ecc51514e04b4881decdf7674"
 default_zig="0.17.0"
 
 xgrammar_repo="https://github.com/mlc-ai/xgrammar"
@@ -37,7 +37,7 @@ usage() {
 Usage: ./setup.sh [--target auto|spark|r9700] [ENGINE_DIR]
 
 Clones ashhart/TensorFold at c7c270d1652f, applies all 163 recipe patches,
-verifies exact tree c36a4eab611c, and builds tensorfold-native (+ libtfgrammar.so).
+verifies exact tree a6bbd0da2f74, and builds tensorfold-native (+ libtfgrammar.so).
 
 Options:
   --target TARGET   auto (default), spark (CUDA), or r9700 (ROCm/HIP)
