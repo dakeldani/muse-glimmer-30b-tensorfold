@@ -8,7 +8,7 @@ against quoted markup and prose examples.
 
 ---
 diff --git a/zig/src/server/recipient_reply.zig b/zig/src/server/recipient_reply.zig
-index bcc589754..1d1c45bf8 100644
+index bcc589754..5d0df1058 100644
 --- a/zig/src/server/recipient_reply.zig
 +++ b/zig/src/server/recipient_reply.zig
 @@ -2,6 +2,7 @@
@@ -170,7 +170,7 @@ index bcc589754..1d1c45bf8 100644
 +    );
 +
 +    const glued_close = glued_first and pc != null and (p == null or pc.? < p.?) and (ic == null or pc.? < ic.?);
-+    if (p) |sp| if (!glued_close and std.mem.trim(u8, text[body..sp], " \t\r\n").len != 0) return false;
++    if (!glued_close and std.mem.trim(u8, text[body..stop], " \t\r\n").len != 0) return false;
 +    if (findTag(text, body, block_close)) |b| if (b < stop and !glued_close) return false;
 +    return (p != null and p.? <= stop) or glued_close or (ic != null and ic.? <= stop);
 +}
@@ -349,7 +349,7 @@ index bcc589754..1d1c45bf8 100644
 +            if (r.tools.len == 0) return .{ .reasoning = "", .answer = p };
 +            const scan = if (p.len > 0) reply_text.pyRstrip(reply) else p;
 +            if (try findBlock(a, scan, end != .streaming, r.tools)) |at| {
-+                const head = reply_text.pyRstrip(scan[0..at]);
++                const head = reply_text.pyStrip(scan[0..at]);
 +                if (end == .streaming) return .{ .reasoning = "", .answer = head };
 +                if (try extractInline(a, scan[at..], head.len > 0, r.tools, end)) |rewritten| {
 +                    const ans = if (head.len > 0) try std.mem.concat(a, u8, &.{ head, rewritten }) else rewritten;
@@ -357,7 +357,7 @@ index bcc589754..1d1c45bf8 100644
 +                }
 +            } else if (end == .streaming) {
 +                const hold = firstTag(scan, false) orelse (scan.len - reply_text.partialTag(scan, block));
-+                return .{ .reasoning = "", .answer = reply_text.pyRstrip(scan[0..hold]) };
++                return .{ .reasoning = "", .answer = reply_text.pyStrip(scan[0..hold]) };
 +            }
 +            return .{ .reasoning = "", .answer = p };
 +        }
@@ -365,10 +365,10 @@ index bcc589754..1d1c45bf8 100644
          while (true) {
              if (st.open == null) { // the next header, the lead before the reply's first
 diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
-index 11b06620c..bc4fcf6f9 100644
+index 11b06620c..14bcb49e5 100644
 --- a/zig/src/server/recipient_reply_test.zig
 +++ b/zig/src/server/recipient_reply_test.zig
-@@ -502,3 +502,222 @@ test "recipient replies: a call named in the template's tool.function form reach
+@@ -502,3 +502,269 @@ test "recipient replies: a call named in the template's tool.function form reach
          }
      }
  }
@@ -590,4 +590,51 @@ index 11b06620c..bc4fcf6f9 100644
 +    const a = arena.allocator();
 +    const tools = (try json.parse(a, bash_tool[",\"tools\":".len..])).ok.array;
 +    try std.testing.expect((try recipient_reply.calls(a, "<atem:func", "", tools, .cut)) == null);
++}
++
++test "recipient replies: zero-parameter invokes work before later parameterised invokes" {
++    const zero = "<atem:invoke name=\"bash\"></atem:invoke>";
++    const one = "<atem:invoke name=\"bash\"><atem:parameter name=\"command\">ls</atem:parameter></atem:invoke>";
++    const same = block_open ++ "\n" ++ zero ++ "\n" ++ one ++ "\n" ++ block_close;
++    try expectInline(" to=user<|message|>" ++ same ++ "<|eot|>", bash_tool, 2, "{}{\"command\":\"ls\"}");
++    try expectExact(same, bash_tool, 2, "");
++    const separate = block_open ++ "\n" ++ zero ++ "\n" ++ block_close ++ "\n\n" ++ block_open ++ "\n" ++ one ++ "\n" ++ block_close;
++    try expectInline(" to=user<|message|>" ++ separate ++ "<|eot|>", bash_tool, 2, "{}{\"command\":\"ls\"}");
++    try expectExact(separate, bash_tool, 2, "");
++}
++
++test "recipient replies: prose with a fenced invoke close on .cut is not a live call" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, bash_tool[",\"tools\":".len..])).ok.array;
++    const cut = block_open ++ "\n<atem:invoke name=\"bash\">\nHere is how:\n```xml\n</atem:invoke>\n```";
++    var reading: recipient_reply.Reading = .{ .lead = "assistant", .tools = tools };
++    const s = try reading.split(a, cut, .cut);
++    try std.testing.expect(std.mem.indexOf(u8, s.answer, "<tool_call>") == null);
++    try std.testing.expect(std.mem.indexOf(u8, s.answer, "Here is how:") != null);
++}
++
++/// A header-less reply with one leading space streams monotonically to its finished answer.
++fn expectStreamMonotonic(reply: []const u8) !void {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, bash_tool[",\"tools\":".len..])).ok.array;
++    var reading: recipient_reply.Reading = .{ .lead = "assistant", .tools = tools };
++    var prev: []const u8 = "";
++    for (1..reply.len + 1) |n| {
++        const s = try reading.split(a, reply[0..n], .streaming);
++        try std.testing.expect(std.mem.startsWith(u8, s.answer, prev));
++        try std.testing.expect(std.mem.indexOf(u8, s.answer, "atem") == null);
++        prev = s.answer;
++    }
++    const done = try reading.split(a, reply, .ended);
++    try std.testing.expect(std.mem.startsWith(u8, done.answer, prev));
++}
++
++test "recipient replies: leading-space plain() replies stream monotonically" {
++    try expectStreamMonotonic(" Checking. No call.");
++    const call = block_open ++ "\n<atem:invoke name=\"bash\"><atem:parameter name=\"command\">ls</atem:parameter></atem:invoke>\n" ++ block_close;
++    try expectStreamMonotonic(" Checking.\n\n" ++ call);
 +}
